@@ -46,7 +46,6 @@
 #include "ui/HeaderLayout.h"
 #include "ui/UiLocale.h"
 #include "ui/VirtualKeyboard.h"
-#include "ui/home_preferences.h"
 #include "wifi/wifi_setting.h"
 #include "modem/cellular_network.h"
 
@@ -97,7 +96,6 @@ enum SettingItemIndex {
 #endif
     SETTINGS_RSS_CACHE,
     SETTINGS_DATE_TIME,
-    SETTINGS_HOME_ICON_FRAMES,
     SETTINGS_RESTORE_DEFAULTS,
     SETTINGS_ITEM_COUNT,
 };
@@ -2718,15 +2716,6 @@ private:
         else if (_focus == SETTINGS_RSS_CACHE) ActivityManager::instance().push(new RssCacheSettingsActivity());
         else if (_focus == SETTINGS_DATE_TIME) ActivityManager::instance().push(new DateTimeSettingsActivity());
         else if (_focus == SETTINGS_RESTORE_DEFAULTS) ActivityManager::instance().push(new RestoreDefaultsActivity());
-        else if (_focus == SETTINGS_HOME_ICON_FRAMES) {
-            const bool enabled = !home_icon_frames_enabled();
-            const esp_err_t result = home_set_icon_frames_enabled(enabled);
-            if (result != ESP_OK) {
-                ESP_LOGW(TAG, "save home icon frame preference failed: %s",
-                         esp_err_to_name(result));
-            }
-            draw(false);
-        }
     }
 
     void draw_item(int index, const char *title, const std::string &detail,
@@ -2796,8 +2785,6 @@ private:
                       format_cache_bytes(rss_cache.bytes).c_str());
         draw_item(SETTINGS_RSS_CACHE, text(TextId::ClearRssCache), rss_detail);
         draw_item(SETTINGS_DATE_TIME, text(TextId::DateAndTime), time_basis_label());
-        draw_item(SETTINGS_HOME_ICON_FRAMES, text(TextId::HomeIconFrames),
-                  home_icon_frames_enabled() ? text(TextId::On) : text(TextId::Off), false);
         draw_item(SETTINGS_RESTORE_DEFAULTS, text(TextId::RestoreDefaults), text(TextId::RestoreDefaultsDetail));
         M5.Display.display();
         M5.Display.endWrite();
@@ -3207,17 +3194,29 @@ private:
         case TextId::DisplayAndBrightness: {
             add(TextId::Frontlight, std::to_string(frontlight_get_percent()) + "%", push<FrontlightSettingsActivity>);
             add(TextId::SystemFont, std::to_string(system_font::pixel_size()) + " px", launch_system_font_settings);
-            add(TextId::HomeIconFrames, state(home_icon_frames_enabled()), [this] {
-                show_result(home_set_icon_frames_enabled(!home_icon_frames_enabled())); draw(false);
-            }, false);
             std::string wallpaper = standby_wallpaper_path();
             const auto slash = wallpaper.find_last_of('/');
             if (slash != std::string::npos) wallpaper.erase(0, slash + 1);
             add(TextId::StandbyWallpaper, wallpaper.empty() ? text(TextId::StandbyKeepScreen) : wallpaper,
                 launch_standby_wallpaper_picker);
+            group(TextId::StandbyStyle);
             add(TextId::AutoStandby, auto_standby_label(standby::auto_standby_minutes()), push<AutoStandbySettingsActivity>);
             break;
         }
+        case TextId::StandbyStyle:
+            add(TextId::StandbyImageLabel, {}, [this] {
+                show_result(standby::set_wallpaper_visible(!standby::wallpaper_visible()));
+                draw(false);
+            }, false, standby::wallpaper_visible());
+            add(TextId::StandbyTime, {}, [this] {
+                show_result(standby::set_time_visible(!standby::time_visible()));
+                draw(false);
+            }, false, standby::time_visible());
+            add(TextId::StandbyDate, {}, [this] {
+                show_result(standby::set_date_visible(!standby::date_visible()));
+                draw(false);
+            }, false, standby::date_visible());
+            break;
         case TextId::SoundAndVibration:
             add(TextId::Volume);
             group(TextId::AudioOutput, text(output_label(audio_radio_get_output_mode())));

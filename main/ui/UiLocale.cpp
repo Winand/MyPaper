@@ -21,7 +21,6 @@ constexpr Translation kText[] = {
     {"EPD Diagnostics", "墨水屏诊断", "電子紙診斷"},
     {"Clear RSS Cache", "清理 RSS 缓存", "清除 RSS 快取"},
     {"Time Basis", "时间基准", "時間基準"},
-    {"Home Icon Frames", "主页图标边框", "首頁圖示邊框"},
     {"Not configured", "未配置", "未設定"},
     {"Default: ", "默认：", "預設："},
     {"4G cellular data", "4G 移动数据", "4G 行動數據"},
@@ -779,9 +778,13 @@ constexpr Translation kText[] = {
     {"Tap centre repeatedly; inspect sides", "反复点中央，观察左右色块", "反覆點中央，觀察左右色塊"},
     {"Tap here to switch A/B and reset", "点此切换 A/B 并重置底图", "點此切換 A/B 並重設底圖"},
     {"OE test unavailable", "OE 测试不可用", "OE 測試無法使用"},
+    {"Standby style", "待机样式", "待機樣式"},
+    {"Wallpaper", "壁纸", "桌布"},
+    {"Time", "时间", "時間"},
+    {"Date", "日期", "日期"},
     {"Standby wallpaper", "待机壁纸", "待機桌布"},
 #if CONFIG_IDF_TARGET_ESP32S31
-    {"Clock on white", "白底时钟", "白底時鐘"},
+    {"No wallpaper", "无壁纸", "無桌布"},
 #else
     {"None (keep current screen)", "无（保留当前画面）", "無（保留目前畫面）"},
 #endif
@@ -991,6 +994,8 @@ constexpr Translation kText[] = {
     {"Hangup failed. Tap Hang up again", "挂断失败，请再次点击挂断", "掛斷失敗，請再次點選掛斷"},
     {"Airplane Mode", "飞行模式", "飛航模式"},
     {"WLAN", "WLAN", "WLAN"},
+    {"Connected", "已连接", "已連線"},
+    {"Not connected", "未连接", "未連線"},
     {"Bluetooth", "蓝牙", "藍牙"},
     {"Device scanning and pairing are unavailable", "暂不支持设备扫描和配对", "暫不支援裝置掃描與配對"},
     {"Bluetooth transmit", "蓝牙发送", "藍牙傳送"},

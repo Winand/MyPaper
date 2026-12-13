@@ -34,10 +34,18 @@ struct Page : Activity {
 };
 '''
 program += source[start:end]
-shutdown_start = source.index('        if (_shutdown) {')
+shutdown_start = source.index('        if (_shutdown || _lock) {')
 shutdown_end = source.index('\n#endif', shutdown_start)
 program += r'''
+bool radio_busy = false;
+bool control_center_radio_busy() { return radio_busy; }
 namespace mypaper::board::s31::standby {
+unsigned locks=0;
+void request() {
+    auto& manager=ActivityManager::instance();
+    assert(!manager.has_overlay() && manager.can_standby());
+    ++locks;
+}
 unsigned calls=0, requested_generation=0;
 void request_shutdown() {
     auto& manager=ActivityManager::instance();
@@ -47,7 +55,7 @@ void request_shutdown() {
 }
 }
 struct ShutdownModal : Page {
-    bool _shutdown=true;
+    bool _shutdown=true, _lock=false;
     using Page::Page;
     void loop() override {
 '''
@@ -94,6 +102,18 @@ int main() {
     }
     am.pop_to_root();
     assert(tabs.destroy==50 && root.show==3 && am.depth()==1);
+    Counts lock;
+    auto* locker = new ShutdownModal(lock);
+    locker->_shutdown=false;
+    locker->_lock=true;
+    assert(am.show_overlay(locker));
+    radio_busy=true;
+    am.current()->loop();
+    assert(am.has_overlay() && mypaper::board::s31::standby::locks==0);
+    radio_busy=false;
+    am.current()->loop();
+    assert(!am.has_overlay() && am.current()==page && lock.restore==1 && lock.destroy==1);
+    assert(mypaper::board::s31::standby::locks==1 && mypaper::board::s31::standby::calls==0);
     Counts shutdown;
     assert(am.show_overlay(new ShutdownModal(shutdown)));
     const auto before_shutdown=am.generation();
@@ -105,7 +125,7 @@ int main() {
     assert(am.generation()>before_shutdown);
     am.pop();
     assert(root.destroy==1);
-    std::puts("Control center: modal lifecycle, restore/discard, root, edge gesture, shutdown order PASS");
+    std::puts("Control center: modal lifecycle, restore/discard, root, edge gesture, lock and shutdown order PASS");
 }
 '''
 (out / 'test.cpp').write_text(program, encoding='utf-8')

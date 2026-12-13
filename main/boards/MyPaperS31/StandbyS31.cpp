@@ -52,6 +52,7 @@ constexpr const char* TAG = "S31_STANDBY";
 constexpr const char* NVS_NAMESPACE = "standby_bg";
 constexpr const char* NVS_AUTO_MINUTES = "auto_min";
 constexpr int64_t US_PER_MINUTE = 60 * 1000000LL;
+bool show_wallpaper = true, show_time = true, show_date = true;
 uint8_t idle_minutes = 0;
 int64_t last_activity_us = 0;
 
@@ -199,7 +200,7 @@ void paint_media(MediaPlayer &player, bool entering) {
                       (elapsed < media.displayed_ms || elapsed - media.displayed_ms >= 5000);
     if (!caption && !buttons && !tick && media.duration_known == known) return;
     if (caption) media.lyric = lyric;
-    const bool wallpaper = entering && standby_wallpaper_enabled() &&
+    const bool wallpaper = entering && show_wallpaper && standby_wallpaper_enabled() &&
                            standby_wallpaper_prepare(d.width(), d.height());
     if (entering) clear_for_standby();
     d.startWrite();
@@ -209,7 +210,7 @@ void paint_media(MediaPlayer &player, bool entering) {
     if (entering) {
         if (!wallpaper || !standby_wallpaper_draw_media(d, d.width(), d.height()))
             d.fillScreen(TFT_WHITE);
-        media.notices->clock.begin();
+        media.notices->clock.begin(show_time, show_date);
     }
     if (changed) card::frame(media.info, entering);
     if (caption) card::caption(media.info, media.lyric);
@@ -534,10 +535,10 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
         }
 #endif
         // A display tick must never postpone a real alarm, countdown or SMS check.
-        const auto minute_tick = screen.clock.deadline();
-        const bool clock_timer = minute_tick && (!wake_deadline || minute_tick < wake_deadline);
+        const auto display_tick = screen.clock.deadline();
+        const bool clock_timer = display_tick && (!wake_deadline || display_tick < wake_deadline);
         if (clock_timer) {
-            wake_deadline = minute_tick;
+            wake_deadline = display_tick;
             sms_timer = false;
         }
         // Check before enabling any wake source. A minute boundary can pass
@@ -558,7 +559,7 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
         ret = esp_sleep_enable_ext1_wakeup_io(1ULL << io_interrupt, ESP_EXT1_WAKEUP_ANY_LOW);
         if (ret != ESP_OK) break;
         trace.stage="timer_setup";
-        trace.timer=clock_timer ? "minute" : sms_timer ? "sms" : !wake_deadline ? "none" :
+        trace.timer=clock_timer ? (show_time ? "minute" : "midnight") : sms_timer ? "sms" : !wake_deadline ? "none" :
             wake_deadline==clock_alarm::wake_deadline_us() ? "alarm" : "countdown";
         trace.requested_us=0;
         if (wake_deadline) {
@@ -650,6 +651,9 @@ void init() {
         uint8_t value = 0;
         enabled = nvs_get_u8(handle, "media", &value) == ESP_OK && value == 1;
         show_lyrics = nvs_get_u8(handle, "lyrics", &value) == ESP_OK && value == 1;
+        show_wallpaper = nvs_get_u8(handle, "show_bg", &value) != ESP_OK || value != 0;
+        show_time = nvs_get_u8(handle, "show_time", &value) != ESP_OK || value != 0;
+        show_date = nvs_get_u8(handle, "show_date", &value) != ESP_OK || value != 0;
         uint8_t minutes = 0;
         if (nvs_get_u8(handle, NVS_AUTO_MINUTES, &minutes) == ESP_OK && valid_timeout(minutes))
             idle_minutes = minutes;
@@ -678,6 +682,9 @@ esp_err_t set_auto_standby_minutes(uint8_t minutes) {
 
 void note_user_activity() { last_activity_us = esp_timer_get_time(); }
 
+bool wallpaper_visible() { return show_wallpaper; }
+bool time_visible() { return show_time; }
+bool date_visible() { return show_date; }
 bool playback_enabled() { return enabled; }
 bool lyrics_enabled() { return show_lyrics; }
 
@@ -693,6 +700,9 @@ static esp_err_t save_flag(const char *key, bool &setting, bool value) {
     return result;
 }
 
+esp_err_t set_wallpaper_visible(bool value) { return save_flag("show_bg", show_wallpaper, value); }
+esp_err_t set_time_visible(bool value) { return save_flag("show_time", show_time, value); }
+esp_err_t set_date_visible(bool value) { return save_flag("show_date", show_date, value); }
 esp_err_t set_playback_enabled(bool value) { return save_flag("media", enabled, value); }
 esp_err_t set_lyrics_enabled(bool value) { return save_flag("lyrics", show_lyrics, value); }
 
@@ -923,10 +933,10 @@ bool service() {
     const auto old_mode = M5.Display.getEpdMode();
     const bool old_dither = M5.Display.getDither();
     bool wallpaper_shown = false;
-    const auto image = ret == ESP_OK
+    const auto image = ret == ESP_OK && (shutting_down || show_wallpaper)
         ? prepare_standby_image(*activity, shutting_down, M5.Display.width(), M5.Display.height())
         : StandbyImage::None;
-    const bool clock_page = ret == ESP_OK && !shutting_down && image != StandbyImage::BookCover &&
+    const bool clock_page = ret == ESP_OK && !shutting_down && (show_time || show_date) &&
                             M5.Display.width() == 684 && M5.Display.height() == 1216;
     if (image != StandbyImage::None || clock_page) {
         if (screen.capture()) {
@@ -940,7 +950,7 @@ bool service() {
                 wallpaper_shown = standby_wallpaper_draw(M5.Display, M5.Display.width(), M5.Display.height());
             if (clock_page) {
                 if (!wallpaper_shown) M5.Display.fillScreen(TFT_WHITE);
-                screen.clock.begin();
+                screen.clock.begin(show_time, show_date);
             }
             if (wallpaper_shown || clock_page) M5.Display.display();
             M5.Display.endWrite();

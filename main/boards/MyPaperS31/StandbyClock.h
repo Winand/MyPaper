@@ -17,6 +17,7 @@ class StandbyClock {
     int64_t minute = -1;
     int64_t check_at = 0;
     int day = -1;
+    bool show_time = false, show_date = false;
 
     static void digit(int x, int value) {
         auto &g = M5.Display;
@@ -70,9 +71,9 @@ class StandbyClock {
         return w;
     }
 
-    static void date(int index,const tm &t) {
+    static void date(int index,const tm &t,int y) {
         constexpr const char *week[]={"日","一","二","三","四","五","六"};
-        label(std::to_string(t.tm_mon+1)+"月"+std::to_string(t.tm_mday)+"日    星期"+week[t.tm_wday],272,35,true);
+        label(std::to_string(t.tm_mon+1)+"月"+std::to_string(t.tm_mday)+"日    星期"+week[t.tm_wday],y,35,true);
         if (index<0 || index>=almanac::limit) return;
         almanac::Window window;
         window.load(index);
@@ -81,31 +82,34 @@ class StandbyClock {
         // Calendar year labels end with the zodiac animal. Keep only the stems and branches.
         std::string year=almanac::years[r->year];
         if (year.size()>=9) year.resize(6);
-        int w=label(year+"年    "+almanac::months[r->month]+almanac::days[r->day],329,26);
-        for (int x:{342-w/2-64,342+w/2+20}) M5.Display.fillRect(x,328,44,2,0xAD55);
+        int w=label(year+"年    "+almanac::months[r->month]+almanac::days[r->day],y+57,26);
+        for (int x:{342-w/2-64,342+w/2+20}) M5.Display.fillRect(x,y+56,44,2,0xAD55);
     }
 
     void draw(time_t now,bool first) {
         const bool valid=now>=1704067200;
         const time_t local=now+time_basis_get_offset_minutes()*60;
         const int64_t next=valid ? local/60 : -2;
-        if (!first && minute==next) return;
+        if (!first && (minute==next || (!show_time && valid && minute>=0 && minute/1440==next/1440))) return;
         tm t{};
         if (valid) gmtime_r(&local,&t);
-        int index=valid ? almanac::index_of({t.tm_year+1900,t.tm_mon+1,t.tm_mday}) : -1;
+        int index=show_date && valid ? almanac::index_of({t.tm_year+1900,t.tm_mon+1,t.tm_mday}) : -1;
         auto &g=M5.Display;
-        const bool calendar=first || day!=index;
+        const bool calendar=show_date && (first || day!=index);
+        const int date_y=show_time ? 272 : 150;
         if (!first) {
             g.startWrite();
             g.setEpdMode(lgfx::epd_mode_t::epd_text);
         }
-        if (first) g.fillRect(0,0,684,445,TFT_WHITE);
-        else if (calendar) g.fillRect(0,230,684,136,TFT_WHITE);
-        if (calendar && valid) date(index,t);
+        if (first && show_time) g.fillRect(0,70,684,160,TFT_WHITE);
+        if (calendar) {
+            g.fillRect(0,date_y-42,684,136,TFT_WHITE);
+            if (valid) date(index,t,date_y);
+        }
         constexpr int cells[]={160,242,374,456};
         constexpr int units[]={600,60,10,1};
         int left=684,right=0;
-        for (int i=0;i<4;++i) {
+        for (int i=0;show_time && i<4;++i) {
             int n=valid ? (next%1440)/units[i] % (i==2?6:10) : -1;
             if (!first && minute>=0 && valid && (minute%1440)/units[i]%(i==2?6:10)==n) continue;
             left=std::min(left,cells[i]-4);
@@ -113,9 +117,10 @@ class StandbyClock {
             if (!first) g.fillRect(cells[i]-4,86,76,128,TFT_WHITE);
             digit(cells[i],n);
         }
-        if (first) for (int y:{126,176}) g.fillCircle(342,y,7,TFT_BLACK);
+        if (first && show_time) for (int y:{126,176}) g.fillCircle(342,y,7,TFT_BLACK);
         if (!first) {
-            if (calendar) g.display(0,86,684,280);
+            if (calendar && show_time) g.display(0,86,684,280);
+            else if (calendar) g.display(0,date_y-42,684,136);
             else if (right>left) g.display(left,86,right-left,128);
             g.endWrite();
             g.waitDisplay();
@@ -124,7 +129,10 @@ class StandbyClock {
         minute=next;
     }
 public:
-    void begin() {
+    void begin(bool time_enabled, bool date_enabled) {
+        show_time=time_enabled;
+        show_date=date_enabled;
+        if (!show_time && !show_date) return;
         if (M5.Display.width()==684 && M5.Display.height()==1216) draw(std::time(nullptr),true);
     }
     // Sleeping callers must observe a minute rollover even after a recent
@@ -144,8 +152,9 @@ public:
         gettimeofday(&tv,nullptr);
         const auto us=esp_timer_get_time();
         const auto local=tv.tv_sec+time_basis_get_offset_minutes()*60;
-        if (local/60!=minute) return us; // Already due: return to the standby loop.
-        return us+(60-local%60)*1000000LL-tv.tv_usec;
+        const int period=show_time ? 60 : 86400;
+        if (local/period!=minute/(period/60)) return us;
+        return us+(period-local%period)*1000000LL-tv.tv_usec;
     }
 };
 } // namespace mypaper::board::s31::standby

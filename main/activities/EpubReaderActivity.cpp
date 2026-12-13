@@ -433,7 +433,44 @@ public:
             reader_header::refresh(_header_state, [this] { draw_topbar(M5.Display.width()); });
     }
 
-    bool on_navigation_key(int direction) override { return on_key(direction < 0 ? APP_KEY_UP : APP_KEY_DOWN); }
+    bool on_navigation_key(int direction) override
+    {
+        const int key = direction < 0 ? APP_KEY_UP : APP_KEY_DOWN;
+        if (!_ok || _selection.active() || _footnote_popup_visible || _overlay.visible() ||
+            g_epub.toc_count() < 2) {
+            return on_key(key);
+        }
+
+        // Match the chapter picker: entries in the same spine share a destination.
+        // Find adjacent distinct starts in reading order, even for nested TOCs.
+        const int end = g_epub.spine_count();
+        int previous = -1, current = -1, next = end;
+        int first = end, last = -1;
+        for (int i = 0; i < g_epub.toc_count(); ++i) {
+            const int start = g_epub.toc_item(i).spine_index;
+            if (start < 0 || start >= end) continue;
+            first = std::min(first, start);
+            last = std::max(last, start);
+            if (start > _spine_index) {
+                next = std::min(next, start);
+            } else if (start > current) {
+                previous = current;
+                current = start;
+            } else if (start < current) {
+                previous = std::max(previous, start);
+            }
+        }
+        // Single-section books may have a synthetic title entry only.
+        if (first >= last) return on_key(key);
+
+        _auto_page.reset();
+        const int target = direction < 0 ? previous : next;
+        if (target >= 0 && target < end && jump_to_spine(target)) {
+            redraw(M5.Display.width(), M5.Display.height());
+        }
+        // Consume boundary presses so Previous never falls through to Back.
+        return true;
+    }
     bool on_cover_home_key() override { return on_key(APP_KEY_BACK); }
     bool on_reader_menu_key() override {
         return on_key(_overlay.visible() ? APP_KEY_BACK : APP_KEY_READER_MENU);

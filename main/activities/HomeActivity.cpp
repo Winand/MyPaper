@@ -32,7 +32,6 @@ void launch_recorder();
 #include "ui/home_icons_1bpp.h"
 #include "ui/ShelfStatusBar.h"
 #include "wifi/wifi_setting.h"
-#include "ui/home_preferences.h"
 #include "ui/UiLocale.h"
 #include "ui/SystemFont.h"
 #include "ui/HeaderLayout.h"
@@ -487,7 +486,7 @@ static bool bitmap_bit(const uint8_t *data, int x, int y) {
 }
 
 static void draw_tile_icon(HomeIconId icon, int x, int y, int size,
-                           uint16_t fg, uint16_t bg, bool show_frame) {
+                           uint16_t fg, uint16_t bg) {
     const uint8_t *data = home_icon_1bpp_data(icon);
     if (!data) return;
     if (size == (int)HOME_ICON_1BPP_WIDTH) {
@@ -508,18 +507,9 @@ static void draw_tile_icon(HomeIconId icon, int x, int y, int size,
             }
         }
     }
-
-    if (show_frame) {
-        // The bitmap contains artwork only; draw the same frame for every icon.
-        const int frame_width = std::max(1, size * 3 / (int)HOME_ICON_1BPP_WIDTH);
-        for (int inset = 0; inset < frame_width; ++inset) {
-            M5.Display.drawRect(x + inset, y + inset,
-                                size - inset * 2, size - inset * 2, fg);
-        }
-    }
 }
 
-static void draw_menu_tile(int index, bool show_frame) {
+static void draw_menu_tile(int index) {
     if (index < 0 || index >= MENU_CNT) return;
     HomeTile tile = tile_at(index);
     if (!tile.item->action) return;
@@ -531,7 +521,7 @@ static void draw_menu_tile(int index, bool show_frame) {
 
     M5.Display.fillRect(tile.x - 8, tile.y - 4,
                         tile.size + 16, tile.size + label_h + sy(24), TFT_WHITE);
-    draw_tile_icon(tile.icon, tile.x, tile.y, tile.size, fg, bg, show_frame);
+    draw_tile_icon(tile.icon, tile.x, tile.y, tile.size, fg, bg);
     M5.Display.fillRect(tile.x - 8, label_y - 2,
                         tile.size + 16, label_h, bg);
     draw_label_center(ui_locale::text(tile.item->text_id), tile.x + tile.size / 2,
@@ -539,9 +529,8 @@ static void draw_menu_tile(int index, bool show_frame) {
 }
 
 static void draw_menu() {
-    const bool show_frame = home_icon_frames_enabled();
     for (int i = 0; i < MENU_CNT; i++) {
-        draw_menu_tile(i, show_frame);
+        draw_menu_tile(i);
     }
 }
 
@@ -610,19 +599,21 @@ public:
             m_seen_show = true;
             return;
         }
-        M5.Display.startWrite();
-        M5.Display.setDither(false);
         const bool quality = g_quality_on_return;
         g_quality_on_return = false;
-        M5.Display.setEpdMode(quality ? epd_mode_t::epd_quality : epd_mode_t::epd_text);
         if (quality) ESP_LOGI(TAG, "one-shot Quality refresh on return to home");
-        draw_home_page();
-        M5.Display.display();
-        M5.Display.endWrite();
-        // The queued update captured Quality; only subsequent updates use Text.
-        M5.Display.setEpdMode(epd_mode_t::epd_text);
-        remember_clock();
+        redraw_home(quality);
     }
+
+#if CONFIG_IDF_TARGET_ESP32S31
+    // The BOOT/AI button dispatches a click or a long press, never both.
+    bool on_reader_menu_key() override { return on_ai_key(); }
+    bool on_ai_key() override {
+        ESP_LOGI(TAG, "AI key: one-shot Quality refresh, page=%d", g_page);
+        redraw_home(true);
+        return true;
+    }
+#endif
 
     void loop() override {
         if (M5.Display.displayBusy() || touch_input_needs_fast_poll()) return;
@@ -733,6 +724,18 @@ public:
     }
 
 private:
+    void redraw_home(bool quality) {
+        M5.Display.startWrite();
+        M5.Display.setDither(false);
+        M5.Display.setEpdMode(quality ? epd_mode_t::epd_quality : epd_mode_t::epd_text);
+        draw_home_page();
+        M5.Display.display();
+        M5.Display.endWrite();
+        // The queued update captured Quality; only subsequent updates use Text.
+        M5.Display.setEpdMode(epd_mode_t::epd_text);
+        remember_clock();
+    }
+
     void remember_clock() {
         const std::time_t now = std::time(nullptr);
         m_clock_minute = time_basis_system_clock_valid() ? now / 60 : -1;

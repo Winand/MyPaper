@@ -8,6 +8,9 @@
 #include "ui/SystemFont.h"
 #include "ui/UiLocale.h"
 #include "ui/icon_bitmap_1bpp.h"
+#include "ui/UiIconData.h"
+#include <string>
+#include <cstring>
 #include "boards/MyPaperS31/BluetoothRadio.h"
 #include "modem/cellular_network.h"
 #include "wifi/wifi_setting.h"
@@ -26,6 +29,7 @@
 #include <sdkconfig.h>
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "boards/MyPaperS31/StandbyS31.h"
+#include <esp_wifi.h>
 #if CONFIG_MYPAPER_S31_CELLULAR
 #include "boards/MyPaperS31/cellular/PhoneCallS31.h"
 #endif
@@ -35,11 +39,14 @@ namespace {
 bool pending = false;
 uint32_t pending_generation = 0;
 
-enum class Radio { Wifi, Bluetooth, Data, Count };
+enum class Radio { Wifi, Bluetooth, Data, Airplane, Count };
+constexpr unsigned radio_count = unsigned(Radio::Count);
+constexpr unsigned job_shift = 2 * radio_count;
 std::atomic<Radio> radio_job{Radio::Count};
 
 bool radio_available(Radio radio) {
 #if CONFIG_IDF_TARGET_ESP32S31
+    if (radio == Radio::Airplane) return !wifi_setting_uplink_busy();
     if (wifi_setting_airplane_mode()) return false;
     if (radio == Radio::Bluetooth) return bluetooth_radio_available();
     if (wifi_setting_uplink_busy()) return false;
@@ -57,16 +64,17 @@ bool radio_enabled(Radio radio) {
         case Radio::Wifi: return mode == WIFI_SETTING_NETWORK_WIFI;
         case Radio::Bluetooth: return bluetooth_radio_is_enabled();
         case Radio::Data: return mode == WIFI_SETTING_NETWORK_CELLULAR;
+        case Radio::Airplane: return wifi_setting_airplane_mode();
         default: return false;
     }
 }
 
 unsigned radio_state() {
-    unsigned state = unsigned(radio_job.load()) << 6;
+    unsigned state = unsigned(radio_job.load()) << job_shift;
     for (int i = 0; i < int(Radio::Count); ++i) {
         const auto radio = Radio(i);
         if (radio_enabled(radio)) state |= 1u << i;
-        if (radio_available(radio)) state |= 1u << (i + 3);
+        if (radio_available(radio)) state |= 1u << (i + radio_count);
     }
     return state;
 }
@@ -78,10 +86,14 @@ void toggle_radio(Radio radio) {
     const auto result = xTaskCreate([](void *) {
         const auto radio = radio_job.load();
         const bool enabled = !radio_enabled(radio);
-        const auto result = radio == Radio::Bluetooth
-            ? bluetooth_radio_set_enabled(enabled)
-            : wifi_setting_set_uplink_enabled(radio == Radio::Wifi ? WIFI_SETTING_NETWORK_WIFI
-                                                                 : WIFI_SETTING_NETWORK_CELLULAR, enabled);
+        esp_err_t result;
+        if (radio == Radio::Airplane)
+            result = wifi_setting_set_airplane_mode(enabled);
+        else if (radio == Radio::Bluetooth)
+            result = bluetooth_radio_set_enabled(enabled);
+        else
+            result = wifi_setting_set_uplink_enabled(radio == Radio::Wifi ? WIFI_SETTING_NETWORK_WIFI
+                                                                          : WIFI_SETTING_NETWORK_CELLULAR, enabled);
         if (result != ESP_OK) ESP_LOGW("CONTROL_CENTER", "wireless toggle failed: %s", esp_err_to_name(result));
         radio_job.store(Radio::Count);
         vTaskDelete(nullptr);
@@ -132,10 +144,12 @@ public:
         _font_px = std::clamp(system_font::pixel_size(), 16, 32);
         _line_height = system_font::line_height(_font_px);
         _radio_state = radio_state();
+        update_links();
         while (_font_px > 16 && panel_height() > M5.Display.height())
             _line_height = system_font::line_height(--_font_px);
         _last_battery_check = lgfx::millis();
         draw();
+        _dirty = 0;
     }
     void on_overlay_dismiss(bool restore) override {
         save();
@@ -164,6 +178,7 @@ public:
     bool on_navigation_key(int) override { return true; }
     bool allow_system_home() const override { return false; }
     bool on_touch(const TouchEvent& event) override {
+        if (_shutdown || _lock) return true;
         int row = _drag >= 0 ? _drag : slider_hit(event.start_x, event.start_y);
         if (row < 0 && event.type == TouchEventType::Tap) row = slider_hit(event.x, event.y);
         if (row >= 0) {
@@ -185,6 +200,12 @@ public:
             } else if (event.y >= panel_height()) {
                 _closing = true;
             } else {
+#if CONFIG_IDF_TARGET_ESP32S31
+                if (quick_hit(event.x, event.y) == 2) {
+                    _lock = true;
+                    return true;
+                }
+#endif
                 const auto radio = radio_hit(event.x, event.y);
                 if (radio != Radio::Count) toggle_radio(radio);
             }
@@ -204,11 +225,14 @@ public:
         }
         if (M5.Display.displayBusy()) return;
 #if CONFIG_IDF_TARGET_ESP32S31
-        if (_shutdown) {
+        if (_shutdown || _lock) {
+            if (control_center_radio_busy()) return;
+            const bool shutdown = _shutdown;
             // Dismiss first: an overlay prevents standby, and dismiss changes
             // the activity generation. Request against the resulting page.
             ActivityManager::instance().dismiss_overlay(true);
-            mypaper::board::s31::standby::request_shutdown();
+            if (shutdown) mypaper::board::s31::standby::request_shutdown();
+            else mypaper::board::s31::standby::request();
             return; // The overlay (this) has been deleted.
         }
 #endif
@@ -217,10 +241,12 @@ public:
         const unsigned wireless = radio_state();
         if (wireless != _radio_state) {
             _radio_state = wireless;
+            update_links();
             _dirty |= RADIO_DIRTY;
         }
         if (!contact.down && uint32_t(lgfx::millis()-_last_battery_check) >= 1000) {
             _last_battery_check = lgfx::millis();
+            update_links();
             const int level = read_battery();
             if (level != _battery_level) { _battery_level = level; _dirty |= BATTERY_DIRTY; }
             const bool charging = battery_status::charging();
@@ -243,7 +269,7 @@ public:
                 draw_slider(row); top=std::min(top,sliders_top()); bottom=std::max(bottom,battery_y());
             }
             if (_dirty & RADIO_DIRTY) {
-                draw_radios(); top=std::min(top,radio_top()); bottom=std::max(bottom,radio_top()+radio_height);
+                draw_radios(); top=std::min(top,radio_top()); bottom=std::max(bottom,quick_top()+quick_height());
             }
             if (_dirty & BATTERY_DIRTY) {
                 draw_battery(); top=std::min(top,battery_y()); bottom=std::max(bottom,battery_y()+battery_height());
@@ -277,32 +303,35 @@ private:
     bool _volume_targets_call = false;
 #endif
     bool _frontlight_unsaved = false, _closing = false;
-    bool _shutdown = false;
+    bool _shutdown = false, _lock = false;
+    std::string _wifi_name, _bt_name;
     int _drag = -1, _focus = 0;
     unsigned _dirty = 0, _radio_state = 0;
 
     static int volume_row() { return frontlight_controls::has_temperature() ? 2 : 1; }
     static int rows() { return volume_row() + 1; }
     static constexpr int margin = 24;
-    static constexpr int radio_height = 78;
-    static constexpr int radio_top() { return header_layout::height + 16; }
-    static int column_width(int count) { return (M5.Display.width() - 2 * margin) / count; }
-    static int column_x(int index, int count) { return margin + index * column_width(count); }
-    static int column_center(int index, int count) { return column_x(index, count) + column_width(count) / 2; }
-    static int radio_width() { return std::min(96, column_width(int(Radio::Count)) - 12); }
-    static int sliders_top() { return radio_top() + radio_height + 20; }
-    int rail_top() const { return sliders_top() + _line_height + 24; }
+    static bool compact() { return M5.Display.height() < 860; }
+    static int radio_top() { return header_layout::height + (compact() ? 10 : 22); }
+    static int radio_height() { return compact() ? 82 : 110; }
+    static int quick_top() { return radio_top() + radio_height() + (compact() ? 12 : 20); }
+    static int quick_height() { return compact() ? 64 : 84; }
+    static constexpr int gap = 16;
+    static int column_width(int count) { return (M5.Display.width() - 2*margin + gap) / count; }
+    static int column_x(int index, int count) { return margin - gap/2 + index * column_width(count); }
+    static int column_center(int index, int count) { return column_x(index, count) + column_width(count)/2; }
+    static int sliders_top() { return quick_top() + quick_height() + (compact() ? 8 : 24); }
+    static int rail_top() { return sliders_top() + (compact() ? 68 : 82); }
     int rail_height() const {
         const int footer = battery_height() * (control_center_memory_visible() ? 2 : 1);
-        const int available = M5.Display.height() - rail_top() - _line_height - footer - 72;
-        return std::clamp(available, 60, 264);
+        return std::clamp(int(M5.Display.height()) - rail_top() - _line_height - footer - 100, 60, 220);
     }
     int rail_bottom() const { return rail_top() + rail_height(); }
-    int battery_y() const { return rail_bottom() + _line_height + 42; }
+    int battery_y() const { return rail_bottom() + _line_height + 54; }
     int battery_height() const { return _line_height + 18; }
     int psram_y() const { return battery_y() + battery_height(); }
     int panel_height() const {
-        return psram_y() + (control_center_memory_visible() ? battery_height() : 0) + 24;
+        return psram_y() + (control_center_memory_visible() ? battery_height() : 0) + 36;
     }
     static size_t read_free_psram() {
         return heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024;
@@ -338,14 +367,26 @@ private:
         system_font::draw_left_sized(M5.Display, label, 24, y, px);
         system_font::draw_right_sized(M5.Display, value, M5.Display.width()-24, y, px);
     }
-    static Radio radio_hit(int x, int y) {
-        if (y >= radio_top() && y < radio_top() + radio_height) {
-            for (int i = 0; i < int(Radio::Count); ++i) {
-                const int center = column_center(i, int(Radio::Count));
-                if (std::abs(x - center) <= radio_width() / 2 + 10) return Radio(i);
-            }
+    static int column_hit(int x, int count) {
+        for (int i=0; i<count; ++i) {
+            const int left = column_x(i,count) + gap/2;
+            if (x >= left && x < left + column_width(count) - gap) return i;
         }
-        return Radio::Count;
+        return -1;
+    }
+    static int quick_hit(int x, int y) {
+        return y >= quick_top() && y < quick_top()+quick_height() ? column_hit(x,3) : -1;
+    }
+    static Radio radio_hit(int x, int y) {
+        if (y >= radio_top() && y < radio_top() + radio_height()) {
+            const int i = column_hit(x,2);
+            if (i >= 0) return i == 0 ? Radio::Wifi : Radio::Bluetooth;
+        }
+        switch (quick_hit(x,y)) {
+            case 0: return Radio::Data;
+            case 1: return Radio::Airplane;
+            default: return Radio::Count;
+        }
     }
 
     int slider_hit(int x, int y) const {
@@ -435,45 +476,110 @@ private:
         const int width = column_width(rows());
         const int top = rail_top(), bottom = rail_bottom();
         const int thumb = bottom - std::clamp(value(row), 0, 1000) * rail_height() / 1000;
-        const bool volume = row == volume_row();
-        const char *title = volume ? ui_locale::text(ui_locale::TextId::Volume)
-                                   : frontlight_controls::title(Kind(row));
-        const std::string label = volume ? std::to_string(_volume) + "%" : frontlight_controls::label(Kind(row));
+        // Brightness spans 0..50% PWM. Round the label only, keeping fine drag values.
+        const int scale = row == Kind::Brightness ? 20 : 10;
+        const std::string label = std::to_string((value(row) + scale/2) / scale) + "%";
+        const auto &icon = row == volume_row() ? ui_icons::volume :
+                           row == Kind::Brightness ? ui_icons::sun : ui_icons::temperature;
         display.fillRect(column_x(row, rows()), sliders_top(), width, battery_y() - sliders_top(), TFT_WHITE);
-        draw_column_text(title, center, sliders_top() + _line_height / 2, width - 12);
+        draw_icon_1bpp(display, icon, center, sliders_top() + (compact() ? 23 : 30));
         display.drawRoundRect(center - 9, top - 8, 18, bottom - top + 16, 8, TFT_BLACK);
         display.fillRoundRect(center - 6, thumb, 12, bottom - thumb + 5, 4, TFT_BLACK);
         display.fillCircle(center, thumb, 17, TFT_WHITE);
         display.drawCircle(center, thumb, 17, TFT_BLACK);
-        display.fillCircle(center, thumb, 6, TFT_BLACK);
+        display.drawCircle(center, thumb, 16, TFT_BLACK);
         draw_column_text(label, center, bottom + 26 + _line_height / 2, width - 12);
     }
 
-    static void draw_radio_icon(Radio radio, int x, int y, uint16_t ink, uint16_t background) {
-        auto &display = M5.Display;
+    bool enabled(Radio r) const { return _radio_state & (1u << unsigned(r)); }
+    bool available(Radio r) const { return _radio_state & (1u << (radio_count + unsigned(r))); }
+    bool waiting(Radio r) const { return Radio(_radio_state >> job_shift) == r; }
+
+    std::string link_label(Radio radio) const {
+        using ui_locale::TextId;
+        using ui_locale::text;
+        if (waiting(radio)) return text(TextId::PleaseWait);
+        if (!enabled(radio)) return text(TextId::Off);
+#if CONFIG_IDF_TARGET_ESP32S31
         if (radio == Radio::Wifi) {
-            draw_icon_1bpp(display, ui_icons::wifi_large, x, y, ink, background);
-        } else {
-            const auto &icon = radio == Radio::Bluetooth ? ui_icons::bluetooth : ui_icons::mobile_data_large;
-            draw_icon_1bpp(display, icon, x, y, ink, background);
+            wifi_ap_record_t ap{};
+            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+                const auto *ssid = reinterpret_cast<const char *>(ap.ssid);
+                if (*ssid) return std::string(ssid, strnlen(ssid, sizeof(ap.ssid)));
+                return text(TextId::LinkConnected);
+            }
+            if (wifi_setting_background_busy()) return text(TextId::MediaConnecting);
+        } else if (bluetooth_audio_connected()) {
+            char name[64]{};
+            if (bluetooth_audio_get_peer_name(name, sizeof(name))) return name;
+            return text(TextId::LinkConnected);
+        }
+#endif
+        return text(TextId::LinkDisconnected);
+    }
+
+    void update_links() {
+        const auto wifi = link_label(Radio::Wifi);
+        const auto bt = link_label(Radio::Bluetooth);
+        if (wifi != _wifi_name || bt != _bt_name) {
+            _wifi_name = wifi;
+            _bt_name = bt;
+            _dirty |= RADIO_DIRTY;
         }
     }
 
-    void draw_radios() const {
-        auto &display = M5.Display;
-        display.fillRect(0, radio_top(), display.width(), radio_height, TFT_WHITE);
-        const auto changing = Radio(_radio_state >> 6);
-        for (int i = 0; i < int(Radio::Count); ++i) {
-            const int width = radio_width(), x = column_center(i, int(Radio::Count));
-            const bool available = _radio_state & (1u << (i + 3));
-            const bool waiting = changing == Radio(i);
-            const bool on = available && !waiting && (_radio_state & (1u << i));
-            const uint16_t ink = !available || waiting ? TFT_DARKGRAY : on ? TFT_WHITE : TFT_BLACK;
-            const uint16_t background = on ? TFT_BLACK : TFT_WHITE;
-            if (on) display.fillRoundRect(x - width / 2, radio_top(), width, radio_height, 18, background);
-            else display.drawRoundRect(x - width / 2, radio_top(), width, radio_height, 18, ink);
-            draw_radio_icon(Radio(i), x, radio_top() + radio_height / 2, ink, background);
+    void draw_connection(Radio radio, int column, const IconBitmap1bpp &icon,
+                         ui_locale::TextId title, const std::string &name) const {
+        auto &d = M5.Display;
+        const int left = column_x(column,2) + gap/2, width = column_width(2)-gap;
+        const int cy = radio_top()+radio_height()/2;
+        const bool on = enabled(radio);
+        const auto ink = available(radio) && !waiting(radio) ? TFT_BLACK : TFT_DARKGRAY;
+        d.drawRoundRect(left,radio_top(),width,radio_height(),20,ink);
+        d.drawRoundRect(left+1,radio_top()+1,width-2,radio_height()-2,19,ink);
+        const int cx = left + (compact() ? 46 : 55);
+        const int radius = compact() ? 31 : 35;
+        if (on) d.fillCircle(cx,cy,radius,ink);
+        else d.drawCircle(cx,cy,radius,ink);
+        draw_icon_1bpp(d,icon,cx,cy,on ? TFT_WHITE : ink,on ? ink : TFT_WHITE);
+        const int x = cx+radius+16, available_width = left+width-x-12;
+        const int px = std::min(_font_px, compact() ? 22 : 26);
+        const int offset = compact() ? 18 : 22;
+        const auto line = [&](const std::string &label, int y, int size) {
+            const auto clipped = system_font::ellipsize(label,available_width,size);
+            system_font::draw_left_sized(d,clipped,x,system_font::centered_y(clipped,y,size),size);
+        };
+        line(ui_locale::text(title),cy-offset,px);
+        line(name,cy+offset,std::min(px,25));
+    }
+
+    void draw_quick(int column, Radio radio, const IconBitmap1bpp &icon) const {
+        auto &d = M5.Display;
+        const bool lock = radio == Radio::Count;
+        const bool on = !lock && enabled(radio);
+#if CONFIG_IDF_TARGET_ESP32S31
+        const bool active = lock || (available(radio) && !waiting(radio));
+#else
+        const bool active = false;
+#endif
+        const auto ink = active ? TFT_BLACK : TFT_DARKGRAY;
+        const int x = column_x(column,3)+gap/2, width = column_width(3)-gap;
+        if (on) d.fillRoundRect(x,quick_top(),width,quick_height(),20,ink);
+        else {
+            d.drawRoundRect(x,quick_top(),width,quick_height(),20,ink);
+            d.drawRoundRect(x+1,quick_top()+1,width-2,quick_height()-2,19,ink);
         }
+        draw_icon_1bpp(d,icon,column_center(column,3),quick_top()+quick_height()/2,
+                       on ? TFT_WHITE : ink,on ? ink : TFT_WHITE);
+    }
+
+    void draw_radios() const {
+        M5.Display.fillRect(0,radio_top(),M5.Display.width(),quick_top()+quick_height()-radio_top(),TFT_WHITE);
+        draw_connection(Radio::Wifi,0,ui_icons::wifi_large,ui_locale::TextId::Wlan,_wifi_name);
+        draw_connection(Radio::Bluetooth,1,ui_icons::bluetooth,ui_locale::TextId::Bluetooth,_bt_name);
+        draw_quick(0,Radio::Data,ui_icons::mobile_data_large);
+        draw_quick(1,Radio::Airplane,ui_icons::airplane);
+        draw_quick(2,Radio::Count,ui_icons::screen_lock);
     }
 
     void draw() {
@@ -494,7 +600,7 @@ private:
         draw_battery();
         if (control_center_memory_visible()) draw_psram();
         M5.Display.drawFastHLine(0, panel_height()-1, M5.Display.width(), TFT_BLACK);
-        M5.Display.fillRoundRect(M5.Display.width()/2-30, panel_height()-14, 60, 4, 2, TFT_BLACK);
+        M5.Display.fillRoundRect(M5.Display.width()/2-39, panel_height()-22, 78, 6, 2, TFT_BLACK);
         M5.Display.display(0, 0, M5.Display.width(), panel_height());
         M5.Display.endWrite();
         _dirty = false; _last_draw = lgfx::millis();
