@@ -34,7 +34,7 @@
 #include "map/AmapConfig.h"
 #include "map/MapCache.h"
 #include "activities/OfflineMapPickerActivity.h"
-#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
+#if CONFIG_IDF_TARGET_ESP32S31
 #include "activities/PhoneRingtonePickerActivity.h"
 #include "audio/phone_ringtone.h"
 #endif
@@ -3053,20 +3053,23 @@ private:
             [this, mode] { show_result(audio_radio_set_output_mode(mode)); draw(false); }, false);
     }
 
-#if CONFIG_MYPAPER_S31_CELLULAR
-    static std::string tone_name(bool sms) {
+    static std::string tone_name(RingtoneKind kind) {
         char path[384]{};
-        if (sms) sms_notification_get_path(path, sizeof(path));
+        if (kind == RingtoneKind::Alarm) {
+            clock_alarm_get_path(path, sizeof(path));
+            if (!path[0]) return text(TextId::DefaultRingtone);
+        } else if (kind == RingtoneKind::Sms) sms_notification_get_path(path, sizeof(path));
         else phone_ringtone_get_path(path, sizeof(path));
         const std::string name = path;
         const auto slash = name.find_last_of('/');
         return slash == std::string::npos ? name : name.substr(slash + 1);
     }
 
+#if CONFIG_MYPAPER_S31_CELLULAR
     void select_tone(bool sms) {
         launch_phone_ringtone_picker([this, sms](const std::string &path) {
             show_result(sms ? sms_notification_set_path(path.c_str()) : phone_ringtone_set_path(path.c_str()));
-        }, sms);
+        }, sms ? RingtoneKind::Sms : RingtoneKind::Phone);
     }
 
     void add_tone_switch(bool sms) {
@@ -3081,7 +3084,7 @@ private:
             draw(false);
         }, false, enabled);
         if (enabled) {
-            add(sms ? TextId::ChooseSmsTone : TextId::ChooseRingtone, tone_name(sms),
+            add(sms ? TextId::ChooseSmsTone : TextId::ChooseRingtone, tone_name(sms ? RingtoneKind::Sms : RingtoneKind::Phone),
                 [this, sms] { select_tone(sms); });
         }
     }
@@ -3224,6 +3227,11 @@ private:
                 group(TextId::Messages);
             }
 #endif
+            add(TextId::AlarmRingtone, tone_name(RingtoneKind::Alarm), [this] {
+                launch_phone_ringtone_picker([this](const std::string &path) {
+                    show_result(clock_alarm_set_path(path.c_str()));
+                }, RingtoneKind::Alarm);
+            });
             break;
 #if CONFIG_MYPAPER_S31_CELLULAR
         case TextId::Phone:

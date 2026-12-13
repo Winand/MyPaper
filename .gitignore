@@ -38,6 +38,7 @@ build/
 /firmware-release/*.zip
 !/firmware-release/MyPaperS31-offline.zip
 !main/spiffs/fonts/reader.bin
+!sdcard/.reader/calendar/calendar.bin
 *.elf
 *.map
 flasher_args.json # Generated in build directory

@@ -62,7 +62,7 @@ esp_err_t settings_restore_defaults()
 {
     static constexpr const char *names[] = {
         "wifi_cfg", "cellular_s31", "frontlight", "frontlight_s31", "home_ui", "time_basis", "ds_chat", "amap", "charger",
-        "reader_style", "reader_ai", "rss_reader", "reader_bg", "rss_reader_bg", "standby_bg",
+        "reader_style", "reader_ai", "rss_reader", "reader_bg", "rss_reader_bg", "standby_bg", "clock_alarm",
         "reader_cover", "rss_reader_cover", "script_mode", "writing_mode",
         "audio_out", last_played::nvs_namespace, "text_input", "system_ui", "system_font", "bookshelf_ui", "xhs_reader", "qweather"
     };

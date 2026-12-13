@@ -24,6 +24,8 @@ TaskHandle_t worker = nullptr;
 bool countdown_on = false, call_on = false, call_pulse = false, motor_on = false;
 int64_t call_requested_at = 0;
 int64_t call_start = 0;
+int64_t alarm_end = 0;
+bool alarm_pulse = false;
 unsigned sms_edges = 0;
 int64_t sms_next_edge = 0, sms_deadline = 0;
 bool sms_pulse = false;
@@ -37,7 +39,7 @@ void clear_sms_locked()
 // The countdown and the call keep their existing motor patterns.
 bool apply_locked()
 {
-    const bool wanted = countdown_on || call_pulse || sms_pulse;
+    const bool wanted = countdown_on || call_pulse || alarm_pulse || sms_pulse;
     if (motor_on == wanted) return true;
     const bool written = wanted ? m5::In_I2C.bitOn(io_address, 2, motor, 100000)
                                 : m5::In_I2C.bitOff(io_address, 2, motor, 100000);
@@ -63,6 +65,14 @@ void run(void *)
                 const int64_t left = (call_pulse ? pulse_us : interval_us) - phase;
                 wait = pdMS_TO_TICKS((left + 999) / 1000);
                 wait = std::max<TickType_t>(1, wait);
+            }
+            if (now >= alarm_end) alarm_end = 0;
+            alarm_pulse = false;
+            if (alarm_end && !call_on) {
+                const auto phase = (alarm_end - now) % 1000000;
+                alarm_pulse = phase >= 700000;
+                const auto left = alarm_pulse ? phase - 700000 : phase;
+                wait = std::min(wait, std::max<TickType_t>(1, pdMS_TO_TICKS((left + 999)/1000)));
             }
             if (!apply_locked()) {
                 if (sms_edge) sms_pulse = !sms_pulse;
@@ -106,6 +116,17 @@ bool set_countdown(bool on)
     }
     countdown_on = previous;
     return false;
+}
+
+void set_alarm(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(guard);
+    if (enabled && !ensure_worker_locked()) {
+        ESP_LOGW("S31_VIBRATION", "alarm worker unavailable");
+        return;
+    }
+    alarm_end = enabled ? esp_timer_get_time() + 30000000 : 0;
+    if (worker) xTaskNotifyGive(worker);
 }
 
 void set_incoming_call(bool enabled)

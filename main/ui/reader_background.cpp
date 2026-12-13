@@ -651,6 +651,26 @@ bool standby_wallpaper_draw(lgfx::LGFXBase& gfx, int width, int height) {
     return standby_wallpaper_prepare(width, height)
         && standby_settings.reader_background_draw(gfx, width, height);
 }
+bool standby_wallpaper_draw_media(lgfx::LGFXBase& gfx, int width, int height) {
+    if (!standby_wallpaper_prepare(width, height)) return false;
+    // Compress the illustration below the controls for wallpapers with a blank
+    // upper half. The in-memory copy is discarded after entry, never saved.
+    auto *pixels = standby_settings.background_cache;
+    if (width == 684 && height == 1216 && pixels) {
+        constexpr int stride = 684 / 2, source = 606, dest = 766;
+        bool blank = true;
+        for (int i = 0; i < source * stride; ++i) {
+            if (pixels[i] != 0xff) { blank = false; break; }
+        }
+        if (blank) {
+            for (int y = height - 1; y >= dest; --y) {
+                const int from = source + (y - dest) * (height - source) / (height - dest);
+                std::memmove(pixels + y * stride, pixels + from * stride, stride);
+            }
+        }
+    }
+    return standby_settings.reader_background_draw(gfx, width, height);
+}
 void standby_wallpaper_release() { standby_settings.release_cache(); }
 
 bool reader_book_cover_prepare(const char *path, int width, int height, lgfx::LGFXBase *reading_page) {

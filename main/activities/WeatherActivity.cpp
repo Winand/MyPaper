@@ -8,6 +8,10 @@
 #include "ui/UiLocale.h"
 #include "ui/icon_bitmap_1bpp.h"
 #include "weather/Weather.h"
+#include "weather/WeatherSnapshot.h"
+#include "time/time_basis.h"
+#include "esp_log.h"
+#include <ctime>
 #include "weather/WeatherIconData.h"
 #include <algorithm>
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -46,6 +50,39 @@ Cache *weather_cache(bool create = false)
 Cache cache;
 Cache *weather_cache(bool = false) { return &cache; }
 #endif
+
+constexpr const char *snapshot_path="/sdcard/.reader/weather/forecast.bin";
+
+void restore_weather(const weather::Config &config,const weather::Place &place)
+{
+    if (!config.ready() || !place.valid(config.source)) return;
+    auto *entry=weather_cache(true);
+    if (!entry || entry->forecast.available()) return;
+    int64_t saved=0;
+    if (!weather::disk::load(entry->forecast,place,config,uint8_t(ui_locale::get()),saved,snapshot_path)) return;
+    entry->place=place;
+    entry->source=config.source;
+    entry->language=ui_locale::get();
+    entry->host=config.host;
+    // millis() starts over on reboot. Unknown or adjusted wall clocks require refresh.
+    const int64_t now=std::time(nullptr);
+    const uint32_t age=time_basis_system_clock_valid() && saved>0 && saved<=now && now-saved<cache_ms/1000
+        ? uint32_t(now-saved)*1000 : cache_ms;
+    entry->fetched_at=lgfx::millis()-age;
+    ESP_LOGI("WEATHER","SD cache restored: hours=%u days=%u stale=%d",
+        unsigned(entry->forecast.hours_used),unsigned(entry->forecast.days_used),age>=cache_ms);
+}
+
+void persist_weather(const Cache &entry,const weather::Config &config,bool complete)
+{
+    const auto make_dir=[](const char *path){ return mkdir(path,0755)==0 || errno==EEXIST; };
+    const int64_t saved=complete && time_basis_system_clock_valid()?std::time(nullptr):0;
+    if (!make_dir("/sdcard/.reader") || !make_dir("/sdcard/.reader/weather") ||
+        !weather::disk::save(entry.forecast,entry.place,config,uint8_t(entry.language),saved,snapshot_path))
+        ESP_LOGW("WEATHER","SD cache unavailable, retaining memory cache");
+    else ESP_LOGI("WEATHER","SD cache saved: hours=%u days=%u",unsigned(entry.forecast.hours_used),
+                  unsigned(entry.forecast.days_used));
+}
 
 const char *language()
 {
@@ -95,14 +132,14 @@ void end_page()
     M5.Display.endWrite();
 }
 
-void icon(int code, int cx, int cy, int size)
+void icon(int code, int cx, int cy, int size, bool inverse = false)
 {
     using namespace weather::icons;
     const auto found = std::lower_bound(std::begin(conditions), std::end(conditions), code,
         [](const Icon &entry, int value) { return entry.code < value; });
     const auto &entry = found != std::end(conditions) && found->code == code ? *found : conditions[std::size(conditions) - 1];
     draw_icon_1bpp(M5.Display, {entry.bitmap, edge, edge, edge / 8, sizeof(entry.bitmap), edge / 2, edge / 2},
-                  cx, cy, TFT_BLACK, TFT_WHITE, size, size);
+                  cx, cy, inverse ? TFT_WHITE : TFT_BLACK, inverse ? TFT_BLACK : TFT_WHITE, size, size);
 }
 
 TextId error_text(weather::Error error)
@@ -382,7 +419,11 @@ private:
                cached->language == ui_locale::get();
     }
 
-    void show_cached() { _forecast = cache_matches() ? weather_cache()->forecast : weather::Forecast{}; }
+    void show_cached()
+    {
+        restore_weather(_config,_place);
+        _forecast = cache_matches() ? weather_cache()->forecast : weather::Forecast{};
+    }
 
     void cancel()
     {
@@ -422,7 +463,8 @@ private:
         } else if (job->forecast.available()) {
             auto &fresh = job->forecast;
             if (std::isfinite(fresh.now.temperature)) _forecast.now = std::move(fresh.now);
-            _forecast.air_quality = std::move(fresh.air_quality);
+            if (!fresh.air_quality.empty() || job->error == weather::Error::None)
+                _forecast.air_quality = std::move(fresh.air_quality);
             if (fresh.hours_used) {
                 _forecast.hours = std::move(fresh.hours);
                 _forecast.hours_used = fresh.hours_used;
@@ -434,8 +476,14 @@ private:
             }
             // Keep partial/stale weather visible, but permit a retry on reentry.
             if (auto *cached = weather_cache(true)) {
-                *cached = {_forecast, _place, _config.host, _config.source, ui_locale::get(),
-                           job->error == weather::Error::None ? lgfx::millis() : lgfx::millis() - cache_ms};
+                const bool complete = job->error == weather::Error::None;
+                cached->forecast = _forecast;
+                cached->place = _place;
+                cached->host = _config.host;
+                cached->source = _config.source;
+                cached->language = ui_locale::get();
+                cached->fetched_at = lgfx::millis() - (complete ? 0 : cache_ms);
+                persist_weather(*cached, _config, complete);
             }
         }
         _dirty = true;
@@ -654,6 +702,24 @@ private:
     }
 };
 } // namespace
+
+const weather::Forecast *weather::calendar_forecast(std::string &city)
+{
+    const auto config = load_config();
+    const auto place = load_place(config.source);
+    restore_weather(config,place);
+    const auto *entry = weather_cache();
+    if (!entry || !entry->forecast.days_used || entry->language != ui_locale::get()) return nullptr;
+    if (!config.ready() || config.source != entry->source || config.host != entry->host ||
+        !same_place(entry->place, place)) return nullptr;
+    city = entry->place.name;
+    return &entry->forecast;
+}
+
+void weather::calendar_icon(int code, int x, int y, int size, bool inverse)
+{
+    icon(code, x, y, size, inverse);
+}
 
 void launch_weather() { ActivityManager::instance().push(new WeatherActivity()); }
 void launch_weather_settings() { ActivityManager::instance().push(new Setup()); }

@@ -1,0 +1,48 @@
+﻿<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>S31 · 待机预览</title>
+<style>
+*{box-sizing:border-box}body{overflow-x:hidden;background:#e6e5e0;margin:0;font-family:'Microsoft YaHei','PingFang SC',sans-serif;color:black}button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}nav{display:flex;gap:6px;justify-content:center;align-items:center;flex-wrap:wrap;margin:14px auto;font-size:14px}nav button{padding:8px 14px;border:1px solid #999;border-radius:22px}nav button.on{background:#171717;color:white}#wrap{margin:auto}main{transform-origin:0 0;display:flex;gap:28px}.page{background:white;position:relative;width:684px;height:1216px;flex:none;text-align:center;overflow:hidden}.page>*{position:absolute;left:0;width:100%}.time{font:300 160px/1 'Segoe UI Light','Segoe UI',sans-serif;letter-spacing:-4px;top:60px;display:flex;justify-content:center;align-items:center;font-variant-numeric:tabular-nums}.time i{width:14px;height:14px;border-radius:50%;background:black;box-shadow:0 50px black;margin:-12px 22px 0 24px}.date{top:248px;letter-spacing:2px;font-size:35px;font-weight:600}.lunar{top:311px;font-size:26px;letter-spacing:2px;display:flex;align-items:center;justify-content:center;gap:19px}.lunar:before,.lunar:after{content:"";height:2px;background:#aaa;width:44px}.notice{top:375px;height:60px;display:flex;align-items:center;justify-content:center;gap:55px}.item{display:flex;align-items:center;gap:12px;font:600 31px 'Segoe UI',sans-serif}.item svg{width:36px;height:36px}.media{top:465px;left:82px;width:520px;border-top:2px solid #bbb;padding-top:27px}.details{display:flex;text-align:left;align-items:center;gap:25px;height:96px}.details svg{width:96px;height:96px;flex:none}.details b{display:block;font-size:33px;line-height:1.4}.details span{display:block;margin-top:8px;font-size:24px;color:#333}.track{height:62px;margin-top:23px}.bar{height:5px;background:#bbb}.bar div{height:100%;background:black;width:42%;position:relative}.bar div:after{content:"";position:absolute;width:15px;height:15px;border-radius:50%;background:black;right:-6px;top:-5px}.times{display:flex;justify-content:space-between;margin-top:8px;font:23px 'Segoe UI',sans-serif}.live{display:flex;align-items:center;gap:26px;justify-content:center;font-size:24px}.live:before,.live:after{content:"";flex:1;background:#aaa;height:2px}.buttons{display:flex;justify-content:space-between;width:436px;margin:-14px auto 0}.buttons button{width:100px;height:100px;display:grid;place-items:center}.buttons svg{width:49px;height:49px}.buttons button:nth-child(2){border-radius:50%;background:black;color:white}.buttons button:active{opacity:.6}canvas{bottom:0;display:block}.plain canvas,.clean .notice{display:none}.shot nav{display:none}.shot #wrap{margin:0}.shot main{transform:none}
+</style><nav><button data-mode="0">普通待机</button><button data-mode="1">音乐</button><button data-mode="2">收音机</button><button data-mode="3">并排对比</button><button id="msg">未读提醒</button><button id="art">山水壁纸</button></nav><div id="wrap"><main></main></div>
+<script>
+const $=s=>document.querySelector(s),main=$('main'),body=document.body,shot=location.search.includes('shot');
+let mode=shot?3:1;
+const svg=(p,n=48)=>'<svg viewBox="0 0 '+n+' '+n+'" fill="currentColor" aria-hidden="true">'+p+'</svg>';
+const sms=svg('<path d="M24 5C11 5 2 13 2 23c0 6 3 11 9 15l-3 7 12-4c15 2 26-7 26-18C46 13 37 5 24 5"/>');
+const phone=svg('<path d="M6 5Q12 0 15 5L21 15Q22 18 16 22Q19 28 27 32L32 27Q34 26 37 28L45 34Q49 38 42 44C32 52 -8 17 6 5"/>');
+const vinyl=svg('<circle cx="48" cy="48" r="47"/><g stroke="#888" stroke-width="1" fill="none">'+[26,30,34,38,42].map(r=>'<circle cx="48" cy="48" r="'+r+'"/>').join('')+'</g><circle cx="48" cy="48" r="18" fill="white"/><circle cx="48" cy="48" r="4"/>',96);
+const radio=svg('<path stroke="black" stroke-width="5" d="M10 30L78 6"/><rect x="2" y="24" width="92" height="65" rx="10"/><circle cx="31" cy="56" r="19" fill="white"/><circle cx="31" cy="56" r="13"/><path stroke="white" stroke-width="4" d="M59 45H83M59 55H83M59 65H75"/>',96);
+const step=flip=>svg('<path '+(flip?'transform="translate(48 0) scale(-1 1)"':'')+' d="M6 8Q6 4 10 7L33 22V8Q33 6 36 6H39Q42 6 42 9V39Q42 42 39 42H36Q33 42 33 39V26L10 41Q6 44 6 40Z"/>');
+const pause=svg('<rect x="10" y="6" width="10" height="36" rx="3"/><rect x="28" y="6" width="10" height="36" rx="3"/>'),play=svg('<path d="M12 6Q12 2 16 5L42 22Q45 24 42 26L16 43Q12 46 12 42Z"/>');
+function page(type){
+const el=document.createElement('section');el.className='page';main.append(el);
+el.innerHTML='<canvas width="684" height="450"></canvas><div class="time">08<i></i>26</div><div class="date">12月13日　星期日</div><div class="lunar">丙午年　冬月初五</div><div class="notice"><div class="item">'+sms+'3</div><div class="item">'+phone+'1</div></div>';
+land(el.querySelector('canvas'),!type);
+if(!type)return;
+const isRadio=type==2,data=isRadio?[['中国之声','中央广播电视总台'],['经济之声','中央广播电视总台'],['怀旧好声音','蜻蜓 FM']]:[['过火','张信哲 · 宽容','02:06','05:02'],['晴天','周杰伦 · 叶惠美','01:24','04:29'],['后来','刘若英 · 我等你','03:11','05:41']];
+let k=0,paused=false;const box=document.createElement('div');box.className='media';el.append(box);
+function update(){let [title,sub,a,b]=data[k];
+box.innerHTML='<div class="details">'+(isRadio?radio:vinyl)+'<div><b>'+title+'</b><span>'+sub+'</span></div></div><div class="track">'+(isRadio?'<div class="live">'+(paused?'已暂停':'直播中')+'</div>':'<div class="bar"><div style="width:'+['42','31','56'][k]+'%"></div></div><div class="times"><span>'+a+'</span><span>'+b+'</span></div>')+'</div><div class="buttons"><button aria-label="上一项">'+step(true)+'</button><button aria-label="播放或暂停">'+(paused?play:pause)+'</button><button aria-label="下一项">'+step(false)+'</button></div>';
+box.querySelectorAll('button').forEach((btn,i)=>btn.onclick=()=>{if(i===1)paused=!paused;else{k=(k+i-1+data.length)%data.length;paused=false}update()})}update()}
+function land(canvas,idle){
+if(idle)canvas.style.height='610px';let c=canvas.getContext('2d'),seed=5414;function rand(){seed=seed*16807%2147483647;return seed/2147483647}
+function line(x,y,u,v,w=1,col='#111'){c.strokeStyle=col;c.lineWidth=w;c.beginPath();c.moveTo(x,y);c.lineTo(u,v);c.stroke()}
+const sy=idle?65:106;c.fillStyle='#ccc';c.beginPath();c.ellipse(477,sy,43,idle?32:43,0,0,7);c.fill();
+for(let [x,y,s] of [[177,86,17],[212,65,11],[222,91,8],[274,62,6],[148,105,7]]){c.beginPath();c.moveTo(x-s,y-3);c.quadraticCurveTo(x-s*.35,y-3,x,y+4);c.quadraticCurveTo(x+3,y-4,x+s,y-7);c.quadraticCurveTo(x+5,y-2,x,y+7);c.closePath();c.fillStyle='#222';c.fill()}
+function ridge(points,col,end,forest=0){
+let arr=[],noise=0;for(let i=1;i<points.length;i++){let a=points[i-1],b=points[i];for(let x=a[0];x<b[0];x++){noise=noise*.87+rand()*3-1.5;let y=a[1]+(x-a[0])*(b[1]-a[1])/(b[0]-a[0])+noise+Math.sin(x*.12)*2+Math.sin(x*.046)*3;arr[x]=Math.min(end,y)}}
+let g=c.createLinearGradient(0,Math.min(...arr.filter(Number.isFinite)),0,end);g.addColorStop(0,col);g.addColorStop(1,forest?col:'#fff');c.fillStyle=g;c.beginPath();c.moveTo(points[0][0],end);arr.forEach((y,x)=>c.lineTo(x,y));c.lineTo(arr.length,end);c.fill();
+if(forest)arr.forEach((y,x)=>{if(rand()>.28||y>end-5)return;let h=(.25+rand()**3)*forest*(end-y)/100;line(x,y,x,y-h,1,col);for(let j=0;j<h;j+=1.1){let r=(rand()+.4)*j*.154;line(x-r,y-h+j,x+r,y-h+j,1.6,col)}})}
+ridge([[0,130],[60,148],[130,129],[200,176],[291,131],[314,145],[368,111],[403,145],[420,140],[480,176],[562,137],[645,161],[684,119]],'#bbb',249);
+ridge([[0,112],[79,156],[127,159],[199,213],[271,185],[312,207],[415,177],[458,199],[580,163],[632,130],[684,141]],'#888',272);
+ridge([[0,148],[82,192],[156,207],[198,230],[265,252],[316,266],[413,244],[470,221],[492,225],[535,205],[619,185],[684,154]],'#555',299);
+ridge([[0,191],[75,215],[138,248],[180,251],[255,286],[333,298]],'#555',297,13);
+ridge([[333,300],[408,290],[453,278],[519,270],[572,240],[605,238],[684,207]],'#444',300,14);
+for(let i=0;i<470;i++){let x=rand()*684,y=304+rand()*146;line(x,y,x+rand()*43,y,rand()*1.6,rand()<.2?'#aaa':'#ddd')}
+c.fillStyle='#111';c.beginPath();c.moveTo(351,347);c.quadraticCurveTo(381,352,420,345);c.lineTo(407,354);c.lineTo(364,354);c.fill();line(388,348,391,329,5);line(390,333,400,338,3);line(396,326,408,360,1.6);line(384,327,396,327,2);c.beginPath();c.arc(390,328,4,0,7);c.fill();
+for(let i=0;i<14;i++){let x=358+rand()*42;line(x,358+i,x+rand()*24,358+i,1,'#888')}
+ridge([[0,308],[65,351],[111,369],[175,392],[213,416],[280,432],[357,458]],'#151515',451,48);
+ridge([[440,455],[506,430],[568,425],[603,403],[684,368]],'#333',451,30);
+let im=c.getImageData(0,0,684,450),p=im.data;for(let i=0;i<p.length;i+=4){if(!p[i+3])continue;let v=255-(255-p[i])*p[i+3]/255;v=Math.min(255,Math.max(0,17*Math.round((v+(rand()-.5)*15)/17)));p[i]=p[i+1]=p[i+2]=v;p[i+3]=255}c.putImageData(im,0,0)}
+function size(){let w=mode===3?2108:684,s=shot?1:Math.min((innerWidth-24)/w,(innerHeight-$('nav').offsetHeight-44)/1216,1);main.style.transform='scale('+s+')';main.style.width=w+'px';$('#wrap').style.cssText='width:'+w*s+'px;height:'+1216*s+'px'}
+function render(){main.replaceChildren();(mode===3?[0,1,2]:[mode]).forEach(page);document.querySelectorAll('[data-mode]').forEach(b=>{b.classList.toggle('on',+b.dataset.mode===mode);b.onclick=()=>{mode=+b.dataset.mode;render()}});size()}
+if(shot)body.classList.add('shot');for(const [id,cl] of [['msg','clean'],['art','plain']]){$('#'+id).className='on';$('#'+id).onclick=e=>e.currentTarget.classList.toggle('on',!body.classList.toggle(cl))}onresize=size;render()
+</script></html>

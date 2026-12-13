@@ -10,6 +10,10 @@
 
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "boards/MyPaperS31/StandbyS31.h"
+#include "clock/Alarm.h"
+#include "time/time_basis.h"
+#include <ctime>
+#include <cstdio>
 #endif
 
 #include <esp_timer.h>
@@ -30,8 +34,15 @@ constexpr int digit_width = 32;
 constexpr int colon_width = 12;
 constexpr int digit_height = 48;
 constexpr bottom_tab_bar::Tab<IconBitmap1bpp> clock_tabs[] = {
+#if CONFIG_IDF_TARGET_ESP32S31
+    {TextId::ClockAlarmTab, &ui_icons::bell},
+#else
     {TextId::ClockPomodoroTab, &ui_icons::tab_clock},
+#endif
     {TextId::ClockTimerTab, &ui_icons::tab_timer},
+#if CONFIG_IDF_TARGET_ESP32S31
+    {TextId::ClockPomodoroTab, &ui_icons::tab_clock},
+#endif
 };
 
 pomodoro::Timer timer;
@@ -107,6 +118,9 @@ public:
         const auto current = countdown::snapshot();
         _countdown = current.alerting || current.state == countdown::State::Running ||
                      current.state == countdown::State::Paused;
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (!_countdown && !timer.running() && timer.state()!=State::Paused) select_tab(0);
+#endif
         draw_page(now);
     }
 
@@ -122,6 +136,21 @@ public:
     {
         const auto now = esp_timer_get_time();
         const bool phase_changed = timer.update(now);
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (_alarm) {
+            if (!edited && draft.enabled!=clock_alarm::setting().enabled) {
+                draft=clock_alarm::setting();
+                saved=false;
+                _dirty=true;
+            }
+            if (!M5.Display.displayBusy() && !touch_input_needs_fast_poll()) {
+                if (_dirty) draw_page(now);
+                else alarm_progress(Layout(false),true);
+            }
+            StatusBarActivity::loop();
+            return;
+        }
+#endif
         if (!_countdown && phase_changed) _dirty = true;
         const auto current = countdown::snapshot();
         if (_countdown && (current.state != _last_timer_state || current.alerting != _last_alerting))
@@ -152,9 +181,12 @@ public:
         const Layout layout(_countdown);
         const int tab = bottom_tab_bar::layout(clock_tabs).tab_at(event.x, event.y);
         if (tap && tab >= 0) {
-            select_tab(tab == 1);
+            select_tab(tab);
             return true;
         }
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (_alarm) return alarm_touch(event,layout,tap);
+#endif
         if (_countdown && countdown::snapshot().state == countdown::State::Ready) {
             for (int field = 0; field < 3; ++field) {
                 for (const bool increase : {true, false}) {
@@ -184,7 +216,7 @@ public:
                 ActivityManager::instance().pop();
                 return true;
             case APP_KEY_EXTRA:
-                select_tab(!_countdown);
+                select_tab((active_tab()+1)%std::size(clock_tabs));
                 return true;
             case APP_KEY_OK:
                 activate(_focus == 1 ? 1 : 0);
@@ -206,6 +238,102 @@ public:
     }
 
 private:
+#if CONFIG_IDF_TARGET_ESP32S31
+    bool _alarm = false;
+    clock_alarm::Setting draft{};
+    bool edited=false, saved=false;
+    int64_t shown_due=0, shown_minute=-1;
+    void alarm_progress(const Layout &layout, bool partial) {
+        const auto due=clock_alarm::scheduled_utc();
+        const auto now=std::time(nullptr);
+        if (!due || edited || !draft.enabled || now>=due) return;
+        if (partial && shown_due==due && shown_minute==now/60) return;
+        shown_due=due;
+        shown_minute=now/60;
+        char when[24]{}, info[96]{};
+        if (!time_basis_format_utc(due,when,sizeof(when),nullptr)) return;
+        const int minutes=int((due-now+59)/60);
+        std::snprintf(info,sizeof(info),"%s   剩余 %d小时%02d分",when+5,minutes/60,minutes%60);
+        auto &g=M5.Display;
+        const int y=layout.at(13);
+        if (partial) {
+            g.startWrite();
+            g.setEpdMode(epd_mode_t::epd_text);
+            g.fillRect(0,y-20,layout.width,40,TFT_WHITE);
+        }
+        centered(info,layout.width/2,y,layout.width-2*inset,24);
+        if (partial) {
+            g.display(0,y-20,layout.width,40);
+            g.endWrite();
+        }
+    }
+
+    void alarm_action(int action) {
+        draft.enabled=action==0;
+        _start_failed=!clock_alarm::save(draft);
+        saved=!_start_failed;
+        edited=_start_failed;
+        _dirty=true;
+    }
+    bool alarm_touch(const TouchEvent &e, const Layout &layout, bool tap) {
+        for (int field=0;field<2;++field) {
+            for (bool up:{true,false}) {
+                if (!layout.adjust(field,up).contains(e.x,e.y)) continue;
+                int step=(tap?1:10)*(up?1:-1);
+                int h=draft.minute/60, m=draft.minute%60;
+                if (field==0) h=(h+step+24)%24;
+                else m=(m+step+60)%60;
+                draft.minute=h*60+m;
+                edited=_dirty=true;
+                saved=_start_failed=false;
+                return true;
+            }
+        }
+        if (!tap) return true;
+        if (e.y>=layout.at(55) && e.y<layout.at(64)) {
+            draft.repeat=clock_alarm::Repeat((int(draft.repeat)+1)%4);
+        } else if (e.y>=layout.at(64) && e.y<layout.at(73)) {
+            draft.sound=!draft.sound;
+        } else {
+            for (int i=0;i<2;++i) if (layout.button(i).contains(e.x,e.y)) alarm_action(i);
+            return true;
+        }
+        edited=_dirty=true;
+        saved=_start_failed=false;
+        return true;
+    }
+    void draw_alarm(const Layout &layout,int px) {
+        auto &g=M5.Display;
+        const int mid=layout.width/2;
+        const char *modes[]={"仅一次","每天","周一至周五","周六和周日"};
+        const char *status=_start_failed?"保存失败，请检查系统时间":
+            edited?"尚未保存":draft.enabled?(saved?"已保存并开启":"闹钟已开启"):"闹钟已关闭";
+        centered(status,mid,layout.at(7),layout.width-2*inset,px);
+        alarm_progress(layout,false);
+        draw_digits(layout,draft.minute,true);
+        for (int i=0;i<2;++i) for (bool up:{true,false}) {
+            auto r=layout.adjust(i,up);
+            g.drawRoundRect(r.x,r.y,r.w,r.h,8,TFT_BLACK);
+            centered(up?"+":"-",layout.field_center(i),r.y+r.h/2,r.w-8,px);
+        }
+        for (int i=0;i<2;++i) {
+            int y=layout.at(59+9*i);
+            centered(i?"提醒":"重复",inset+60,y,120,px);
+            centered(i?(draft.sound?"铃声和振动":"仅振动"):modes[draft.repeat],
+                     layout.width-inset-170,y,320,std::min(px,36));
+            g.drawFastHLine(inset,layout.at(64+9*i),layout.width-2*inset,0xbdf7);
+            auto r=layout.button(i);
+            if (!i) g.fillRoundRect(r.x,r.y,r.w,r.h,12,TFT_BLACK);
+            else g.drawRoundRect(r.x,r.y,r.w,r.h,12,TFT_BLACK);
+            centered(i?"关闭":"保存并开启",r.x+r.w/2,r.y+r.h/2,r.w-16,px,
+                     i?TFT_BLACK:TFT_WHITE,i?TFT_WHITE:TFT_BLACK);
+            if (_focus==i) g.fillRect(r.x+r.w/2-18,r.y+r.h+8,36,4,TFT_BLACK);
+        }
+        centered("待机可提醒，关机不提醒",mid,layout.at(94),layout.width-2*inset,24);
+    }
+#else
+    static constexpr bool _alarm=false;
+#endif
     bool _shown = false, _dirty = true;
     bool _countdown = false, _last_alerting = false, _start_failed = false;
     countdown::State _last_timer_state = countdown::State::Ready;
@@ -215,16 +343,32 @@ private:
 #endif
     std::array<char, 8> _digits{};
 
-    void select_tab(bool countdown)
+    int active_tab() const {
+        if (_countdown) return 1;
+        return !_alarm && std::size(clock_tabs)==3 ? 2 : 0;
+    }
+
+    void select_tab(int tab)
     {
-        if (countdown == _countdown) return;
-        _countdown = countdown;
+        if (tab == active_tab()) return;
+#if CONFIG_IDF_TARGET_ESP32S31
+        _alarm=tab==0;
+        if (_alarm) {
+            draft=clock_alarm::setting();
+            edited=saved=false;
+        }
+#endif
+        _start_failed=false;
+        _countdown = tab==1;
         _focus = -1;
         _dirty = true;
     }
 
     void activate(int index)
     {
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (_alarm) { alarm_action(index); return; }
+#endif
         if (_countdown) {
             _start_failed = false;
             if (index == 1) countdown::reset();
@@ -369,6 +513,10 @@ private:
         display.fillScreen(TFT_WHITE);
         draw_header(text(TextId::Clock));
         TextId primary = TextId::PomodoroStart;
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (_alarm) draw_alarm(layout,px);
+        else
+#endif
         if (_countdown) {
             const auto current = countdown::snapshot();
             _last_timer_state = current.state;
@@ -382,8 +530,8 @@ private:
             if (timer.running()) primary = TextId::PomodoroPause;
             else if (timer.state() == State::Paused) primary = TextId::PomodoroResume;
         }
-        draw_buttons(layout, primary, px);
-        bottom_tab_bar::draw(clock_tabs, int(_countdown));
+        if (!_alarm) draw_buttons(layout, primary, px);
+        bottom_tab_bar::draw(clock_tabs, active_tab());
         display.display();
         display.endWrite();
         _dirty = false;

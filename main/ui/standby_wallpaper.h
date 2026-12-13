@@ -6,4 +6,5 @@ ReaderBackgroundResult standby_wallpaper_set(const char* path, int width, int he
 bool standby_wallpaper_clear();
 bool standby_wallpaper_prepare(int width, int height);
 bool standby_wallpaper_draw(lgfx::LGFXBase& gfx, int width, int height);
+bool standby_wallpaper_draw_media(lgfx::LGFXBase& gfx, int width, int height);
 void standby_wallpaper_release();

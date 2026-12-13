@@ -25,12 +25,12 @@ inline State state(const MediaPlayer &player) {
 
 // S31 portrait layout: leave 24 px below the notification strip, even when empty.
 inline constexpr int notice_height = 56;
-inline constexpr int top = 1216 / 3 + notice_height / 2 + 24;
+inline constexpr int top = 465;
 inline constexpr int info_top = top + 24;
-inline constexpr int controls_top = top + 140;
+inline constexpr int controls_top = top + 135;
 inline constexpr int centers[] = {174, 342, 510};
 inline bool hit(int x, int y, MediaPlayer::Action &action) {
-    if (y < top + 197 || y >= top + 315) return false;
+    if (y < top + 190 || y >= top + 301) return false;
     for (int i = 0; i < 3; ++i) {
         if (x >= centers[i]-72 && x < centers[i]+72) {
             action = static_cast<MediaPlayer::Action>(i);
@@ -48,12 +48,12 @@ inline void artwork(const MediaInfo &info) {
     auto &d = M5.Display;
     constexpr float scale = 96.f / 360.f;
     if (!info.cover.empty() &&
-        (p4_jpeg::draw_file(d, info.cover.c_str(), 72, top + 30, 96, 96) ||
-         d.drawJpgFile(info.cover.c_str(), 72, top + 30, 96, 96, 0, 0, scale, scale))) return;
+        (p4_jpeg::draw_file(d, info.cover.c_str(), 82, top + 30, 96, 96) ||
+         d.drawJpgFile(info.cover.c_str(), 82, top + 30, 96, 96, 0, 0, scale, scale))) return;
     const auto id = info.radio ? HomeIconId::Radio : HomeIconId::Music;
     const IconBitmap1bpp icon{home_icon_1bpp_data(id), HOME_ICON_1BPP_WIDTH, HOME_ICON_1BPP_HEIGHT,
                               HOME_ICON_1BPP_STRIDE, HOME_ICON_1BPP_DATA_SIZE, 0, 0};
-    draw_icon_1bpp(d, icon, 72, top + 30, TFT_BLACK, TFT_WHITE, 96, 96);
+    draw_icon_1bpp(d, icon, 82, top + 30, TFT_BLACK, TFT_WHITE, 96, 96);
 }
 
 inline std::string time_label(uint32_t ms) {
@@ -79,6 +79,7 @@ inline void progress(bool radio, State status, uint32_t elapsed, uint32_t durati
             const int played = uint64_t(std::min(elapsed,duration))*520/duration;
             d.fillRect(82, top + 155, 520, 5, 0xBDD7);
             if (played) d.fillRect(82, top + 155, played, 5, TFT_BLACK);
+            d.fillCircle(82 + played, top + 157, 6, TFT_BLACK);
         }
         label(time_label(elapsed), 82, top + 190, 21);
         const std::string total = duration ? time_label(duration) : "--:--";
@@ -88,7 +89,7 @@ inline void progress(bool radio, State status, uint32_t elapsed, uint32_t durati
 
 inline void buttons(State status) {
     auto &d = M5.Display;
-    d.fillRect(76, controls_top + 60, 532, 100, TFT_WHITE);
+    d.fillRect(76, controls_top + 60, 532, 106, TFT_WHITE);
     const bool playing = status == State::Playing || status == State::Connecting;
     const MusicIconId ids[] = {MusicIconId::Previous, playing ? MusicIconId::Pause : MusicIconId::Play,
                                MusicIconId::Next};
@@ -96,35 +97,38 @@ inline void buttons(State status) {
         const auto *icon = music_icons::get(ids[i]);
         if (!icon || !icon_bitmap_1bpp_valid(*icon)) continue;
         const int size = std::max(icon->width, icon->height);
-        draw_icon_1bpp(d, *icon, centers[i], top + 255, TFT_BLACK, TFT_WHITE,
-                       icon->width*50/size, icon->height*50/size);
+        const int y = top + 246;
+        const int scale = i == 1 ? 38 : 42;
+        if (i == 1) d.fillCircle(centers[i], y, 49, TFT_BLACK);
+        draw_icon_1bpp(d, *icon, centers[i], y, i == 1 ? TFT_WHITE : TFT_BLACK,
+                       i == 1 ? TFT_BLACK : TFT_WHITE, icon->width*scale/size, icon->height*scale/size);
     }
 }
 
 inline void frame(const MediaInfo &info, bool entering) {
     auto &d = M5.Display;
     if (entering) {
-        d.fillRoundRect(40, top, 604, 332, 34, TFT_BLACK);
-        d.fillRoundRect(42, top + 2, 600, 328, 32, TFT_WHITE);
+        d.fillRect(0, 445, d.width(), 321, TFT_WHITE);
+        d.fillRect(82, top, 520, 2, 0xBDD7);
     }
     d.fillRect(72, info_top, 540, 108, TFT_WHITE);
     artwork(info);
 }
 
 inline void caption(const MediaInfo &info, const std::string &lyric) {
-    M5.Display.fillRect(190, info_top, 422, 108, TFT_WHITE);
+    M5.Display.fillRect(192, info_top, 420, 108, TFT_WHITE);
     const auto &first = lyric.empty() ? info.title : lyric;
     int px = 34;
-    while (!lyric.empty() && px > 24 && system_font::measure(first, px) > 415) px -= 2;
-    const auto title = system_font::ellipsize(first, 415, px);
+    while (!lyric.empty() && px > 24 && system_font::measure(first, px) > 399) px -= 2;
+    const auto title = system_font::ellipsize(first, 399, px);
     const int baseline = top + 69 - (34 - px) / 2;
-    label(title, 194, baseline, px);
-    label(title, 195, baseline, px);
+    label(title, 203, baseline, px);
+    label(title, 204, baseline, px);
     auto second = info.subtitle;
     if (!lyric.empty()) {
         if (!second.empty()) second += " · ";
         second += info.title;
     }
-    label(system_font::ellipsize(second, 416, 24), 194, top + 110, 24);
+    label(system_font::ellipsize(second, 399, 24), 203, top + 110, 24);
 }
 } // namespace mypaper::board::s31::standby::card

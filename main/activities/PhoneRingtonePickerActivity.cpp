@@ -27,8 +27,8 @@ struct Entry { std::string name; bool directory; };
 
 class PhoneRingtonePickerActivity final : public Activity {
 public:
-    PhoneRingtonePickerActivity(PhoneRingtonePickCallback callback, bool sms)
-        : _callback(std::move(callback)), _sms(sms) {}
+    PhoneRingtonePickerActivity(PhoneRingtonePickCallback callback, RingtoneKind kind)
+        : _callback(std::move(callback)), _kind(kind) {}
 
     void on_create() override { load(ROOT); }
     void on_show() override { draw(); }
@@ -58,7 +58,7 @@ public:
 
 private:
     PhoneRingtonePickCallback _callback;
-    bool _sms;
+    RingtoneKind _kind;
     std::string _path = ROOT;
     std::vector<Entry> _entries;
     int _focus = 0;
@@ -74,6 +74,8 @@ private:
         _path = path;
         _entries.clear();
         _focus = _scroll = 0;
+        if (_kind == RingtoneKind::Alarm && path == ROOT) _entries.push_back({"", false});
+        const auto first_file = _entries.size();
         DIR *dir = opendir(path.c_str());
         if (!dir) return;
         for (dirent *entry = readdir(dir); entry; entry = readdir(dir)) {
@@ -88,7 +90,7 @@ private:
             }
         }
         closedir(dir);
-        std::sort(_entries.begin(), _entries.end(), [](const Entry &a, const Entry &b) {
+        std::sort(_entries.begin() + first_file, _entries.end(), [](const Entry &a, const Entry &b) {
             if (a.directory != b.directory) return a.directory > b.directory;
             return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
         });
@@ -114,7 +116,7 @@ private:
     void select(int index)
     {
         const auto &entry = _entries[static_cast<size_t>(index)];
-        const std::string full = _path + "/" + entry.name;
+        const std::string full = entry.name.empty() ? "" : _path + "/" + entry.name;
         if (entry.directory) { load(full); draw(); return; }
         if (_callback) _callback(full);
         ActivityManager::instance().pop();
@@ -129,7 +131,8 @@ private:
         M5.Display.setEpdMode(epd_mode_t::epd_text);
         M5.Display.fillScreen(TFT_WHITE);
         system_font::draw_left(M5.Display, "<", PAD, header_layout::text_y(), TFT_BLACK);
-        const auto title = _sms ? ui_locale::TextId::ChooseSmsTone : ui_locale::TextId::ChooseRingtone;
+        const auto title = _kind == RingtoneKind::Alarm ? ui_locale::TextId::AlarmRingtone :
+                           _kind == RingtoneKind::Sms ? ui_locale::TextId::ChooseSmsTone : ui_locale::TextId::ChooseRingtone;
         system_font::draw_center(M5.Display, ui_locale::text(title), width / 2, header_layout::text_y(), TFT_BLACK);
         header_layout::draw_separator(M5.Display);
         for (int row = 0; row < rows(); ++row) {
@@ -139,7 +142,8 @@ private:
             const auto &entry = _entries[static_cast<size_t>(index)];
             list_focus::draw(M5.Display, PAD, y, ROW_H, index == _focus);
             system_font::draw_left(M5.Display,
-                system_font::ellipsize(entry.name + (entry.directory ? "/" : ""),
+                system_font::ellipsize(entry.name.empty() ? ui_locale::text(ui_locale::TextId::DefaultRingtone)
+                                                          : entry.name + (entry.directory ? "/" : ""),
                                        width - PAD * 2 - list_focus::text_inset() - 10),
                 PAD + list_focus::text_inset(), y + 16, TFT_BLACK);
             M5.Display.drawFastHLine(PAD, y + ROW_H - 3, width - PAD * 2, TFT_DARKGRAY);
@@ -153,7 +157,7 @@ private:
 
 } // namespace
 
-void launch_phone_ringtone_picker(PhoneRingtonePickCallback callback, bool sms)
+void launch_phone_ringtone_picker(PhoneRingtonePickCallback callback, RingtoneKind kind)
 {
-    ActivityManager::instance().push(new PhoneRingtonePickerActivity(std::move(callback), sms));
+    ActivityManager::instance().push(new PhoneRingtonePickerActivity(std::move(callback), kind));
 }

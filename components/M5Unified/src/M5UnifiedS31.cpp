@@ -12,6 +12,7 @@ bool S31SystemClock::begin() {
         return false;
     }
     time_t utc;
+    clearWakeAlarm(); // Drop a stale INT after reset during standby.
     if (!readUtc(&utc) || utc < 1704067200) {
         ESP_LOGW("S31_RTC", "PCF8563 ready, time invalid/VL; set manually or synchronize from network");
         return true;
@@ -48,6 +49,29 @@ bool S31SystemClock::writeUtc(time_t utc) {
     ESP_LOGI("S31_RTC", "system -> RTC: unix=%lld verified=%d", static_cast<long long>(utc), ok);
     return ok;
 }
+void S31SystemClock::clearWakeAlarm() {
+    if (isEnabled() && !rtc_.writeRegister8(0x01, 0))
+        ESP_LOGW("S31_RTC", "failed to release alarm interrupt");
+}
+
+bool S31SystemClock::armWakeAlarm(time_t utc) {
+    // PCF8563 is stored in UTC+8 regardless of the user-selected time zone.
+    const time_t beijing = utc + 8 * 3600;
+    tm t{};
+    if (!isEnabled() || !gmtime_r(&beijing, &t)) return false;
+    auto bcd = [](int v) -> uint8_t { return (v / 10) * 16 + v % 10; };
+    const uint8_t alarm[] = {bcd(t.tm_min), bcd(t.tm_hour), bcd(t.tm_mday), 0x80};
+    uint8_t check[4]{};
+    clearWakeAlarm();
+    if (!rtc_.writeRegister(0x09, alarm, 4) || !rtc_.readRegister(0x09, check, 4) ||
+        !std::equal(std::begin(alarm), std::end(alarm), check) ||
+        !rtc_.writeRegister8(0x01, 0x02)) {
+        clearWakeAlarm();
+        return false;
+    }
+    return true;
+}
+
 bool S31Power::begin() {
     if (initialized_) return true;
     // Share LGFX's existing bus/lock; never install another IDF I2C driver.

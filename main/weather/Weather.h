@@ -38,7 +38,7 @@ struct Conditions {
     float visibility = missing, pressure = missing, uv = missing;
 };
 struct Day {
-    std::string date, sunrise, sunset;
+    std::string date, sunrise, sunset, description;
     int icon = 999;
     float low = missing, high = missing, rain = missing;
 };

@@ -121,11 +121,11 @@ void init() {
     gpio.mode = GPIO_MODE_INPUT;
     gpio.pull_up_en = GPIO_PULLUP_ENABLE;
     if (gpio_config(&gpio) != ESP_OK) return;
-    // P10/P11/P17 input. Do not touch P12 touch reset, P13 shutdown,
-    // P14 BT power, P16 RTC or any port-0 rail/control output.
+    // P10/P11/P16/P17 input. Do not touch P12 touch reset, P13 shutdown,
+    // P14 BT power or any port-0 rail/control output. P16 is the RTC alarm.
     uint8_t config;
     if (!m5::In_I2C.readRegister(io_address, 7, &config, 1, 100000)
-        || !m5::In_I2C.writeRegister8(io_address, 7, config | 0x83, 100000)) {
+        || !m5::In_I2C.writeRegister8(io_address, 7, config | 0xC3, 100000)) {
         ESP_LOGW(TAG, "TCA key setup failed; cover keys still available");
         // BOOT is independent; worker will retry input reads without writes.
     }

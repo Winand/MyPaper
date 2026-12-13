@@ -15,6 +15,8 @@ public:
     // Hardware calendar is fixed Beijing time; APIs use UTC Unix seconds.
     bool readUtc(time_t* utc) const;
     bool writeUtc(time_t utc);
+    bool armWakeAlarm(time_t utc);
+    void clearWakeAlarm();
     rtc_datetime_t getDateTime() const {
         rtc_datetime_t result;
         const time_t now = std::time(nullptr);

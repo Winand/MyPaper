@@ -1,10 +1,12 @@
 #include "StandbyS31.h"
 #include "KeysS31.h"
 #include "MediaCard.h"
+#include "StandbyClock.h"
 #include "Pins.h"
 #include "activities/ActivityManager.h"
 #include "audio/audio_radio.h"
 #include "clock/CountdownTimer.h"
+#include "clock/Alarm.h"
 #include "frontlight/frontlight.h"
 #include "input/touch_input.h"
 #include "time/network_time.h"
@@ -37,6 +39,9 @@
 #include <freertos/task.h>
 #include <memory>
 #include <cstdio>
+#include <ctime>
+#include <sys/time.h>
+#include <sys/stat.h>
 #include <string>
 
 namespace mypaper::board::s31::standby {
@@ -61,6 +66,7 @@ constexpr int held_pins[] = {sd_clk, sd_cmd, 20, 21, 22, 23, frontlight_cool, fr
 enum class StandbyImage { None, SystemWallpaper, BookCover };
 
 struct StandbyScreen {
+    StandbyClock clock;
     static constexpr int panel_width = 1216, panel_height = 684;
     static constexpr size_t bytes = size_t(panel_width) * panel_height / 2;
     lgfx::Panel_EPD_2D *panel = static_cast<lgfx::Panel_EPD_2D *>(M5.Display.panel());
@@ -112,10 +118,11 @@ struct StandbyScreen {
         int item_x = x;
         const auto draw_item = [&](uint8_t kind, uint16_t count) {
             const auto label = std::to_string(count);
-            constexpr int pixels = 21, icon_and_gap = 34;
+            constexpr int pixels = 30, icon_and_gap = 48;
             const int text_width = system_font::measure(label, pixels);
             const int left = item_x + (item_width - icon_and_gap - text_width) / 2;
-            notification_icons::draw_icon(display, kind, left + 12, cy);
+            const auto &icon = kind == notification_icons::sms ? ui_icons::notice_sms : ui_icons::notice_call;
+            draw_icon_1bpp(display, icon, left + 18, cy, TFT_BLACK, TFT_WHITE, 36, 36);
             system_font::draw_on_background(display, label, left + icon_and_gap,
                 system_font::centered_y(label, cy, pixels), pixels, TFT_BLACK, TFT_WHITE);
             item_x += item_width;
@@ -161,6 +168,20 @@ void consume_inputs() {
     note_user_activity();
 }
 
+// Complete the white waveform before drawing the standby page. Otherwise
+// the asynchronous panel can merge the two submissions into a single frame.
+void clear_for_standby() {
+    auto &d = M5.Display;
+    d.waitDisplay();
+    d.startWrite();
+    d.setDither(false);
+    d.setEpdMode(lgfx::epd_mode_t::epd_quality);
+    d.fillScreen(TFT_WHITE);
+    d.display();
+    d.endWrite();
+    d.waitDisplay();
+}
+
 void paint_media(MediaPlayer &player, bool entering) {
     auto &d = M5.Display;
     const auto status = card::state(player);
@@ -174,26 +195,30 @@ void paint_media(MediaPlayer &player, bool entering) {
     const bool caption = changed || lyric != media.lyric;
     const bool buttons = changed || media.dirty || media.shown != status;
     // Align progress with each new line, with a bounded gap during instrumental passages.
-    const bool tick = sync && status == card::State::Playing &&
+    const bool tick = timed && known && status == card::State::Playing &&
                       (elapsed < media.displayed_ms || elapsed - media.displayed_ms >= 5000);
     if (!caption && !buttons && !tick && media.duration_known == known) return;
     if (caption) media.lyric = lyric;
     const bool wallpaper = entering && standby_wallpaper_enabled() &&
                            standby_wallpaper_prepare(d.width(), d.height());
+    if (entering) clear_for_standby();
     d.startWrite();
     d.setDither(false);
     d.setEpdMode(entering || (changed && !media.info.cover.empty()) ?
         lgfx::epd_mode_t::epd_quality : lgfx::epd_mode_t::epd_text);
-    if (entering && (!wallpaper || !standby_wallpaper_draw(d, d.width(), d.height())))
-        d.fillScreen(TFT_WHITE);
+    if (entering) {
+        if (!wallpaper || !standby_wallpaper_draw_media(d, d.width(), d.height()))
+            d.fillScreen(TFT_WHITE);
+        media.notices->clock.begin();
+    }
     if (changed) card::frame(media.info, entering);
     if (caption) card::caption(media.info, media.lyric);
     card::progress(media.info.radio, status, elapsed, duration);
     if (buttons) card::buttons(status);
     media.displayed_ms = elapsed;
     if (entering) d.display();
-    else if (caption) d.display(72, card::info_top, 540, buttons ? 276 : 176);
-    else d.display(76, card::controls_top, 532, buttons ? 160 : 60);
+    else if (caption) d.display(72, card::info_top, 540, buttons ? 277 : 171);
+    else d.display(76, card::controls_top, 532, buttons ? 166 : 60);
     d.endWrite();
     if (entering) standby_wallpaper_release();
     media.resume_allowed = status == card::State::Playing || status == card::State::Connecting;
@@ -254,9 +279,43 @@ void hold_pins(bool hold) {
         else gpio_hold_dis(static_cast<gpio_num_t>(pin));
     }
 }
+// Single owner: standby UI task. No SD writes on background wakeups.
+struct WakeTrace {
+    const char *exit_reason = nullptr;
+    const char *stage = "prepare";
+    const char *timer = "none";
+    int64_t start = 0, elapsed = 0, requested_us = 0, last_us = 0;
+    unsigned attempts = 0, ticks = 0, sms = 0, srdy = 0, rejects = 0, shared = 0, park_retry = 0;
+    unsigned causes = 0, short_waits = 0, short_retries = 0;
+    int port1 = -1, irq = -1;
+    esp_err_t last = ESP_OK;
+    bool mark(const char *reason) { exit_reason = reason; return true; }
+    void save(esp_err_t result) const {
+        constexpr char path[] = "/sdcard/s31-standby-wake.log";
+        const char *reason = exit_reason ? exit_reason : (result == ESP_OK ? "unclassified" : "error");
+        ESP_LOGI(TAG,"wake exit=%s stage=%s result=%s",reason,stage,esp_err_to_name(result));
+        struct stat st{};
+        const bool full = stat(path,&st)==0 && st.st_size>=128*1024;
+        FILE *f = std::fopen(path,full ? "w" : "a");
+        if (!f) { ESP_LOGW(TAG,"cannot open %s",path); return; }
+        const auto utc=std::time(nullptr);
+        const int written=std::fprintf(f,
+            "unix=%lld exit=%s stage=%s result=%s elapsed_ms=%lld attempts=%u "
+            "last_sleep=%s timer=%s requested_us=%lld slept_us=%lld causes=0x%x "
+            "timer_bit=%d ext1_bit=%d gpio_bit=%d irq=%d port1=%d "
+            "clock_wakes=%u sms_wakes=%u srdy=%u rejects=%u shared=%u park_retry=%u short_waits=%u short_retries=%u\n",
+            (long long)utc,reason,stage,esp_err_to_name(result),(long long)(elapsed/1000),attempts,
+            attempts ? esp_err_to_name(last) : "none",timer,(long long)requested_us,(long long)last_us,causes,
+            !!(causes&(1U<<ESP_SLEEP_WAKEUP_TIMER)),!!(causes&(1U<<ESP_SLEEP_WAKEUP_EXT1)),
+            !!(causes&(1U<<ESP_SLEEP_WAKEUP_GPIO)),irq,port1,ticks,sms,srdy,rejects,shared,park_retry,short_waits,short_retries);
+        if (std::fclose(f)!=0 || written<0) ESP_LOGW(TAG,"cannot write %s",path);
+    }
+};
+WakeTrace trace;
 bool read_power(bool* down) {
     uint8_t ports[2];
     if (!m5::In_I2C.readRegister(io_address, 0, ports, 2, 100000)) return false;
+    trace.port1 = ports[1];
     *down = (ports[1] & (1u << (power_key_io & 7))) == 0;
     return true;
 }
@@ -294,18 +353,25 @@ esp_err_t cut_power() {
 }
 bool local_wake_pending(bool ext1_wake = false)
 {
+    const auto alarm = clock_alarm::wake_deadline_us();
+    if (alarm && esp_timer_get_time() >= alarm && clock_alarm::wake_pending()) return trace.mark("alarm");
     const auto deadline = countdown::wake_deadline_us();
-    if (deadline && esp_timer_get_time() >= deadline) return true;
+    if (deadline && esp_timer_get_time() >= deadline) return trace.mark("countdown");
 
     // TCA INT is shared. A low level only warrants checking the power key.
     if (ext1_wake || gpio_get_level(static_cast<gpio_num_t>(io_interrupt)) == 0) {
         bool down = false;
-        return read_power(&down) && down;
+        if (read_power(&down) && down) return trace.mark("power_key");
+        return clock_alarm::wake_pending() && trace.mark("alarm");
     }
     return false;
 }
 
 #if CONFIG_MYPAPER_S31_CELLULAR
+bool phone_wake_pending() {
+    return phone::busy() && trace.mark("phone_busy");
+}
+
 bool consume_sms_revision(uint32_t &revision)
 {
     const auto received = sms::received_revision();
@@ -317,7 +383,7 @@ bool consume_sms_revision(uint32_t &revision)
 bool wait_for_sms_alert(uint32_t &revision)
 {
     for (;;) {
-        if (phone::busy() || local_wake_pending()) return true;
+        if (phone_wake_pending() || local_wake_pending()) return true;
         consume_sms_revision(revision);
         if (!sms::alert_pending()) return false;
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -330,7 +396,7 @@ bool probe_sms_in_standby(uint32_t &revision)
     cellular_wake::unpark();
     const auto deadline = esp_timer_get_time() + 4500000;
     while (sms::mailbox_check_pending() && esp_timer_get_time() < deadline) {
-        if (phone::busy() || local_wake_pending()) return true;
+        if (phone_wake_pending() || local_wake_pending()) return true;
         vTaskDelay(pdMS_TO_TICKS(20));
     }
     return wait_for_sms_alert(revision);
@@ -339,7 +405,8 @@ bool probe_sms_in_standby(uint32_t &revision)
 #if CONFIG_MYPAPER_S31_CELLULAR_STANDBY_ACTIVE_TEST
 void wait_for_active_cellular(StandbyScreen &screen)
 {
-    while (!phone::busy() && !local_wake_pending()) {
+    while (!phone_wake_pending() && !local_wake_pending()) {
+        screen.clock.poll();
         screen.refresh_notices();
         vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -352,7 +419,7 @@ bool check_cellular_wake(uint32_t &sms_before) {
     const auto elapsed_ms = [started] { return long((esp_timer_get_time() - started) / 1000); };
     cellular_wake::unpark(deadline);
     for (;;) {
-        if (phone::busy()) {
+        if (phone_wake_pending()) {
             ESP_LOGI(TAG, "NT26 wake confirmed: call in %ld ms", elapsed_ms());
             return true;
         }
@@ -370,6 +437,36 @@ bool check_cellular_wake(uint32_t &sms_before) {
 }
 #endif
 
+// Called once after leaving the standby loop while network_time_try_pause is held.
+void correct_clock_after_sleep(int64_t elapsed_us)
+{
+    constexpr time_t valid_since = 1704067200; // Same UTC cutoff as S31SystemClock::begin.
+    time_t utc;
+    if (!M5.Rtc.readUtc(&utc) || utc < valid_since) {
+        ESP_LOGW(TAG, "wake RTC invalid or unavailable, keeping system time");
+        return;
+    }
+    const time_t now = std::time(nullptr);
+    const int64_t delta = int64_t(utc) - now;
+    // PCF8563 has whole-second resolution. Leave subsecond system time intact
+    // when the difference can be explained by rounding or a clock tick.
+    if (delta >= -1 && delta <= 1) return;
+
+    // A stale RTC (e.g. failed write after SNTP) must not undo a valid clock.
+    const int64_t tolerance = 5 + elapsed_us / 4000000;
+    if (now >= valid_since && (delta > tolerance || delta < -tolerance)) {
+        ESP_LOGW(TAG, "wake RTC implausible delta=%lld s, keeping system time",
+                 static_cast<long long>(delta));
+        return;
+    }
+    const timeval tv{utc, 0};
+    if (settimeofday(&tv, nullptr) != 0) {
+        ESP_LOGW(TAG, "wake RTC correction failed");
+        return;
+    }
+    ESP_LOGI(TAG, "wake RTC -> system: correction=%lld s", static_cast<long long>(delta));
+}
+
 esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
                             [[maybe_unused]] StandbyScreen &screen) {
     const auto irq = static_cast<gpio_num_t>(io_interrupt);
@@ -383,7 +480,9 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
     // Never drive key pins high as outputs: leave P17 and all other TCA
     // inputs in their normal mode. Other shared-INT edges are filtered below.
     bool down = false;
-    if (!read_power(&down) || down || gpio_get_level(irq) == 0) {
+    const bool read_ok = read_power(&down);
+    if (!read_ok || down || gpio_get_level(irq) == 0) {
+        trace.mark(!read_ok ? "entry_i2c" : down ? "entry_power" : "entry_irq");
         ESP_LOGW(TAG, "sleep rejected: key/INT already low or TCA read failed");
         return ESP_ERR_INVALID_STATE;
     }
@@ -391,9 +490,12 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
 #if CONFIG_MYPAPER_S31_CELLULAR
     auto next_sms_check = esp_timer_get_time() + sms::mailbox_check_interval_us;
 #endif
+    constexpr int64_t min_sleep_us = 20000;
+    unsigned consecutive_short_errors = 0;
     for (;;) {
+        screen.clock.refresh();
 #if CONFIG_MYPAPER_S31_CELLULAR
-        if (cellular && phone::busy()) return ESP_OK;
+        if (cellular && phone_wake_pending()) return ESP_OK;
         screen.refresh_notices();
         if (cellular) {
             if (esp_timer_get_time() >= next_sms_check) {
@@ -403,13 +505,14 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
             // GPIO wake preserves the digital SRDY interrupt and pad setup.
             // Keep the existing RTC EXT1 source for the TCA power key.
             const bool parked = cellular_wake::park();
-            if (phone::busy() || local_wake_pending()) return ESP_OK;
+            if (phone_wake_pending() || local_wake_pending()) return ESP_OK;
             if (consume_sms_revision(sms_before) || sms::alert_pending()) {
                 if (wait_for_sms_alert(sms_before) ||
                     (sms::mailbox_check_pending() && probe_sms_in_standby(sms_before))) return ESP_OK;
                 continue;
             }
             if (!parked) {
+                ++trace.park_retry;
                 if (!cellular_wake::requested_for_standby()) {
                     // The modem went offline. Fall back to power-key standby.
                     cellular = false;
@@ -418,13 +521,10 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
                 }
                 continue;
             }
-            ret = esp_sleep_enable_gpio_wakeup();
-            if (ret != ESP_OK) break;
         }
 #endif
-        ret = esp_sleep_enable_ext1_wakeup_io(1ULL << io_interrupt, ESP_EXT1_WAKEUP_ANY_LOW);
-        if (ret != ESP_OK) break;
-        const auto timer_deadline = countdown::wake_deadline_us();
+        const auto timer_deadline = clock_alarm::earlier(countdown::wake_deadline_us(),
+                                                         clock_alarm::wake_deadline_us());
         auto wake_deadline = timer_deadline;
         bool sms_timer = false;
 #if CONFIG_MYPAPER_S31_CELLULAR
@@ -433,24 +533,54 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
             sms_timer = true;
         }
 #endif
+        // A display tick must never postpone a real alarm, countdown or SMS check.
+        const auto minute_tick = screen.clock.deadline();
+        const bool clock_timer = minute_tick && (!wake_deadline || minute_tick < wake_deadline);
+        if (clock_timer) {
+            wake_deadline = minute_tick;
+            sms_timer = false;
+        }
+        // Check before enabling any wake source. A minute boundary can pass
+        // while parking the modem, and a short wait needs no sleep setup.
+        const int64_t left = wake_deadline - esp_timer_get_time();
+        if (wake_deadline && left < min_sleep_us) {
+            ++trace.short_waits;
+            if (left > 0) vTaskDelay(1);
+            if (local_wake_pending()) return ESP_OK;
+            continue;
+        }
+        if (cellular) {
+            trace.stage="gpio_setup";
+            ret = esp_sleep_enable_gpio_wakeup();
+            if (ret != ESP_OK) break;
+        }
+        trace.stage="ext1_setup";
+        ret = esp_sleep_enable_ext1_wakeup_io(1ULL << io_interrupt, ESP_EXT1_WAKEUP_ANY_LOW);
+        if (ret != ESP_OK) break;
+        trace.stage="timer_setup";
+        trace.timer=clock_timer ? "minute" : sms_timer ? "sms" : !wake_deadline ? "none" :
+            wake_deadline==clock_alarm::wake_deadline_us() ? "alarm" : "countdown";
+        trace.requested_us=0;
         if (wake_deadline) {
-            const auto left = wake_deadline - esp_timer_get_time();
-            if (left <= 0) {
-                if (sms_timer) {
-                    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT1);
-                    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
-                    continue;
-                }
-                ret = ESP_OK;
-                break;
-            }
+            trace.requested_us=left;
             ret = esp_sleep_enable_timer_wakeup(left);
             if (ret != ESP_OK) break;
         }
         hold_pins(true); // Keep SD powered/mounted; retain idle bus levels.
         std::fflush(stdout);
+        trace.stage="sleep";
+        ++trace.attempts;
+        const auto before=esp_timer_get_time();
         ret = esp_light_sleep_start();
         const auto causes = esp_sleep_get_wakeup_causes();
+        trace.last_us=esp_timer_get_time()-before;
+        trace.last=ret;
+        trace.causes=causes;
+        if (ret==ESP_ERR_SLEEP_REJECT) ++trace.rejects;
+        if (ret==ESP_OK && (causes & (1U << ESP_SLEEP_WAKEUP_TIMER))) {
+            if (clock_timer) ++trace.ticks;
+            if (sms_timer) ++trace.sms;
+        }
         hold_pins(false);
         esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT1);
         if (cellular) esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
@@ -458,10 +588,13 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
         rtc_gpio_hold_dis(irq);
         rtc_gpio_deinit(irq);
         gpio_config(&config);
+        trace.irq=gpio_get_level(irq);
+        if (clock_alarm::wake_pending()) { trace.mark("alarm"); return ESP_OK; }
 #if CONFIG_MYPAPER_S31_CELLULAR
         if (cellular && ((ret == ESP_OK && (causes & (1U << ESP_SLEEP_WAKEUP_GPIO))) ||
                          (ret == ESP_ERR_SLEEP_REJECT &&
                           gpio_get_level(static_cast<gpio_num_t>(modem_srdy)) == 0))) {
+            ++trace.srdy;
             ESP_LOGI(TAG, "NT26 SRDY wake: checking call and SMS");
             if (check_cellular_wake(sms_before)) return ESP_OK;
             // Ordinary network traffic may also assert SRDY. Leave the
@@ -469,14 +602,31 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
             continue;
         }
 #endif
+        // IDF aliases TOO_SHORT_SLEEP_DURATION to INVALID_ARG. Retry only
+        // timed sleep entry, never a setup failure or an invalid untimed sleep.
+        if (wake_deadline && ret == ESP_ERR_SLEEP_TOO_SHORT_SLEEP_DURATION) {
+            if (local_wake_pending()) return ESP_OK;
+            if (++consecutive_short_errors > 3) break;
+            ++trace.short_retries;
+            vTaskDelay(1);
+            continue;
+        }
+        consecutive_short_errors = 0;
         if (ret != ESP_OK && ret != ESP_ERR_SLEEP_REJECT) break;
-        if (wake_deadline && (causes & (1U << ESP_SLEEP_WAKEUP_TIMER))) {
+        if (ret == ESP_OK && wake_deadline && (causes & (1U << ESP_SLEEP_WAKEUP_TIMER))) {
 #if CONFIG_MYPAPER_S31_CELLULAR
             if (sms_timer) {
                 next_sms_check = esp_timer_get_time();
                 continue;
             }
 #endif
+            if (clock_timer) {
+                if (local_wake_pending((causes & (1U << ESP_SLEEP_WAKEUP_EXT1)) != 0)) return ESP_OK;
+                continue;
+            }
+            // An early internal timer may have been rearmed against the external RTC.
+            if (clock_alarm::wake_deadline_us() && !local_wake_pending()) continue;
+            if (!trace.exit_reason) trace.mark("timer_exit");
             ESP_LOGI(TAG, "countdown timer wake");
             return ESP_OK;
         }
@@ -485,6 +635,7 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
         // Leave the displayed standby page in place while a shared interrupt
         // is still asserted. Wait before retrying the level-triggered sleep.
         const bool shared_irq_low = gpio_get_level(irq) == 0;
+        if (shared_irq_low) ++trace.shared;
         if (shared_irq_low || ret == ESP_ERR_SLEEP_REJECT) vTaskDelay(pdMS_TO_TICKS(50));
     }
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_EXT1);
@@ -610,6 +761,7 @@ bool service_media() {
     media.sleep_due = expired || shutdown_requested;
     if (media.sleep_due) return false;
     if (!M5.Display.displayBusy()) {
+        media.notices->clock.poll();
         paint_media(*player, false);
 #if CONFIG_MYPAPER_S31_CELLULAR
         if (!M5.Display.displayBusy()) media.notices->refresh_notices();
@@ -633,6 +785,27 @@ void request_shutdown() {
     ESP_LOGW(TAG, "shutdown requested; waiting for safe I/O boundary");
 }
 bool service() {
+    const bool already_ringing = clock_alarm::ringing();
+    if (clock_alarm::service()) {
+        note_user_activity();
+        if (pending && (already_ringing || shutdown_requested)) {
+            clock_alarm::stop();
+            if (!shutdown_requested) pending = false;
+            return false;
+        }
+        // A standby request queued before the first alarm pulse is not dismissal.
+        pending = false;
+        auto *current = ActivityManager::instance().current();
+        if (media.active && current && current->media_player()) {
+            leave_media(*current->media_player(), true);
+            return true;
+        }
+#if CONFIG_MYPAPER_S31_CELLULAR
+        if (phone::busy()) return false;
+#endif
+        clock_alarm::show_alert();
+        return false;
+    }
     if (service_media()) return true;
     if (media.active && !media.sleep_due) return false;
     bool missed_call_return = false;
@@ -753,15 +926,23 @@ bool service() {
     const auto image = ret == ESP_OK
         ? prepare_standby_image(*activity, shutting_down, M5.Display.width(), M5.Display.height())
         : StandbyImage::None;
-    if (image != StandbyImage::None) {
+    const bool clock_page = ret == ESP_OK && !shutting_down && image != StandbyImage::BookCover &&
+                            M5.Display.width() == 684 && M5.Display.height() == 1216;
+    if (image != StandbyImage::None || clock_page) {
         if (screen.capture()) {
+            if (!shutting_down) clear_for_standby();
             M5.Display.startWrite();
             M5.Display.setEpdMode(lgfx::epd_mode_t::epd_quality);
             M5.Display.setDither(false);
-            wallpaper_shown = image == StandbyImage::BookCover
-                ? reader_book_cover_draw(M5.Display, M5.Display.width(), M5.Display.height())
-                : standby_wallpaper_draw(M5.Display, M5.Display.width(), M5.Display.height());
-            if (wallpaper_shown) M5.Display.display();
+            if (image == StandbyImage::BookCover)
+                wallpaper_shown = reader_book_cover_draw(M5.Display, M5.Display.width(), M5.Display.height());
+            else if (image == StandbyImage::SystemWallpaper)
+                wallpaper_shown = standby_wallpaper_draw(M5.Display, M5.Display.width(), M5.Display.height());
+            if (clock_page) {
+                if (!wallpaper_shown) M5.Display.fillScreen(TFT_WHITE);
+                screen.clock.begin();
+            }
+            if (wallpaper_shown || clock_page) M5.Display.display();
             M5.Display.endWrite();
             M5.Display.waitDisplay();
         } else {
@@ -793,7 +974,10 @@ bool service() {
         ESP_LOGE(TAG, "shutdown returned: %s", esp_err_to_name(ret));
         return true;
     }
+    trace = {};
+    trace.start=esp_timer_get_time();
     if (ret == ESP_OK) {
+        clock_alarm::begin_sleep();
         frontlight_set_suspended(true); // No NVS write and no user-level change.
 #if CONFIG_MYPAPER_S31_CELLULAR_STANDBY_ACTIVE_TEST
         if (keep_cellular) {
@@ -805,8 +989,12 @@ bool service() {
             ESP_LOGI(TAG, "enter light sleep wallpaper=%d source=%s frontlight=off nt26_wake=%d",
                 wallpaper_shown, wallpaper_shown ? (image == StandbyImage::BookCover ? "book-cover" : "system") : "none",
                 keep_cellular);
+            const auto started = esp_timer_get_time();
+            trace.stage="entry";
             ret = sleep_until_power(keep_cellular, sms_before, screen);
+            if (ret == ESP_OK) correct_clock_after_sleep(esp_timer_get_time() - started);
         }
+        clock_alarm::end_sleep();
     }
 #if CONFIG_MYPAPER_S31_CELLULAR
     if (keep_cellular) {
@@ -816,6 +1004,7 @@ bool service() {
         cellular_wake::unpark();
     }
 #endif
+    trace.elapsed=esp_timer_get_time()-trace.start;
     screen.restore();
     M5.Display.setEpdMode(old_mode);
     M5.Display.setDither(old_dither);
@@ -828,6 +1017,7 @@ bool service() {
     if (wifi_connected || wifi_setting_get_power_mode() == WIFI_SETTING_POWER_ALWAYS_ON)
         wifi_setting_resume_saved_async();
     else if (wifi_enabled) wifi_setting_init();
+    trace.save(ret);
     ESP_LOGI(TAG, "standby returned: %s; previous page/brightness restored", esp_err_to_name(ret));
     return true;
 }

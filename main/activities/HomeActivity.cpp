@@ -11,6 +11,7 @@
 #include "activities/CalculatorActivity.h"
 #include "activities/CameraActivity.h"
 #include "activities/ClockActivity.h"
+#include "activities/CalendarActivity.h"
 #include "activities/WeatherActivity.h"
 #include "activities/RadioActivity.h"
 #include "activities/RssReaderActivity.h"
@@ -119,6 +120,7 @@ static MenuItem g_menu[HOME_PAGE_CNT][MENU_CNT] = {
 #if CONFIG_IDF_TARGET_ESP32S31
         {ui_locale::TextId::Xiaohongshu, launch_xhs_reader},
         {ui_locale::TextId::Recorder, launch_recorder},
+        {ui_locale::TextId::Calendar, launch_calendar},
 #if CONFIG_MYPAPER_S31_CELLULAR
         {ui_locale::TextId::Phone, go_phone},
         {ui_locale::TextId::Messages, go_sms},
@@ -131,9 +133,9 @@ static MenuItem g_menu[HOME_PAGE_CNT][MENU_CNT] = {
         {ui_locale::TextId::Count, nullptr},
 #endif
 #else
-        {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
+        {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
 #endif
-        {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
+        {ui_locale::TextId::Count, nullptr},
         {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
         {ui_locale::TextId::Count, nullptr}, {ui_locale::TextId::Count, nullptr},
     },
@@ -172,6 +174,7 @@ static HomeIconId g_icons[HOME_PAGE_CNT][MENU_CNT] = {
 #if CONFIG_IDF_TARGET_ESP32S31
         HomeIconId::Xiaohongshu,
         HomeIconId::Recorder,
+        HomeIconId::Calendar,
 #if CONFIG_MYPAPER_S31_CELLULAR
         HomeIconId::Phone, HomeIconId::Messages,
 #else
@@ -183,9 +186,9 @@ static HomeIconId g_icons[HOME_PAGE_CNT][MENU_CNT] = {
         HomeIconId::Count,
 #endif
 #else
-        HomeIconId::Count, HomeIconId::Count,
+        HomeIconId::Count, HomeIconId::Count, HomeIconId::Count,
 #endif
-        HomeIconId::Count, HomeIconId::Count,
+        HomeIconId::Count,
         HomeIconId::Count, HomeIconId::Count, HomeIconId::Count, HomeIconId::Count,
     },
 };

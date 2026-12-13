@@ -5,4 +5,5 @@
 
 using PhoneRingtonePickCallback = std::function<void(const std::string &path)>;
 
-void launch_phone_ringtone_picker(PhoneRingtonePickCallback callback, bool sms = false);
+enum class RingtoneKind { Phone, Sms, Alarm };
+void launch_phone_ringtone_picker(PhoneRingtonePickCallback callback, RingtoneKind kind = RingtoneKind::Phone);

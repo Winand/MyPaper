@@ -210,6 +210,7 @@ bool parse_days(std::string_view body, Forecast &result)
         day.low = measure(item, "temperatureMin", -110, 70);
         if (day.date.empty() || !(day.high >= day.low)) continue;
         day.icon = icon(member(daytime, "condition"));
+        day.description = field(member(daytime, "condition"), "text");
         day.sunrise = clock(astro, "sunrise");
         day.sunset = clock(astro, "sunset");
         const float rain_day = number(member(member(daytime, "precipitation"), "probability"), 0, 1);
@@ -354,7 +355,8 @@ bool parse_amap_days(std::string_view body, Forecast &result)
         if (day.date.empty() || !std::isfinite(daytime) || !std::isfinite(night)) continue;
         day.low = std::min(daytime, night);
         day.high = std::max(daytime, night);
-        day.icon = amap_icon(field(item, "dayweather"));
+        day.description = field(item, "dayweather");
+        day.icon = amap_icon(day.description);
         result.days[result.days_used++] = std::move(day);
     }
     return result.days_used != 0;

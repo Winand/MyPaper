@@ -26,6 +26,7 @@ enum class HomeIconId {
     Camera,
     Xiaohongshu,
     Weather,
+    Calendar,
     Recorder,
     Count,
 };
