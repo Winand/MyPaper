@@ -12,11 +12,14 @@ struct Fb2SectionItem {
     metadata_memory::String title;
     uint64_t start = 0;
     uint64_t end = 0;
+    int initial_depth = 0;
+    bool continuation = false;
     bool in_spine = true;
 };
 
 class Fb2Book {
 public:
+    std::string language;
     std::string title;
     std::string author;
 

@@ -4,6 +4,7 @@
 #include "audio/phone_ringtone.h"
 #include "activities/ActivityManager.h"
 #include "ui/SystemFont.h"
+#include "ui/UiLocale.h"
 #include "lgfx/v1/platforms/esp32/Panel_EPD_2D.hpp"
 #include <M5Unified.h>
 #include <esp_heap_caps.h>
@@ -91,10 +92,10 @@ public:
             system_font::draw_on_background(g,s,x-system_font::measure(s,px)/2,
                 system_font::centered_y(s,cy,px),px,inverse?TFT_WHITE:TFT_BLACK,inverse?TFT_BLACK:TFT_WHITE);
         };
-        line("闹钟",y-112,32);
+        line(ui_locale::text(ui_locale::TextId::ClockAlarmTab),y-112,32);
         line(digits,y-23,76);
         g.fillRoundRect(x-185,y+51,370,80,12,TFT_BLACK);
-        line("停止",y+91,32,true);
+        line(ui_locale::text(ui_locale::TextId::AlarmStop),y+91,32,true);
         g.display(x-246,y-165,492,330);
         g.endWrite();
     }

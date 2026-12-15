@@ -59,6 +59,7 @@ int background_width = 0;
 int background_height = 0;
 bool background_progressive = false;
 bool require_full_resolution = true;
+int fit_top = -1;
 uint8_t *background_cache = nullptr;
 size_t background_cache_size = 0;
 int background_cache_width = 0;
@@ -80,6 +81,9 @@ uint32_t path_hash(const std::string &path)
         value ^= c;
         value *= 16777619u;
     }
+    // Existing cropped backgrounds retain their cache identity. Embedded
+    // covers must be regenerated when the reserved clock height changes.
+    if (fit_top >= 0) value = (value ^ (0x80000000u | static_cast<uint32_t>(fit_top))) * 16777619u;
     return value;
 }
 
@@ -205,12 +209,24 @@ bool draw_source(lgfx::LGFXBase &gfx, const std::string &path,
                  int width, int height, bool clear_background = true)
 {
     if (clear_background) gfx.fillScreen(TFT_WHITE);
-    float scale = std::max((float)width / source_width,
-                           (float)height / source_height);
+    const int top = std::max(0, fit_top);
+    const float sx = static_cast<float>(width) / source_width;
+    const float sy = static_cast<float>(height - top) / source_height;
+    const float scale = fit_top >= 0 ? std::min(sx, sy) : std::max(sx, sy);
     int draw_width = std::max(1, (int)std::lround(source_width * scale));
     int draw_height = std::max(1, (int)std::lround(source_height * scale));
     int x = (width - draw_width) / 2;
-    int y = (height - draw_height) / 2;
+    int y = top + (height - top - draw_height) / 2;
+    if (fit_top >= 0 && !clear_background) {
+        // Preserve the reading page only behind transparent pixels inside
+        // the PNG itself. The unused margins must always be white.
+        if (y > 0) gfx.fillRect(0, 0, width, y, TFT_WHITE);
+        if (y + draw_height < height)
+            gfx.fillRect(0, y + draw_height, width, height - y - draw_height, TFT_WHITE);
+        if (x > 0) gfx.fillRect(0, y, x, draw_height, TFT_WHITE);
+        if (x + draw_width < width)
+            gfx.fillRect(x + draw_width, y, width - x - draw_width, draw_height, TFT_WHITE);
+    }
 
     gfx.setClipRect(0, 0, width, height);
     bool ok = ext == ".jpg"
@@ -673,13 +689,14 @@ bool standby_wallpaper_draw_media(lgfx::LGFXBase& gfx, int width, int height) {
 }
 void standby_wallpaper_release() { standby_settings.release_cache(); }
 
-bool reader_book_cover_prepare(const char *path, int width, int height, lgfx::LGFXBase *reading_page) {
+bool reader_book_cover_prepare(const char *path, int width, int height, lgfx::LGFXBase *reading_page, int fit_top) {
     auto &image = book_cover_settings;
+    image.fit_top = fit_top;
     image.release_cache();
     image.background_path = path ? path : "";
     image.background_ext = image.image_extension(image.background_path);
     image.background_width = image.background_height = 0;
-    if (width <= 0 || height <= 0 || image.background_ext.empty() ||
+    if (width <= 0 || height <= 0 || fit_top >= height || image.background_ext.empty() ||
         !image.probe_image(image.background_path, image.background_ext,
             &image.background_width, &image.background_height, &image.background_progressive)) {
         reader_book_cover_release();

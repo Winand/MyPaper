@@ -241,6 +241,7 @@ public:
     }
 
     void on_hide() override { m_selection.dismiss(); m_reading_timer.pause(); m_auto_page.reset(); }
+    bool uses_reading_standby() const override { return true; }
     const char *standby_book_cover_path() const override { return reader_book_cover_path(); }
     void on_standby_resume() override { m_reading_timer.resume(); m_auto_page.reset(); }
 

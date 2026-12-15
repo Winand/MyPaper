@@ -24,6 +24,7 @@ struct EpubTocItem {
 
 class EpubBook {
 public:
+    std::string language;
     std::string title;
 
     bool open(const char *path);

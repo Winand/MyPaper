@@ -527,6 +527,7 @@ void MobiBook::close()
         _file = nullptr;
     }
     title.clear();
+    language.clear();
     author.clear();
     _path.clear();
     _cover_href.clear();
@@ -659,6 +660,22 @@ bool MobiBook::parse_record_zero(const std::vector<uint8_t> &record)
         return false;
     }
 
+    // MOBI locale uses the primary Windows language ID. EXTH 524 overrides it.
+    if (record.size() >= 96) {
+        switch (read_be32(record.data() + 92) & 0x3ff) {
+        case 7: language = "de"; break;
+        case 9: language = "en"; break;
+        case 10: language = "es"; break;
+        case 11: language = "fi"; break;
+        case 12: language = "fr"; break;
+        case 16: language = "it"; break;
+        case 21: language = "pl"; break;
+        case 22: language = "pt"; break;
+        case 25: language = "ru"; break;
+        case 29: language = "sv"; break;
+        case 34: language = "uk"; break;
+        }
+    }
     uint32_t name_offset = read_be32(record.data() + 84);
     uint32_t name_length = read_be32(record.data() + 88);
     if (name_length && name_offset <= record.size() && name_length <= record.size() - name_offset) {
@@ -681,7 +698,9 @@ bool MobiBook::parse_record_zero(const std::vector<uint8_t> &record)
             if (length < 8 || length > limit - pos) break;
             const uint8_t *data = record.data() + pos + 8;
             size_t data_size = length - 8;
-            if (type == 100 && author.empty()) {
+            if (type == 524 && data_size && data_size <= 32) {
+                language.assign(reinterpret_cast<const char *>(data), data_size);
+            } else if (type == 100 && author.empty()) {
                 author = _encoding == 1252 ? cp1252_to_utf8(data, data_size)
                                            : std::string(reinterpret_cast<const char *>(data), data_size);
             } else if (type == 503 && data_size) {

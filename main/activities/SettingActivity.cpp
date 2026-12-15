@@ -3204,19 +3204,26 @@ private:
             break;
         }
         case TextId::StandbyStyle:
-            add(TextId::StandbyImageLabel, {}, [this] {
-                show_result(standby::set_wallpaper_visible(!standby::wallpaper_visible()));
-                draw(false);
-            }, false, standby::wallpaper_visible());
-            add(TextId::StandbyTime, {}, [this] {
-                show_result(standby::set_time_visible(!standby::time_visible()));
-                draw(false);
-            }, false, standby::time_visible());
-            add(TextId::StandbyDate, {}, [this] {
-                show_result(standby::set_date_visible(!standby::date_visible()));
-                draw(false);
-            }, false, standby::date_visible());
+            group(TextId::StandbyGeneral);
+            group(TextId::StandbyReading);
             break;
+        case TextId::StandbyGeneral:
+        case TextId::StandbyReading: {
+            const auto profile = _page == TextId::StandbyReading
+                ? standby::Profile::Reading : standby::Profile::General;
+            auto toggle = [this, profile](TextId label, bool standby::Style::*field) {
+                add(label, {}, [this, profile, field] {
+                    auto value = standby::style(profile);
+                    value.*field = !(value.*field);
+                    show_result(standby::set_style(profile, value));
+                    draw(false);
+                }, false, standby::style(profile).*field);
+            };
+            toggle(TextId::StandbyImageLabel, &standby::Style::wallpaper);
+            toggle(TextId::StandbyTime, &standby::Style::time);
+            toggle(TextId::StandbyDate, &standby::Style::date);
+            break;
+        }
         case TextId::SoundAndVibration:
             add(TextId::Volume);
             group(TextId::AudioOutput, text(output_label(audio_radio_get_output_mode())));

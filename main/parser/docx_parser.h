@@ -15,6 +15,7 @@ struct DocxSection {
 // OOXML -> neutral XHTML, never stores generated layout on the SD card.
 class DocxBook {
 public:
+    std::string language;
     bool open(const char *path);
     void close();
     const std::string &title() const { return title_; }

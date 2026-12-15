@@ -196,7 +196,7 @@ const char *paragraph_alignment(const Tag &tag)
     return nullptr;
 }
 
-Styles read_styles(EpubZip &zip, const std::string &part)
+Styles read_styles(EpubZip &zip, const std::string &part, std::string &language)
 {
     Styles styles; std::string xml;
     if (part.empty() || !read_xml(zip, part, &xml, 1024 * 1024)) return styles;
@@ -204,6 +204,8 @@ Styles read_styles(EpubZip &zip, const std::string &part)
     bool in_default_run = false;
     bool in_default_paragraph = false;
     while (next_tag(xml, &pos, &tag)) {
+        if (in_default_run && !tag.end && tag.name == "lang")
+            language = attr(tag, "val").substr(0, 32);
         if (tag.name == "style") {
             id = tag.end ? "" : attr(tag, "styleId");
             const auto is_default = attr(tag, "default");
@@ -407,7 +409,7 @@ bool DocxBook::open(const char *path)
         error_ = "DOCX has no readable content or is malformed"; return false;
     }
     const auto rels = relationships(zip_, part);
-    const auto styles = read_styles(zip_, part_for(rels, "styles"));
+    const auto styles = read_styles(zip_, part_for(rels, "styles"), language);
     const std::string base = directory(part);
     notes_href_ = base + "docx-notes.html";
     std::vector<Paragraph> content;
@@ -422,11 +424,12 @@ bool DocxBook::open(const char *path)
     const std::string core = part_for(root, "core-properties");
     if (!core.empty() && read_xml(zip_, core, &metadata, 64 * 1024)) {
         size_t pos = 0; Tag tag;
-        while (next_tag(metadata, &pos, &tag)) if (tag.name == "title" && !tag.end && !tag.empty) {
+        while (next_tag(metadata, &pos, &tag)) if ((tag.name == "title" || tag.name == "language") && !tag.end && !tag.empty) {
             const size_t end = metadata.find('<', tag.after);
             const std::string value = text_of(metadata.substr(tag.after, end - tag.after));
-            if (!value.empty()) title_ = value;
-            break;
+            if (value.empty()) continue;
+            if (tag.name == "language") language = value.substr(0, 32);
+            else title_ = value;
         }
     }
     const size_t xml_bytes = xml.size();
@@ -450,7 +453,7 @@ bool DocxBook::open(const char *path)
 }
 void DocxBook::close()
 {
-    zip_.close(); title_.clear(); error_.clear();
+    zip_.close(); title_.clear(); language.clear(); error_.clear();
     metadata_memory::release(sections_); notes_html_.clear(); notes_href_.clear();
 }
 bool DocxBook::read_section(const std::string &href, std::string *out) const

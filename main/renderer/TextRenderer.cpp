@@ -2048,16 +2048,17 @@ bool TextRenderer::preparePage(const std::string &text)
 
 std::vector<text_layout::Line> TextRenderer::layoutUtf8Paragraph(const std::string &text,
                                                                  int max_width,
-                                                                 int first_line_indent)
+                                                                 int first_line_indent, std::string_view language)
 {
-    return layoutUtf8ParagraphStyled(text, {}, max_width, first_line_indent);
+    return layoutUtf8ParagraphStyled(text, {}, max_width, first_line_indent, language);
 }
 
 std::vector<text_layout::Line> TextRenderer::layoutUtf8ParagraphStyled(
     const std::string &text, const std::vector<inline_style::Span> &styles,
-    int max_width, int first_line_indent)
+    int max_width, int first_line_indent, std::string_view language)
 {
     text_layout::Options options;
+    options.language = language;
     options.max_width = max_width;
     options.letter_spacing = _style.letter_spacing;
     int explicit_indent = 0;
@@ -2145,7 +2146,7 @@ std::vector<text_layout::Line> TextRenderer::layoutUtf8VerticalParagraph(
     options.prefer_word_break = false;
     options.apply_cjk_kinsoku = true;
     options.optimize_western_lines = false;
-    options.hyphenate_english = false;
+    options.hyphenate_words = false;
     auto measure = [](void *context, uint32_t) -> int {
         return static_cast<TextRenderer *>(context)->verticalCellAdvance();
     };
@@ -2162,7 +2163,7 @@ std::vector<text_layout::Line> TextRenderer::layoutUtf8VerticalParagraphStyled(
     options.prefer_word_break = false;
     options.apply_cjk_kinsoku = true;
     options.optimize_western_lines = false;
-    options.hyphenate_english = false;
+    options.hyphenate_words = false;
     struct Context {
         TextRenderer *renderer;
         const std::vector<inline_style::Span> *styles;

@@ -683,7 +683,8 @@ private:
             centered(text(status), w / 2, footer_y() - 17, 22, w - 2 * pad);
         }
         const auto attribution = _config.source == weather::Source::Amap
-            ? std::string(text(TextId::WeatherAmap)) + " · lbs.amap.com" : "QWeather · www.qweather.com";
+            ? std::string(text(TextId::WeatherAmap)) + " · lbs.amap.com"
+            : std::string(text(TextId::WeatherQWeather)) + " · www.qweather.com";
         left(attribution, pad, footer_y() + 13, 18, w * 3 / 5);
         if (_forecast.available() && !_forecast.now.time.empty() && _results.empty()) {
             system_font::draw_right_sized(M5.Display, _forecast.now.time, w - pad,

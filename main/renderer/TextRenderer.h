@@ -63,10 +63,10 @@ public:
     int measureUtf8Styled(const std::string &text, const std::vector<inline_style::Span> &styles,
                           size_t begin = 0, size_t end = std::string::npos);
     std::vector<text_layout::Line> layoutUtf8Paragraph(const std::string &text, int max_width,
-                                                        int first_line_indent = 0);
+                                                        int first_line_indent = 0, std::string_view language = {});
     std::vector<text_layout::Line> layoutUtf8ParagraphStyled(
         const std::string &text, const std::vector<inline_style::Span> &styles,
-        int max_width, int first_line_indent);
+        int max_width, int first_line_indent, std::string_view language = {});
     std::vector<text_layout::Line> layoutUtf8VerticalParagraph(const std::string &text,
                                                                int max_height,
                                                                int first_column_indent = 0);

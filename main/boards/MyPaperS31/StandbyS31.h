@@ -8,12 +8,14 @@ inline constexpr std::array<uint8_t, 7> auto_standby_options{0, 1, 5, 10, 15, 30
 
 // UI thread only. Zero disables automatic standby.
 void init();
-bool wallpaper_visible();
-bool time_visible();
-bool date_visible();
-esp_err_t set_wallpaper_visible(bool value);
-esp_err_t set_time_visible(bool value);
-esp_err_t set_date_visible(bool value);
+enum class Profile : uint8_t { General, Reading };
+struct Style {
+    bool wallpaper = true;
+    bool time = true;
+    bool date = true;
+};
+Style style(Profile profile);
+esp_err_t set_style(Profile profile, Style value);
 bool playback_enabled();
 esp_err_t set_playback_enabled(bool enabled);
 bool lyrics_enabled();

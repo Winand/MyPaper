@@ -12,7 +12,7 @@
 
 namespace document_layout {
 
-static constexpr uint32_t ALGORITHM_VERSION = 11;
+static constexpr uint32_t ALGORITHM_VERSION = 13;
 
 enum class BlockType {
     Paragraph,

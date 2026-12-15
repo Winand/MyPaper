@@ -399,14 +399,14 @@ public:
         _selection.dismiss();
         _reading_timer.pause(); _auto_page.reset();
     }
-    const char *standby_book_cover_path() const override {
-        if (!_ok) return nullptr;
-        if (!reader_book_cover_uses_book()) return reader_book_cover_path();
+    bool uses_reading_standby() const override { return _ok; }
+    const char *standby_embedded_cover_path() const override {
+        if (!_ok || !reader_book_cover_uses_book()) return nullptr;
         const auto &href = g_epub.cover_image_href();
         return ensure_cover_source(href, _standby_cover_path) ? _standby_cover_path.c_str() : nullptr;
     }
-    const char *standby_book_cover_fallback_path() const override {
-        return _ok && reader_book_cover_uses_book() ? reader_book_cover_path() : nullptr;
+    const char *standby_book_cover_path() const override {
+        return _ok ? reader_book_cover_path() : nullptr;
     }
     void on_standby_resume() override {
         _reading_timer.resume();
@@ -956,6 +956,8 @@ private:
                   fread(&layout, 1, sizeof(layout), fp) == sizeof(layout) &&
                   fread(&saved_spine, 1, sizeof(saved_spine), fp) == sizeof(saved_spine) &&
                   fread(&saved_position, 1, sizeof(saved_position), fp) == sizeof(saved_position);
+        uint32_t old_count = 0;
+        if (ok && _is_fb2 && fread(&old_count, sizeof(old_count), 1, fp) != 1) old_count = 0;
         fclose(fp);
 
         uint32_t expected_magic = _is_mobi ? MOBI_PROGRESS_MAGIC
@@ -970,6 +972,20 @@ private:
                      (unsigned long)layout,
                      (unsigned long)_layout_sig);
             return false;
+        }
+        // Older FB2 progress used one spine item per TOC chapter. Approximate
+        // offsets inside long chapters using XML bytes, then save normally.
+        if (_is_fb2 && old_count == static_cast<uint32_t>(g_epub.toc_count()) &&
+            old_count != static_cast<uint32_t>(g_epub.spine_count()) && saved_spine < old_count) {
+            const int chapter = static_cast<int>(saved_spine);
+            int index = g_epub.toc_item(chapter).spine_index;
+            const int limit = chapter + 1 < g_epub.toc_count()
+                ? g_epub.toc_item(chapter + 1).spine_index : g_epub.spine_count();
+            while (index + 1 < limit && saved_position >= g_epub.spine_item(index).uncompressed_size) {
+                saved_position -= g_epub.spine_item(index).uncompressed_size;
+                ++index;
+            }
+            saved_spine = static_cast<uint32_t>(index);
         }
         if (saved_spine >= (uint32_t)g_epub.spine_count()) return false;
 
@@ -1988,7 +2004,7 @@ private:
                   return static_cast<TextRenderer *>(context)->layoutUtf8VerticalParagraph(text, height, indent);
               }
             : +[](void *context, const std::string &text, int width, int indent) {
-                  return static_cast<TextRenderer *>(context)->layoutUtf8Paragraph(text, width, indent);
+                  return static_cast<TextRenderer *>(context)->layoutUtf8Paragraph(text, width, indent, g_epub.language);
               };
         options.layout_styled_paragraph = vertical
             ? +[](void *context, const std::string &text,
@@ -1999,7 +2015,7 @@ private:
             : +[](void *context, const std::string &text,
                    const std::vector<inline_style::Span> &styles, int width, int indent) {
                     return static_cast<TextRenderer *>(context)->layoutUtf8ParagraphStyled(
-                        text, styles, width, indent);
+                        text, styles, width, indent, g_epub.language);
                 };
         options.text_context = &renderer;
         options.resolve_image = [](void *context,
@@ -2596,7 +2612,7 @@ private:
 
     auto footnote_popup_lines(int text_width)
     {
-        return reader_text_renderer().layoutUtf8Paragraph(_footnote_popup_text, text_width, 0);
+        return reader_text_renderer().layoutUtf8Paragraph(_footnote_popup_text, text_width, 0, g_epub.language);
     }
 
     bool vertical_footnote_popup() const

@@ -383,8 +383,8 @@ private:
             if (i >= 0) return i == 0 ? Radio::Wifi : Radio::Bluetooth;
         }
         switch (quick_hit(x,y)) {
-            case 0: return Radio::Data;
-            case 1: return Radio::Airplane;
+            case 0: return Radio::Airplane;
+            case 1: return Radio::Data;
             default: return Radio::Count;
         }
     }
@@ -577,8 +577,8 @@ private:
         M5.Display.fillRect(0,radio_top(),M5.Display.width(),quick_top()+quick_height()-radio_top(),TFT_WHITE);
         draw_connection(Radio::Wifi,0,ui_icons::wifi_large,ui_locale::TextId::Wlan,_wifi_name);
         draw_connection(Radio::Bluetooth,1,ui_icons::bluetooth,ui_locale::TextId::Bluetooth,_bt_name);
-        draw_quick(0,Radio::Data,ui_icons::mobile_data_large);
-        draw_quick(1,Radio::Airplane,ui_icons::airplane);
+        draw_quick(0,Radio::Airplane,ui_icons::airplane);
+        draw_quick(1,Radio::Data,ui_icons::mobile_data_large);
         draw_quick(2,Radio::Count,ui_icons::screen_lock);
     }
 

@@ -105,6 +105,7 @@ bool ReflowBook::open(const char *path)
             return false;
         }
         _format = Format::Mobi;
+        language = _mobi.language;
         title = _mobi.title;
         _cover_href = _mobi.cover_image_href();
         if (!metadata_memory::Budget::reserve_allowed(_mobi.section_count(),sizeof(ReflowSectionItem))) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
@@ -140,6 +141,7 @@ bool ReflowBook::open(const char *path)
     if (ext == ".docx") {
         if (!_docx.open(path)) { _last_error = _docx.last_error(); return false; }
         _format = Format::Docx;
+        language = _docx.language;
         title = _docx.title();
         for (const auto &section : _docx.sections()) {
             const int index = static_cast<int>(_sections.size());
@@ -157,6 +159,7 @@ bool ReflowBook::open(const char *path)
             return false;
         }
         _format = Format::Fb2;
+        language = _fb2.language;
         title = _fb2.title;
         _cover_href = _fb2.cover_image_href();
         if (!metadata_memory::Budget::reserve_allowed(_fb2.section_count(),sizeof(ReflowSectionItem))) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
@@ -169,6 +172,7 @@ bool ReflowBook::open(const char *path)
                 ? static_cast<uint32_t>(std::min<uint64_t>(source.end - source.start, UINT32_MAX)) : 0;
             if (!budget.add(_sections.size(),sizeof(ReflowSectionItem),{256})) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
             _sections.push_back({source.id, source.href, "application/xhtml+xml", size});
+            if (source.continuation) continue;
             if (!budget.add(_toc.size(),sizeof(ReflowTocItem),{256})) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
             _toc.push_back({source.title, source.href, i, 0});
         }
@@ -203,6 +207,7 @@ bool ReflowBook::open(const char *path)
         return false;
     }
     _format = Format::Epub;
+    language = _epub.language;
     title = _epub.title;
     _cover_href = _epub.cover_image_href();
     _epub.take_navigation(_sections,_toc);
@@ -221,6 +226,7 @@ void ReflowBook::close()
     _cover_href.clear();
     _last_error.clear();
     title.clear();
+    language.clear();
     metadata_memory::release(_sections);
     metadata_memory::release(_toc);
 }

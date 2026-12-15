@@ -16,6 +16,7 @@ using ReflowTocItem = EpubTocItem;
 
 class ReflowBook {
 public:
+    std::string language;
     enum class Format { None, Epub, Mobi, Fb2, Markdown, Docx, ComicZip };
 
     std::string title;

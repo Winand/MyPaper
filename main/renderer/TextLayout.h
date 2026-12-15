@@ -3,11 +3,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace text_layout {
 
-static constexpr uint32_t ALGORITHM_VERSION = 7;
+static constexpr uint32_t ALGORITHM_VERSION = 9;
 
 // The layout engine deliberately knows nothing about EPUB/TXT/RSS or the
 // concrete font backend. Format readers provide normalized UTF-8 paragraphs;
@@ -23,7 +24,8 @@ struct Options {
     bool prefer_word_break = true;
     bool apply_cjk_kinsoku = true;
     bool optimize_western_lines = true;
-    bool hyphenate_english = true;
+    bool hyphenate_words = true;
+    std::string_view language{};
 };
 
 struct Line {

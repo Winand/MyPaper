@@ -52,7 +52,15 @@ constexpr const char* TAG = "S31_STANDBY";
 constexpr const char* NVS_NAMESPACE = "standby_bg";
 constexpr const char* NVS_AUTO_MINUTES = "auto_min";
 constexpr int64_t US_PER_MINUTE = 60 * 1000000LL;
-bool show_wallpaper = true, show_time = true, show_date = true;
+Style general_style, reading_style;
+constexpr const char *GENERAL_KEY = "style_general";
+constexpr const char *READING_KEY = "style_read";
+
+Style load_style(nvs_handle_t handle, const char *key, Style fallback) {
+    uint8_t bits = 0;
+    if (nvs_get_u8(handle, key, &bits) != ESP_OK || bits > 7) return fallback;
+    return {bool(bits & 1), bool(bits & 2), bool(bits & 4)};
+}
 uint8_t idle_minutes = 0;
 int64_t last_activity_us = 0;
 
@@ -64,7 +72,21 @@ bool pending = false;
 bool shutdown_requested = false;
 uint32_t requested_at = 0, generation = 0;
 constexpr int held_pins[] = {sd_clk, sd_cmd, 20, 21, 22, 23, frontlight_cool, frontlight_warm};
-enum class StandbyImage { None, SystemWallpaper, BookCover };
+enum class StandbyImage { None, SystemWallpaper, BookCover, EmbeddedCover };
+
+// Complete the white waveform before drawing or restoring the page. Otherwise
+// the asynchronous panel can merge the two submissions into a single frame.
+void clear_for_standby() {
+    auto &d = M5.Display;
+    d.waitDisplay();
+    d.startWrite();
+    d.setDither(false);
+    d.setEpdMode(lgfx::epd_mode_t::epd_quality);
+    d.fillScreen(TFT_WHITE);
+    d.display();
+    d.endWrite();
+    d.waitDisplay();
+}
 
 struct StandbyScreen {
     StandbyClock clock;
@@ -83,6 +105,7 @@ struct StandbyScreen {
 
     void restore() {
         if (!snapshot) return;
+        clear_for_standby();
         auto &display = M5.Display;
         display.startWrite();
         display.setEpdMode(lgfx::epd_mode_t::epd_quality);
@@ -96,6 +119,7 @@ struct StandbyScreen {
 #if CONFIG_MYPAPER_S31_CELLULAR
     notifications::Counts shown_notices{};
     bool snapshot_error = false;
+    bool notices_above_clock = false;
 
     void refresh_notices() {
         notifications::save_pending();
@@ -110,7 +134,7 @@ struct StandbyScreen {
         constexpr int item_width = 124, height = card::notice_height;
         const int width = item_width * (bool(counts.unread_sms) + bool(counts.missed_calls));
         const int x = (display.width() - width) / 2;
-        const int cy = display.height() / 3;
+        const int cy = notices_above_clock ? 35 : display.height() / 3;
         const int y = cy - height / 2;
         display.startWrite();
         display.setEpdMode(lgfx::epd_mode_t::epd_text);
@@ -169,20 +193,6 @@ void consume_inputs() {
     note_user_activity();
 }
 
-// Complete the white waveform before drawing the standby page. Otherwise
-// the asynchronous panel can merge the two submissions into a single frame.
-void clear_for_standby() {
-    auto &d = M5.Display;
-    d.waitDisplay();
-    d.startWrite();
-    d.setDither(false);
-    d.setEpdMode(lgfx::epd_mode_t::epd_quality);
-    d.fillScreen(TFT_WHITE);
-    d.display();
-    d.endWrite();
-    d.waitDisplay();
-}
-
 void paint_media(MediaPlayer &player, bool entering) {
     auto &d = M5.Display;
     const auto status = card::state(player);
@@ -200,7 +210,7 @@ void paint_media(MediaPlayer &player, bool entering) {
                       (elapsed < media.displayed_ms || elapsed - media.displayed_ms >= 5000);
     if (!caption && !buttons && !tick && media.duration_known == known) return;
     if (caption) media.lyric = lyric;
-    const bool wallpaper = entering && show_wallpaper && standby_wallpaper_enabled() &&
+    const bool wallpaper = entering && general_style.wallpaper && standby_wallpaper_enabled() &&
                            standby_wallpaper_prepare(d.width(), d.height());
     if (entering) clear_for_standby();
     d.startWrite();
@@ -210,7 +220,7 @@ void paint_media(MediaPlayer &player, bool entering) {
     if (entering) {
         if (!wallpaper || !standby_wallpaper_draw_media(d, d.width(), d.height()))
             d.fillScreen(TFT_WHITE);
-        media.notices->clock.begin(show_time, show_date);
+        media.notices->clock.begin(general_style.time, general_style.date);
     }
     if (changed) card::frame(media.info, entering);
     if (caption) card::caption(media.info, media.lyric);
@@ -259,15 +269,17 @@ bool try_media_entry(Activity &activity, bool manual) {
     return true;
 }
 
-StandbyImage prepare_standby_image(const Activity &activity, bool shutting_down, int width, int height) {
+StandbyImage prepare_standby_image(const Activity &activity, bool shutting_down,
+                                   int width, int height, int cover_top) {
     // A suspended/background reader must not affect another application's standby.
-    const auto prepare_cover = [&](const char *path) {
-        return path && path[0] && reader_book_cover_prepare(path, width, height, &M5.Display);
-    };
-    if (!shutting_down &&
-        (prepare_cover(activity.standby_book_cover_path()) ||
-         prepare_cover(activity.standby_book_cover_fallback_path()))) {
-        return StandbyImage::BookCover;
+    if (!shutting_down) {
+        const char *embedded = activity.standby_embedded_cover_path();
+        if (embedded && *embedded &&
+            reader_book_cover_prepare(embedded, width, height, &M5.Display, cover_top))
+            return StandbyImage::EmbeddedCover;
+        const char *custom = activity.standby_book_cover_path();
+        if (custom && *custom && reader_book_cover_prepare(custom, width, height, &M5.Display))
+            return StandbyImage::BookCover;
     }
     reader_book_cover_release();
     return standby_wallpaper_enabled() && standby_wallpaper_prepare(width, height)
@@ -559,7 +571,7 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
         ret = esp_sleep_enable_ext1_wakeup_io(1ULL << io_interrupt, ESP_EXT1_WAKEUP_ANY_LOW);
         if (ret != ESP_OK) break;
         trace.stage="timer_setup";
-        trace.timer=clock_timer ? (show_time ? "minute" : "midnight") : sms_timer ? "sms" : !wake_deadline ? "none" :
+        trace.timer=clock_timer ? (screen.clock.displays_time() ? "minute" : "midnight") : sms_timer ? "sms" : !wake_deadline ? "none" :
             wake_deadline==clock_alarm::wake_deadline_us() ? "alarm" : "countdown";
         trace.requested_us=0;
         if (wake_deadline) {
@@ -651,9 +663,14 @@ void init() {
         uint8_t value = 0;
         enabled = nvs_get_u8(handle, "media", &value) == ESP_OK && value == 1;
         show_lyrics = nvs_get_u8(handle, "lyrics", &value) == ESP_OK && value == 1;
-        show_wallpaper = nvs_get_u8(handle, "show_bg", &value) != ESP_OK || value != 0;
-        show_time = nvs_get_u8(handle, "show_time", &value) != ESP_OK || value != 0;
-        show_date = nvs_get_u8(handle, "show_date", &value) != ESP_OK || value != 0;
+        // Leave legacy flags unchanged so an unedited profile keeps the
+        // pre-upgrade choices even after the other profile has been saved.
+        Style legacy;
+        legacy.wallpaper = nvs_get_u8(handle, "show_bg", &value) != ESP_OK || value != 0;
+        legacy.time = nvs_get_u8(handle, "show_time", &value) != ESP_OK || value != 0;
+        legacy.date = nvs_get_u8(handle, "show_date", &value) != ESP_OK || value != 0;
+        general_style = load_style(handle, GENERAL_KEY, legacy);
+        reading_style = load_style(handle, READING_KEY, legacy);
         uint8_t minutes = 0;
         if (nvs_get_u8(handle, NVS_AUTO_MINUTES, &minutes) == ESP_OK && valid_timeout(minutes))
             idle_minutes = minutes;
@@ -682,9 +699,23 @@ esp_err_t set_auto_standby_minutes(uint8_t minutes) {
 
 void note_user_activity() { last_activity_us = esp_timer_get_time(); }
 
-bool wallpaper_visible() { return show_wallpaper; }
-bool time_visible() { return show_time; }
-bool date_visible() { return show_date; }
+Style style(Profile profile) {
+    return profile == Profile::Reading ? reading_style : general_style;
+}
+
+esp_err_t set_style(Profile profile, Style value) {
+    const bool reading = profile == Profile::Reading;
+    const uint8_t bits = (value.wallpaper ? 1 : 0) | (value.time ? 2 : 0) | (value.date ? 4 : 0);
+    nvs_handle_t handle;
+    auto result = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (result != ESP_OK) return result;
+    result = nvs_set_u8(handle, reading ? READING_KEY : GENERAL_KEY, bits);
+    if (result == ESP_OK) result = nvs_commit(handle);
+    nvs_close(handle);
+    if (result == ESP_OK) (reading ? reading_style : general_style) = value;
+    return result;
+}
+
 bool playback_enabled() { return enabled; }
 bool lyrics_enabled() { return show_lyrics; }
 
@@ -700,9 +731,6 @@ static esp_err_t save_flag(const char *key, bool &setting, bool value) {
     return result;
 }
 
-esp_err_t set_wallpaper_visible(bool value) { return save_flag("show_bg", show_wallpaper, value); }
-esp_err_t set_time_visible(bool value) { return save_flag("show_time", show_time, value); }
-esp_err_t set_date_visible(bool value) { return save_flag("show_date", show_date, value); }
 esp_err_t set_playback_enabled(bool value) { return save_flag("media", enabled, value); }
 esp_err_t set_lyrics_enabled(bool value) { return save_flag("lyrics", show_lyrics, value); }
 
@@ -888,6 +916,8 @@ bool service() {
         ESP_LOGW(TAG, "power action cancelled: application I/O could not be stopped safely");
         return true; // Keep Wi-Fi/netif alive for the unfinished application.
     }
+    const Style active_style = style(!shutting_down && activity->uses_reading_standby()
+                                     ? Profile::Reading : Profile::General);
     activity->on_standby_enter(); // Pause reading clocks; do not count sleep.
     if (!keys::pause_for_sleep()) {
         activity->on_standby_resume();
@@ -933,24 +963,29 @@ bool service() {
     const auto old_mode = M5.Display.getEpdMode();
     const bool old_dither = M5.Display.getDither();
     bool wallpaper_shown = false;
-    const auto image = ret == ESP_OK && (shutting_down || show_wallpaper)
-        ? prepare_standby_image(*activity, shutting_down, M5.Display.width(), M5.Display.height())
-        : StandbyImage::None;
-    const bool clock_page = ret == ESP_OK && !shutting_down && (show_time || show_date) &&
+    const bool clock_page = ret == ESP_OK && !shutting_down && (active_style.time || active_style.date) &&
                             M5.Display.width() == 684 && M5.Display.height() == 1216;
+    const int cover_top = clock_page ? StandbyClock::content_top(active_style.time, active_style.date) : 0;
+    const auto image = ret == ESP_OK && (shutting_down || active_style.wallpaper)
+        ? prepare_standby_image(*activity, shutting_down, M5.Display.width(), M5.Display.height(), cover_top)
+        : StandbyImage::None;
+    const bool is_cover = image == StandbyImage::BookCover || image == StandbyImage::EmbeddedCover;
     if (image != StandbyImage::None || clock_page) {
         if (screen.capture()) {
             if (!shutting_down) clear_for_standby();
             M5.Display.startWrite();
             M5.Display.setEpdMode(lgfx::epd_mode_t::epd_quality);
             M5.Display.setDither(false);
-            if (image == StandbyImage::BookCover)
+            if (is_cover)
                 wallpaper_shown = reader_book_cover_draw(M5.Display, M5.Display.width(), M5.Display.height());
             else if (image == StandbyImage::SystemWallpaper)
                 wallpaper_shown = standby_wallpaper_draw(M5.Display, M5.Display.width(), M5.Display.height());
+#if CONFIG_MYPAPER_S31_CELLULAR
+            screen.notices_above_clock = wallpaper_shown && image == StandbyImage::EmbeddedCover && clock_page;
+#endif
             if (clock_page) {
                 if (!wallpaper_shown) M5.Display.fillScreen(TFT_WHITE);
-                screen.clock.begin(show_time, show_date);
+                screen.clock.begin(active_style.time, active_style.date);
             }
             if (wallpaper_shown || clock_page) M5.Display.display();
             M5.Display.endWrite();
@@ -997,7 +1032,7 @@ bool service() {
 #endif
         {
             ESP_LOGI(TAG, "enter light sleep wallpaper=%d source=%s frontlight=off nt26_wake=%d",
-                wallpaper_shown, wallpaper_shown ? (image == StandbyImage::BookCover ? "book-cover" : "system") : "none",
+                wallpaper_shown, wallpaper_shown ? (is_cover ? "book-cover" : "system") : "none",
                 keep_cellular);
             const auto started = esp_timer_get_time();
             trace.stage="entry";

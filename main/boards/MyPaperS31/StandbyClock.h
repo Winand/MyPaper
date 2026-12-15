@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "calendar/CalendarData.h"
+#include "calendar/CalendarLocale.h"
 #include "time/time_basis.h"
 #include "ui/SystemFont.h"
 #include <M5Unified.h>
@@ -72,9 +73,8 @@ class StandbyClock {
     }
 
     static void date(int index,const tm &t,int y) {
-        constexpr const char *week[]={"日","一","二","三","四","五","六"};
-        label(std::to_string(t.tm_mon+1)+"月"+std::to_string(t.tm_mday)+"日    星期"+week[t.tm_wday],y,35,true);
-        if (index<0 || index>=almanac::limit) return;
+        label(calendar_locale::date(t.tm_mon+1,t.tm_mday,(t.tm_wday+6)%7),y,35,true);
+        if (!calendar_locale::chinese() || index<0 || index>=almanac::limit) return;
         almanac::Window window;
         window.load(index);
         auto *r=window.get(index);
@@ -82,9 +82,13 @@ class StandbyClock {
         // Calendar year labels end with the zodiac animal. Keep only the stems and branches.
         std::string year=almanac::years[r->year];
         if (year.size()>=9) year.resize(6);
-        int w=label(year+"年    "+almanac::months[r->month]+almanac::days[r->day],y+57,26);
+        int w=label(year+"年    "+calendar_locale::lunar_month(almanac::months[r->month])+almanac::days[r->day],y+57,26);
         for (int x:{342-w/2-64,342+w/2+20}) M5.Display.fillRect(x,y+56,44,2,0xAD55);
     }
+
+    static int date_center(bool time_enabled) { return time_enabled ? 272 : 150; }
+    static int date_height() { return calendar_locale::chinese() ? 136 : 84; }
+    static constexpr int time_bottom = 230;
 
     void draw(time_t now,bool first) {
         const bool valid=now>=1704067200;
@@ -96,14 +100,15 @@ class StandbyClock {
         int index=show_date && valid ? almanac::index_of({t.tm_year+1900,t.tm_mon+1,t.tm_mday}) : -1;
         auto &g=M5.Display;
         const bool calendar=show_date && (first || day!=index);
-        const int date_y=show_time ? 272 : 150;
+        const int date_y=date_center(show_time);
+        const int date_h=date_height();
         if (!first) {
             g.startWrite();
             g.setEpdMode(lgfx::epd_mode_t::epd_text);
         }
-        if (first && show_time) g.fillRect(0,70,684,160,TFT_WHITE);
+        if (first && show_time) g.fillRect(0,70,684,time_bottom-70,TFT_WHITE);
         if (calendar) {
-            g.fillRect(0,date_y-42,684,136,TFT_WHITE);
+            g.fillRect(0,date_y-42,684,date_h,TFT_WHITE);
             if (valid) date(index,t,date_y);
         }
         constexpr int cells[]={160,242,374,456};
@@ -119,8 +124,8 @@ class StandbyClock {
         }
         if (first && show_time) for (int y:{126,176}) g.fillCircle(342,y,7,TFT_BLACK);
         if (!first) {
-            if (calendar && show_time) g.display(0,86,684,280);
-            else if (calendar) g.display(0,date_y-42,684,136);
+            if (calendar && show_time) g.display(0,86,684,date_y-42+date_h-86);
+            else if (calendar) g.display(0,date_y-42,684,date_h);
             else if (right>left) g.display(left,86,right-left,128);
             g.endWrite();
             g.waitDisplay();
@@ -129,6 +134,11 @@ class StandbyClock {
         minute=next;
     }
 public:
+    static int content_top(bool time_enabled, bool date_enabled) {
+        if (date_enabled) return date_center(time_enabled) - 42 + date_height();
+        return time_enabled ? time_bottom : 0;
+    }
+
     void begin(bool time_enabled, bool date_enabled) {
         show_time=time_enabled;
         show_date=date_enabled;
@@ -146,6 +156,7 @@ public:
         check_at=now+250000;
         refresh();
     }
+    bool displays_time() const { return show_time; }
     int64_t deadline() const {
         if (minute<0) return 0;
         timeval tv{};

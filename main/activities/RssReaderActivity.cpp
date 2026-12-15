@@ -1458,8 +1458,9 @@ public:
     }
 
     bool can_standby() const override { return !_image_load_busy && !_news_load; }
+    bool uses_reading_standby() const override { return _view == View::Article && !bing_wallpaper_mode(); }
     const char *standby_book_cover_path() const override {
-        return _view == View::Article && !bing_wallpaper_mode()
+        return uses_reading_standby()
             ? reader_book_cover_path(ReaderProfile::Rss) : nullptr;
     }
     void on_hide() override

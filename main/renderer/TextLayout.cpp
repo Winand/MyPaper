@@ -1,6 +1,17 @@
 #include "renderer/TextLayout.h"
 #include "renderer/EnglishHyphenationTrie.h"
 
+#include "renderer/RussianHyphenationTrie.h"
+#include "renderer/hyphenation/de.h"
+#include "renderer/hyphenation/es.h"
+#include "renderer/hyphenation/fi.h"
+#include "renderer/hyphenation/fr.h"
+#include "renderer/hyphenation/it.h"
+#include "renderer/hyphenation/pl.h"
+#include "renderer/hyphenation/pt.h"
+#include "renderer/hyphenation/sv.h"
+#include "renderer/hyphenation/uk.h"
+
 #include <algorithm>
 
 namespace text_layout {
@@ -153,13 +164,7 @@ static bool ascii_letter(uint32_t cp)
     return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
 }
 
-static char lower_ascii(uint32_t cp)
-{
-    return cp >= 'A' && cp <= 'Z' ? static_cast<char>(cp + ('a' - 'A'))
-                                  : static_cast<char>(cp);
-}
-
-struct EnglishTrieState {
+struct TrieState {
     size_t address = 0;
     uint8_t stride = 1;
     size_t child_count = 0;
@@ -170,12 +175,12 @@ struct EnglishTrieState {
     bool valid = false;
 };
 
-static EnglishTrieState decode_english_state(size_t address)
+static TrieState decode_state(const HyphenationPatterns &patterns, size_t address)
 {
-    EnglishTrieState state;
-    if (address >= en_patterns.size) return state;
-    const uint8_t *base = en_patterns.data + address;
-    const size_t remaining = en_patterns.size - address;
+    TrieState state;
+    if (address >= patterns.size) return state;
+    const uint8_t *base = patterns.data + address;
+    const size_t remaining = patterns.size - address;
     size_t pos = 0;
     const uint8_t header = base[pos++];
     const bool has_levels = (header & 0x80u) != 0;
@@ -183,28 +188,28 @@ static EnglishTrieState decode_english_state(size_t address)
     if (stride == 0) stride = 1;
     size_t child_count = header & 0x1Fu;
     if (child_count == 31u) {
-        if (pos >= remaining) return EnglishTrieState();
+        if (pos >= remaining) return TrieState();
         child_count = base[pos++];
     }
 
     const uint8_t *levels = nullptr;
     size_t levels_length = 0;
     if (has_levels) {
-        if (pos + 1 >= remaining) return EnglishTrieState();
+        if (pos + 1 >= remaining) return TrieState();
         const uint8_t high = base[pos++];
         const uint8_t low_and_length = base[pos++];
         const size_t offset = (static_cast<size_t>(high) << 4) |
                               (low_and_length >> 4);
         levels_length = low_and_length & 0x0Fu;
-        if (offset < 4 || offset + levels_length > en_patterns.size) {
-            return EnglishTrieState();
+        if (offset < 4 || offset + levels_length > patterns.size) {
+            return TrieState();
         }
-        levels = en_patterns.data + offset - 4;
+        levels = patterns.data + offset - 4;
     }
-    if (pos + child_count > remaining) return EnglishTrieState();
+    if (pos + child_count > remaining) return TrieState();
     const uint8_t *transitions = base + pos;
     pos += child_count;
-    if (pos + child_count * stride > remaining) return EnglishTrieState();
+    if (pos + child_count * stride > remaining) return TrieState();
 
     state.address = address;
     state.stride = stride;
@@ -217,7 +222,7 @@ static EnglishTrieState decode_english_state(size_t address)
     return state;
 }
 
-static int32_t decode_english_delta(const uint8_t *data, uint8_t stride)
+static int32_t decode_delta(const uint8_t *data, uint8_t stride)
 {
     if (stride == 1) return static_cast<int8_t>(data[0]);
     if (stride == 2) {
@@ -230,82 +235,163 @@ static int32_t decode_english_delta(const uint8_t *data, uint8_t stride)
     return value - (1 << 23);
 }
 
-static bool english_transition(const EnglishTrieState &state, uint8_t letter,
-                               EnglishTrieState *output)
+static bool transition(const HyphenationPatterns &patterns, const TrieState &state, uint8_t letter,
+                               TrieState *output)
 {
     if (!state.valid || !output) return false;
     for (size_t index = 0; index < state.child_count; ++index) {
         if (state.transitions[index] != letter) continue;
-        const int32_t delta = decode_english_delta(
+        const int32_t delta = decode_delta(
             state.targets + index * state.stride, state.stride);
         const int64_t next = static_cast<int64_t>(state.address) + delta;
-        if (next < 0 || static_cast<size_t>(next) >= en_patterns.size) return false;
-        *output = decode_english_state(static_cast<size_t>(next));
+        if (next < 0 || static_cast<size_t>(next) >= patterns.size) return false;
+        *output = decode_state(patterns, static_cast<size_t>(next));
         return output->valid;
     }
     return false;
 }
 
-static void mark_english_word_hyphens(const std::vector<Token> &tokens,
-                                      size_t start, size_t end,
-                                      std::vector<uint8_t> &break_flags)
+static bool russian_letter(uint32_t cp)
 {
-    // English patterns use a 3/3 minimum. Fixed arrays avoid per-word heap
-    // traffic while the serialized dictionary remains read-only in flash.
+    return (cp >= 0x0410 && cp <= 0x044f) || cp == U'衼' || cp == U'褢';
+}
+
+static bool western_letter(uint32_t cp)
+{
+    return ascii_letter(cp) || cp == 0x1e9e || (cp >= 0x00c0 && cp <= 0x024f && cp != 0xd7 && cp != 0xf7) ||
+           (cp >= 0x0400 && cp <= 0x0481) || (cp >= 0x048a && cp <= 0x052f);
+}
+
+static uint32_t lowercase(uint32_t cp)
+{
+    if (cp == 0x1e9e) return 0xdf; // capital sharp S
+    if (cp == 0x178) return 0xff;
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 0xc0 && cp <= 0xde && cp != 0xd7) ||
+        (cp >= 0x410 && cp <= 0x42f)) return cp + 32;
+    if (cp >= 0x400 && cp <= 0x40f) return cp + 80;
+    if ((cp >= 0x100 && cp <= 0x12f) || (cp >= 0x132 && cp <= 0x137) ||
+        (cp >= 0x14a && cp <= 0x177)) return cp | 1;
+    if ((cp >= 0x139 && cp <= 0x148) || (cp >= 0x179 && cp <= 0x17e)) return cp + (cp & 1);
+    return cp == 0x490 ? 0x491 : cp;
+}
+
+static const HyphenationPatterns *dictionary(std::string_view language)
+{
+    struct Entry {
+        const char *iso, *alias;
+        const HyphenationPatterns *data;
+    };
+    static constexpr Entry entries[] = {
+        {"en", "eng", &en_patterns}, {"ru", "rus", &ru_patterns},
+        {"de", "deu", &de_patterns}, {"es", "spa", &es_patterns},
+        {"fr", "fra", &fr_patterns}, {"fi", "fin", &fi_patterns},
+        {"it", "ita", &it_patterns}, {"pt", "por", &pt_patterns},
+        {"pl", "pol", &pl_patterns}, {"sv", "swe", &sv_patterns},
+        {"uk", "ukr", &uk_patterns}, {"de", "ger", &de_patterns},
+        {"fr", "fre", &fr_patterns},
+    };
+    char code[4] = {};
+    size_t n = 0;
+    for (char c : language) {
+        if (c == '-' || c == '_' || c == '\0' || c == ' ') break;
+        if (n == 3) return nullptr;
+        code[n++] = static_cast<char>(lowercase(static_cast<unsigned char>(c)));
+    }
+    for (const auto &entry : entries)
+        if (std::string_view(code) == entry.iso || std::string_view(code) == entry.alias)
+            return entry.data;
+    return nullptr;
+}
+
+// Patterns use UTF-8 byte distances. A boundary inside a multibyte
+// character is never a legal break. All scratch storage is per word.
+static void mark_pattern_hyphens(const std::vector<Token> &tokens, size_t start, size_t end,
+                                 const HyphenationPatterns &patterns, std::vector<uint8_t> &break_flags)
+{
     constexpr size_t MAX_WORD_CHARS = 70;
     const size_t length = end - start;
-    if (length < 6 || length > MAX_WORD_CHARS) return;
-
-    uint8_t word[MAX_WORD_CHARS + 2] = {};
+    const size_t minimum = &patterns == &en_patterns ? 3 : 2;
+    if (length < 2 * minimum || length > MAX_WORD_CHARS) return;
+    uint8_t word[2 * MAX_WORD_CHARS + 2] = {};
+    uint8_t boundary_at[sizeof(word)] = {};
     uint8_t scores[MAX_WORD_CHARS + 2] = {};
-    word[0] = '.';
-    for (size_t i = 0; i < length; ++i) {
-        word[i + 1] = static_cast<uint8_t>(lower_ascii(tokens[start + i].codepoint));
+    size_t augmented_length = 0;
+    word[augmented_length++] = '.';
+    for (size_t i = start; i < end; ++i) {
+        const auto cp = lowercase(tokens[i].codepoint);
+        boundary_at[augmented_length] = static_cast<uint8_t>(i - start + 1);
+        if (cp < 128) {
+            word[augmented_length++] = static_cast<uint8_t>(cp);
+        } else if (cp < 0x800) {
+            word[augmented_length++] = 0xc0 | (cp >> 6);
+            word[augmented_length++] = 0x80 | (cp & 63);
+        } else return;
     }
-    word[length + 1] = '.';
-    const size_t augmented_length = length + 2;
-    const EnglishTrieState root = decode_english_state(en_patterns.root_offset);
+    word[augmented_length++] = '.';
+    const TrieState root = decode_state(patterns, patterns.root_offset);
     if (!root.valid) return;
 
     for (size_t word_start = 0; word_start < augmented_length; ++word_start) {
-        EnglishTrieState state = root;
+        if (word_start && !boundary_at[word_start]) continue;
+        TrieState state = root;
         for (size_t cursor = word_start; cursor < augmented_length; ++cursor) {
-            EnglishTrieState next;
-            if (!english_transition(state, word[cursor], &next)) break;
+            TrieState next;
+            if (!transition(patterns, state, word[cursor], &next)) break;
             state = next;
             if (!state.levels || state.levels_length == 0) continue;
             size_t offset = 0;
             for (size_t i = 0; i < state.levels_length; ++i) {
                 const uint8_t packed = state.levels[i];
                 offset += packed / 10;
-                const size_t boundary = word_start + offset;
-                if (boundary < 2 || boundary + 2 > augmented_length ||
-                    boundary >= augmented_length) {
-                    continue;
-                }
+                const size_t byte = word_start + offset;
+                if (byte >= augmented_length || !boundary_at[byte]) continue;
+                const size_t boundary = boundary_at[byte];
                 scores[boundary] = std::max<uint8_t>(scores[boundary], packed % 10);
             }
         }
     }
 
-    for (size_t split = 3; split + 3 <= length; ++split) {
+    for (size_t split = minimum; split + minimum <= length; ++split) {
         if ((scores[split + 1] & 1u) != 0) break_flags[start + split] = 1;
     }
 }
 
-static void mark_english_hyphens(const std::vector<Token> &tokens,
-                                 std::vector<uint8_t> &break_flags)
+static void mark_word_hyphens(const std::vector<Token> &tokens, std::string_view language,
+                              std::vector<uint8_t> &break_flags)
 {
+    const auto *selected = dictionary(language);
+    const bool cyrillic = selected == &uk_patterns || selected == &ru_patterns;
+    const auto *latin = selected && !cyrillic ? selected : &en_patterns;
+    bool ukrainian = selected == &uk_patterns;
+    if (!selected) {
+        for (const auto &token : tokens) {
+            const auto cp = lowercase(token.codepoint);
+            if (cp == U'і' || cp == U'ї' || cp == U'є' || cp == U'ґ') {
+                ukrainian = true;
+                break;
+            }
+        }
+    }
     size_t i = 0;
     while (i < tokens.size()) {
-        if (!ascii_letter(tokens[i].codepoint)) {
-            ++i;
-            continue;
-        }
         const size_t start = i;
-        while (i < tokens.size() && ascii_letter(tokens[i].codepoint)) ++i;
-        const size_t end = i;
-        mark_english_word_hyphens(tokens, start, end, break_flags);
+        bool is_latin = true, is_cyrillic = true, has_lower = false;
+        while (i < tokens.size()) {
+            const uint32_t cp = tokens[i].codepoint;
+            if (!western_letter(cp) && cp != SOFT_HYPHEN && !(cp >= 0x0300 && cp <= 0x036f) &&
+                !(cp >= '0' && cp <= '9') && cp != '_') break;
+            const auto lower = lowercase(cp);
+            is_latin &= ascii_letter(cp) || (latin != &en_patterns && lower >= 0xc0 && lower <= 0x024f);
+            is_cyrillic &= russian_letter(cp) || lower == U'і' || lower == U'ї' ||
+                           lower == U'є' || lower == U'ґ';
+            has_lower |= lower == cp;
+            ++i;
+        }
+        // Preserve explicit soft hyphens and leave mixed-script identifiers intact.
+        if (i == start) ++i;
+        else if (is_latin) mark_pattern_hyphens(tokens, start, i, *latin, break_flags);
+        else if (is_cyrillic && has_lower)
+            mark_pattern_hyphens(tokens, start, i, ukrainian ? uk_patterns : ru_patterns, break_flags);
     }
 }
 
@@ -361,7 +447,7 @@ static int64_t western_line_cost(const std::vector<Token> &tokens,
 }
 
 static bool boundary_allowed(const std::vector<Token> &tokens,
-                             const std::vector<uint8_t> &english_hyphens,
+                             const std::vector<uint8_t> &word_hyphens,
                              size_t boundary, const Options &options,
                              bool *append_hyphen)
 {
@@ -376,7 +462,7 @@ static bool boundary_allowed(const std::vector<Token> &tokens,
         return true;
     }
     if (left == '-' || left == 0x2010 || left == 0x2012 || left == 0x2013) return true;
-    if (boundary < english_hyphens.size() && english_hyphens[boundary]) {
+    if (boundary < word_hyphens.size() && word_hyphens[boundary]) {
         if (append_hyphen) *append_hyphen = true;
         return true;
     }
@@ -435,17 +521,17 @@ static std::string line_text(const std::string &text, const std::vector<Token> &
 
 static bool western_dominant(const std::vector<Token> &tokens)
 {
-    size_t latin = 0;
+    size_t western = 0;
     size_t cjk = 0;
     for (const auto &token : tokens) {
-        if (ascii_letter(token.codepoint)) ++latin;
+        if (western_letter(token.codepoint)) ++western;
         else if (is_cjk_or_fullwidth(token.codepoint)) ++cjk;
     }
-    return latin >= 4 && latin > cjk;
+    return western >= 4 && western > cjk;
 }
 
 static BreakChoice farthest_fitting(const std::vector<Token> &tokens,
-                                    const std::vector<uint8_t> &english_hyphens,
+                                    const std::vector<uint8_t> &word_hyphens,
                                     size_t start, int available, const Options &options,
                                     MeasureCodepointFn measure, MeasureKerningFn kerning,
                                     void *context)
@@ -453,7 +539,7 @@ static BreakChoice farthest_fitting(const std::vector<Token> &tokens,
     BreakChoice best;
     for (size_t end = start + 1; end <= tokens.size(); ++end) {
         bool append_hyphen = false;
-        if (!boundary_allowed(tokens, english_hyphens, end, options, &append_hyphen)) continue;
+        if (!boundary_allowed(tokens, word_hyphens, end, options, &append_hyphen)) continue;
         const int width = range_width(tokens, start, end, append_hyphen, options, measure, kerning, context);
         if (width <= available) {
             best = {end, skip_spaces(tokens, end), append_hyphen, true};
@@ -476,7 +562,7 @@ static BreakChoice farthest_fitting(const std::vector<Token> &tokens,
 }
 
 static void optimize_western_choices(const std::vector<Token> &tokens,
-                                     const std::vector<uint8_t> &english_hyphens,
+                                     const std::vector<uint8_t> &word_hyphens,
                                      int max_width, const Options &options,
                                      MeasureCodepointFn measure, MeasureKerningFn kerning,
                                      void *context, std::vector<BreakChoice> &choices,
@@ -494,7 +580,7 @@ static void optimize_western_choices(const std::vector<Token> &tokens,
     legal_starts[0] = 1;
     for (size_t boundary = 1; boundary <= count; ++boundary) {
         bool append_hyphen = false;
-        if (boundary_allowed(tokens, english_hyphens, boundary, options, &append_hyphen)) {
+        if (boundary_allowed(tokens, word_hyphens, boundary, options, &append_hyphen)) {
             legal_starts[skip_spaces(tokens, boundary)] = 1;
         }
     }
@@ -506,7 +592,7 @@ static void optimize_western_choices(const std::vector<Token> &tokens,
         if (!legal_starts[start] || ascii_space(tokens[start].codepoint)) continue;
         for (size_t end = start + 1; end <= count; ++end) {
             bool append_hyphen = false;
-            if (!boundary_allowed(tokens, english_hyphens, end, options, &append_hyphen)) continue;
+            if (!boundary_allowed(tokens, word_hyphens, end, options, &append_hyphen)) continue;
             const int width = range_width(tokens, start, end, append_hyphen, options, measure, kerning, context);
             if (width > max_width) {
                 if (choices[start].valid) break;
@@ -526,7 +612,7 @@ static void optimize_western_choices(const std::vector<Token> &tokens,
             }
         }
         if (!choices[start].valid) {
-            choices[start] = farthest_fitting(tokens, english_hyphens, start, max_width,
+            choices[start] = farthest_fitting(tokens, word_hyphens, start, max_width,
                                               options, measure, kerning, context);
             costs[start] = costs[choices[start].next] == INF_COST ? 0 : costs[choices[start].next];
         }
@@ -579,8 +665,6 @@ std::vector<Line> break_utf8(const std::string &text,
                         ? 0
                         : (measure_at ? std::max(0, measure_at(measure_context, token.codepoint, pos))
                            : (measure ? std::max(0, measure(measure_context, token.codepoint)) : 0));
-            if (measure_at && ascii_letter(token.codepoint))
-                token.hyphen_width = std::max(0, measure_at(measure_context, '-', pos));
             tokens.push_back(token);
             pos = token.end;
         }
@@ -594,13 +678,19 @@ std::vector<Line> break_utf8(const std::string &text,
             result.push_back(std::move(empty));
             first_output_line = false;
         } else {
-            std::vector<uint8_t> english_hyphens(tokens.size() + 1, 0);
-            if (options.hyphenate_english) mark_english_hyphens(tokens, english_hyphens);
+            std::vector<uint8_t> word_hyphens(tokens.size() + 1, 0);
+            if (options.hyphenate_words) mark_word_hyphens(tokens, options.language, word_hyphens);
+            if (measure_at) {
+                for (size_t i = 0; i < tokens.size(); ++i) {
+                    if (word_hyphens[i + 1] || tokens[i].codepoint == SOFT_HYPHEN)
+                        tokens[i].hyphen_width = std::max(0, measure_at(measure_context, '-', tokens[i].start));
+                }
+            }
             const bool optimize = options.optimize_western_lines && western_dominant(tokens);
             std::vector<BreakChoice> choices;
             std::vector<int64_t> costs;
             if (optimize) {
-                optimize_western_choices(tokens, english_hyphens, max_width, options,
+                optimize_western_choices(tokens, word_hyphens, max_width, options,
                                          measure, measure_kerning, measure_context, choices, costs);
             }
 
@@ -615,7 +705,7 @@ std::vector<Line> break_utf8(const std::string &text,
                     int64_t best_cost = INF_COST;
                     for (size_t end = start + 1; end <= tokens.size(); ++end) {
                         bool append_hyphen = false;
-                        if (!boundary_allowed(tokens, english_hyphens, end, options, &append_hyphen)) continue;
+                        if (!boundary_allowed(tokens, word_hyphens, end, options, &append_hyphen)) continue;
                         const int width = range_width(tokens, start, end, append_hyphen, options,
                                                       measure, measure_kerning, measure_context);
                         if (width > available) {
@@ -638,7 +728,7 @@ std::vector<Line> break_utf8(const std::string &text,
                     }
                 }
                 if (!choice.valid) {
-                    choice = farthest_fitting(tokens, english_hyphens, start, available,
+                    choice = farthest_fitting(tokens, word_hyphens, start, available,
                                               options, measure, measure_kerning, measure_context);
                 }
 

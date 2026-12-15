@@ -26,7 +26,7 @@ static void log_book_heap(const char *stage)
 #endif
 }
 static const uint32_t EPUB_META_MAGIC = 0x4154454D; // META
-static const uint32_t EPUB_META_VERSION = 2; // Rebuild titles decoded without &middot;.
+static const uint32_t EPUB_META_VERSION = 3; // Includes the primary OPF language.
 static const uint32_t EPUB_META_MAX_BYTES = 8 * 1024 * 1024;
 
 static uint32_t meta_rd32(const uint8_t *p)
@@ -346,6 +346,7 @@ bool EpubBook::open(const char *path)
 void EpubBook::close()
 {
     title.clear();
+    language.clear();
     _path.clear();
     _opf_path.clear();
     _opf_base.clear();
@@ -404,7 +405,11 @@ bool EpubBook::parse_opf(const std::string &xml)
             continue;
         }
 
-        if (name == "title" && title.empty()) {
+        if (name == "language" && language.empty()) {
+            const auto stop = xml.find('<', end + 1);
+            if (stop != std::string::npos && stop - end <= 33)
+                language = trim_copy(xml.substr(end + 1, stop - end - 1));
+        } else if (name == "title" && title.empty()) {
             std::string close_tag = "</" + tag.substr(0, tag.find_first_of(" \t\r\n/>")) + ">";
             size_t title_end = xml.find(close_tag, end + 1);
             if (title_end == std::string::npos) title_end = xml.find("</dc:title>", end + 1);
@@ -788,9 +793,9 @@ bool EpubBook::load_metadata_cache(const char *source_path)
         file_size != (uint64_t)source_stat.st_size || mtime != (uint64_t)source_stat.st_mtime ||
         saved_path != source_path) return false;
 
-    std::string cached_title, cached_opf_path, cached_opf_base;
+    std::string cached_title, cached_language, cached_opf_path, cached_opf_base;
     std::string cached_ncx_path, cached_nav_path, cached_cover_href;
-    if (!reader.string(&cached_title) || !reader.string(&cached_opf_path) ||
+    if (!reader.string(&cached_title) || !reader.string(&cached_language) || !reader.string(&cached_opf_path) ||
         !reader.string(&cached_opf_base) || !reader.string(&cached_ncx_path) ||
         !reader.string(&cached_nav_path) || !reader.string(&cached_cover_href) ||
         !reader.u32(&spine_count_value) || spine_count_value == 0 || spine_count_value > 100000) return false;
@@ -827,6 +832,7 @@ bool EpubBook::load_metadata_cache(const char *source_path)
     if (!reader.done()) return false;
 
     title = std::move(cached_title);
+    language = std::move(cached_language);
     _opf_path = std::move(cached_opf_path);
     _opf_base = std::move(cached_opf_base);
     _ncx_path = std::move(cached_ncx_path);
@@ -852,7 +858,7 @@ void EpubBook::save_metadata_cache(const char *source_path) const
     meta_append64(&data, (uint64_t)source_stat.st_size);
     meta_append64(&data, (uint64_t)source_stat.st_mtime);
     if (!meta_append_string(&data, source_path) ||
-        !meta_append_string(&data, title) || !meta_append_string(&data, _opf_path) ||
+        !meta_append_string(&data, title) || !meta_append_string(&data, language) || !meta_append_string(&data, _opf_path) ||
         !meta_append_string(&data, _opf_base) || !meta_append_string(&data, _ncx_path) ||
         !meta_append_string(&data, _nav_path) || !meta_append_string(&data, _cover_image_href)) return;
 

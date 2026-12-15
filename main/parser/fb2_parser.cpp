@@ -23,24 +23,6 @@ std::string lower_ascii(std::string value)
     return value;
 }
 
-size_t find_ascii_ci(const std::string &text, const std::string &needle, size_t from = 0)
-{
-    if (needle.empty()) return std::min(from, text.size());
-    if (needle.size() > text.size()) return std::string::npos;
-    for (size_t i = from; i + needle.size() <= text.size(); ++i) {
-        size_t j = 0;
-        while (j < needle.size()) {
-            const unsigned char a = static_cast<unsigned char>(text[i + j]);
-            const unsigned char b = static_cast<unsigned char>(needle[j]);
-            const unsigned char folded = a < 0x80 ? static_cast<unsigned char>(std::tolower(a)) : a;
-            if (folded != b) break;
-            ++j;
-        }
-        if (j == needle.size()) return i;
-    }
-    return std::string::npos;
-}
-
 std::string local_name(std::string value)
 {
     const size_t colon = value.find(':');
@@ -152,18 +134,6 @@ std::string plain_text(const std::string &xml)
     return decode_entities(out);
 }
 
-std::string tag_content(const std::string &xml, const char *name, size_t from = 0, size_t until = std::string::npos)
-{
-    const std::string open_token = "<" + std::string(name);
-    const size_t open = find_ascii_ci(xml, open_token, from);
-    if (open == std::string::npos || (until != std::string::npos && open >= until)) return {};
-    const size_t open_end = xml.find('>', open + open_token.size());
-    if (open_end == std::string::npos) return {};
-    const size_t close = find_ascii_ci(xml, "</" + std::string(name), open_end + 1);
-    if (close == std::string::npos || (until != std::string::npos && close > until)) return {};
-    return plain_text(xml.substr(open_end + 1, close - open_end - 1));
-}
-
 std::string extension_for(const std::string &id, const std::string &media_type)
 {
     const std::string type = lower_ascii(media_type);
@@ -200,190 +170,205 @@ bool Fb2Book::open(const char *path)
         _last_error = "FB2 file is empty or too large";
         return false;
     }
-    // The index build is temporary, but it needs one contiguous copy of the
-    // source XML. Refuse cleanly instead of letting std::string abort when a
-    // very large image-heavy FB2 cannot fit in the current PSRAM state.
-    const size_t largest_psram = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
-    constexpr size_t OPEN_RESERVE_BYTES = 2U * 1024U * 1024U;
-    if (largest_psram && static_cast<uint64_t>(info.st_size) + OPEN_RESERVE_BYTES > largest_psram) {
-        _last_error = "FB2 needs more free PSRAM to build its index";
-        ESP_LOGE(TAG, "open memory limit file=%llu largest_psram=%u reserve=%u",
-                 static_cast<unsigned long long>(info.st_size),
-                 static_cast<unsigned>(largest_psram),
-                 static_cast<unsigned>(OPEN_RESERVE_BYTES));
+    auto fail = [&](const char *message) {
+        close();
+        _last_error = message;
         return false;
-    }
-    FILE *file = std::fopen(path, "rb");
-    if (!file) { _last_error = "Could not open FB2 file"; return false; }
-    std::string xml(static_cast<size_t>(info.st_size), '\0');
-    const bool read_ok = std::fread(xml.data(), 1, xml.size(), file) == xml.size();
-    std::fclose(file);
-    if (!read_ok) { _last_error = "Could not read FB2 file"; return false; }
-    if ((xml.size() >= 2 && static_cast<unsigned char>(xml[0]) == 0xff &&
-         static_cast<unsigned char>(xml[1]) == 0xfe) ||
-        (xml.size() >= 2 && static_cast<unsigned char>(xml[0]) == 0xfe &&
-         static_cast<unsigned char>(xml[1]) == 0xff)) {
-        _last_error = "UTF-16 FB2 is not supported; convert it to UTF-8";
-        return false;
-    }
-    if (find_ascii_ci(xml, "<fictionbook") == std::string::npos &&
-        find_ascii_ci(xml, ":fictionbook") == std::string::npos) {
-        _last_error = "Not a FictionBook 2 document";
-        return false;
-    }
-
+    };
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(path, "rb"), &std::fclose);
+    if (!file) return fail("Could not open FB2 file");
+    constexpr size_t chunk = 32 * 1024;
+#ifdef ESP_PLATFORM
+    std::unique_ptr<char, decltype(&heap_caps_free)> buffer(
+        static_cast<char *>(heap_caps_malloc(chunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), &heap_caps_free);
+#else
+    std::unique_ptr<char[]> buffer(new char[chunk]);
+#endif
+    if (!buffer) return fail("FB2 needs more free PSRAM to build its index");
     _path = path;
-    const size_t stylesheet = find_ascii_ci(xml, "<stylesheet");
-    if (stylesheet != std::string::npos) {
-        const size_t open = xml.find('>', stylesheet + 11);
-        const size_t close = open == std::string::npos ? std::string::npos
-            : find_ascii_ci(xml, "</stylesheet", open + 1);
-        if (close != std::string::npos && close - open - 1 <= 64 * 1024) {
-            _stylesheet_start = open + 1;
-            _stylesheet_end = close;
-        }
-    }
-    title = tag_content(xml, "book-title");
-    const std::string first = tag_content(xml, "first-name");
-    const std::string last = tag_content(xml, "last-name");
-    author = first + ((!first.empty() && !last.empty()) ? " " : "") + last;
 
-    std::string cover_id;
-    const size_t cover = find_ascii_ci(xml, "<coverpage");
-    if (cover != std::string::npos) {
-        const size_t cover_end = find_ascii_ci(xml, "</coverpage", cover);
-        const size_t image = find_ascii_ci(xml, "<image", cover);
-        if (image != std::string::npos && (cover_end == std::string::npos || image < cover_end)) {
-            const size_t end = xml.find('>', image + 6);
-            if (end != std::string::npos) {
-                std::string href = xml_attr(xml.substr(image + 1, end - image - 1), "href");
-                if (!href.empty() && href[0] == '#') cover_id = href.substr(1);
+    // Keep offsets into the original file. Neither the body nor Base64 images
+    // need to be materialized while indexing.
+    bool root = false, cover = false, body = false, notes = false;
+    std::string first, last, cover_id, capture, text;
+    BinaryItem binary;
+    size_t style_start = 0;
+    int depth = 0, containers = 0;
+    size_t primary = 0, note = 0;
+    Fb2SectionItem part;
+    auto finish = [&](size_t end) {
+        if (part.href.empty()) return true;
+        part.end = end;
+        if (part.title.empty()) part.title = "Section " + std::to_string(notes ? note : primary);
+        if (!budget.add(_sections.size(), sizeof(part),
+                        {part.id.size(), part.href.size(), part.title.size()})) return false;
+        if (part.in_spine) _spine_indices.push_back(_sections.size());
+        _sections.push_back(std::move(part));
+        part = Fb2SectionItem{};
+        return true;
+    };
+    auto begin = [&](size_t start, bool continuation) {
+        part.start = start;
+        part.in_spine = !notes;
+        part.continuation = continuation;
+        part.initial_depth = depth;
+        part.href = std::string(notes ? "fb2/note-" : "fb2/section-") +
+                    std::to_string(notes ? note++ : primary++) + ".xhtml";
+        if (continuation) part.title = _sections.back().title;
+    };
+
+    auto on_tag = [&](const std::string &raw, size_t start, size_t end) {
+        if (raw.empty() || raw.front() == '?' || raw.front() == '!') return true;
+        const std::string name = tag_name(raw);
+        const bool closing = raw.front() == '/';
+        const bool empty = raw.back() == '/';
+        if (!capture.empty()) {
+            if (closing && name == capture) {
+                const auto value = plain_text(text);
+                if (name == "lang") language = value.substr(0, 32);
+                else if (name == "book-title") title = value;
+                else if (name == "first-name") first = value;
+                else if (name == "last-name") last = value;
+                else part.title = value;
+                capture.clear();
+                text.clear();
+            } else if (name == "p" && text.size() < 8192) text += ' ';
+        } else if (!closing && !empty &&
+                   ((!body && ((name == "lang" && language.empty()) ||
+                               (name == "book-title" && title.empty()) ||
+                               (name == "first-name" && first.empty()) ||
+                               (name == "last-name" && last.empty()))) ||
+                    (body && name == "title" && !part.href.empty() && part.title.empty()))) {
+            capture = name;
+        }
+        if (name == "fictionbook") root = true;
+        if (name == "body") {
+            body = !closing && !empty;
+            if (!body) return finish(start);
+            const auto kind = lower_ascii(xml_attr(raw, "name"));
+            notes = kind.find("note") != std::string::npos || kind.find("comment") != std::string::npos;
+            depth = containers = 0;
+            return true;
+        }
+        if (!body) {
+            if (name == "coverpage") cover = !closing && !empty;
+            if (cover && name == "image" && cover_id.empty()) {
+                auto href = xml_attr(raw, "href");
+                if (!href.empty() && href.front() == '#') cover_id = href.substr(1);
             }
-        }
-    }
-
-    // Index Base64 resources without retaining their encoded payload in RAM.
-    size_t scan = 0;
-    while ((scan = find_ascii_ci(xml, "<binary", scan)) != std::string::npos) {
-        const size_t open_end = xml.find('>', scan + 7);
-        if (open_end == std::string::npos) break;
-        const size_t close = find_ascii_ci(xml, "</binary", open_end + 1);
-        if (close == std::string::npos) break;
-        const std::string raw = xml.substr(scan + 1, open_end - scan - 1);
-        BinaryItem item;
-        item.id = xml_attr(raw, "id");
-        item.media_type = xml_attr(raw, "content-type");
-        item.start = open_end + 1;
-        item.end = close;
-        if (!item.id.empty()) {
-            item.href = "fb2res/resource-" + std::to_string(_binaries.size()) +
-                        extension_for(item.id, item.media_type);
-            _binary_hrefs[item.id] = item.href;
-            if (item.id == cover_id) _cover_href = item.href;
-            _binaries.push_back(std::move(item));
-        }
-        const size_t close_end = xml.find('>', close + 8);
-        scan = close_end == std::string::npos ? close + 8 : close_end + 1;
-    }
-
-    // Split each non-notes body into top-level sections. Notes bodies are
-    // indexed for popup resolution but are deliberately excluded from spine.
-    size_t body_scan = 0;
-    int primary_number = 0;
-    int note_number = 0;
-    while ((body_scan = find_ascii_ci(xml, "<body", body_scan)) != std::string::npos) {
-        const size_t body_open_end = xml.find('>', body_scan + 5);
-        if (body_open_end == std::string::npos) break;
-        const size_t body_close = find_ascii_ci(xml, "</body", body_open_end + 1);
-        if (body_close == std::string::npos) break;
-        const std::string body_tag = xml.substr(body_scan + 1, body_open_end - body_scan - 1);
-        const std::string body_name = lower_ascii(xml_attr(body_tag, "name"));
-        const bool notes_body = body_name.find("note") != std::string::npos ||
-                                body_name.find("comment") != std::string::npos;
-
-        int depth = 0;
-        size_t section_start = std::string::npos;
-        size_t pos = body_open_end + 1;
-        bool found_top_level = false;
-        while (pos < body_close) {
-            const size_t tag_start = xml.find('<', pos);
-            if (tag_start == std::string::npos || tag_start >= body_close) break;
-            const size_t tag_end = xml.find('>', tag_start + 1);
-            if (tag_end == std::string::npos || tag_end > body_close) break;
-            const std::string raw = xml.substr(tag_start + 1, tag_end - tag_start - 1);
-            const std::string name = tag_name(raw);
-            const bool closing = !raw.empty() && raw[0] == '/';
-            const bool self_closing = !raw.empty() && raw.back() == '/';
-            if (name == "section") {
-                if (!closing && !self_closing) {
-                    if (depth == 0) section_start = tag_start;
-                    ++depth;
-                } else if (closing && depth > 0) {
-                    --depth;
-                    if (depth == 0 && section_start != std::string::npos) {
-                        Fb2SectionItem section;
-                        section.start = section_start;
-                        section.end = tag_end + 1;
-                        section.in_spine = !notes_body;
-                        const size_t first_end = xml.find('>', section_start + 1);
-                        const std::string first_tag = xml.substr(section_start + 1,
-                            first_end == std::string::npos ? 0 : first_end - section_start - 1);
-                        section.id = xml_attr(first_tag, "id");
-                        const int number = notes_body ? note_number++ : primary_number++;
-                        section.href = std::string("fb2/") + (notes_body ? "note-" : "section-") +
-                                       std::to_string(number) + ".xhtml";
-                        const size_t title_limit = std::min(section.end, section.start + 8192);
-                        section.title = tag_content(xml, "title", section.start, title_limit);
-                        if (section.title.empty()) section.title = "Section " + std::to_string(number + 1);
-                        const size_t index = _sections.size();
-                        if (!budget.add(_sections.size(),sizeof(section),{section.id.size(),section.href.size(),section.title.size()})) { _last_error="Book navigation exceeds metadata memory limit"; return false; }
-            _sections.push_back(section);
-                        if (section.in_spine) _spine_indices.push_back(index);
-                        // FB2 footnotes normally target the section id, but some
-                        // generators put the destination id on a child paragraph.
-                        // Index every id/name inside the section so the common
-                        // XHTML footnote resolver can load the right virtual file.
-                        size_t anchor_pos = section.start;
-                        while (anchor_pos < section.end) {
-                            const size_t anchor_start = xml.find('<', anchor_pos);
-                            if (anchor_start == std::string::npos || anchor_start >= section.end) break;
-                            if (xml.compare(anchor_start, 4, "<!--") == 0) {
-                                const size_t comment_end = xml.find("-->", anchor_start + 4);
-                                anchor_pos = comment_end == std::string::npos ? section.end : comment_end + 3;
-                                continue;
-                            }
-                            const size_t anchor_end = xml.find('>', anchor_start + 1);
-                            if (anchor_end == std::string::npos || anchor_end >= section.end) break;
-                            const std::string anchor_tag = xml.substr(anchor_start + 1,
-                                                                      anchor_end - anchor_start - 1);
-                            std::string anchor_id = xml_attr(anchor_tag, "id");
-                            if (anchor_id.empty()) anchor_id = xml_attr(anchor_tag, "name");
-                            if (!anchor_id.empty()) _anchor_hrefs[anchor_id] = section.href;
-                            anchor_pos = anchor_end + 1;
-                        }
-                        found_top_level = true;
-                        section_start = std::string::npos;
-                    }
+            if (name == "stylesheet" && !_stylesheet_end) {
+                if (!closing) style_start = end;
+                else if (style_start && start - style_start <= 64 * 1024) {
+                    _stylesheet_start = style_start;
+                    _stylesheet_end = start;
                 }
             }
-            pos = tag_end + 1;
+            if (name == "binary" && !empty) {
+                if (!closing) {
+                    binary.id = xml_attr(raw, "id");
+                    binary.media_type = xml_attr(raw, "content-type");
+                    binary.start = end;
+                } else if (!binary.id.empty()) {
+                    binary.end = start;
+                    binary.href = "fb2res/resource-" + std::to_string(_binaries.size()) +
+                                  extension_for(binary.id, binary.media_type);
+                    if (!budget.add(_binaries.size(), sizeof(binary) + 64,
+                                    {binary.id.size(), binary.media_type.size(), binary.href.size()})) return false;
+                    _binary_hrefs[binary.id] = binary.href;
+                    _binaries.push_back(std::move(binary));
+                    binary = BinaryItem{};
+                }
+            }
+            return true;
         }
-        if (!notes_body && !found_top_level && body_close > body_open_end + 1) {
-            Fb2SectionItem section;
-            section.id = "body-" + std::to_string(primary_number);
-            section.href = "fb2/section-" + std::to_string(primary_number++) + ".xhtml";
-            section.title = title.empty() ? "Book" : title;
-            section.start = body_open_end + 1;
-            section.end = body_close;
-            const size_t index = _sections.size();
-            if (!budget.add(_sections.size(),sizeof(section),{section.id.size(),section.href.size(),section.title.size()})) { _last_error="Book navigation exceeds metadata memory limit"; return false; }
-            _sections.push_back(section);
-            _spine_indices.push_back(index);
-            _anchor_hrefs[section.id] = section.href;
+
+        if (closing) {
+            if (name == "section") {
+                if (depth && --depth == 0) return finish(end);
+            } else if (containers) --containers;
+            return true;
         }
-        const size_t close_end = xml.find('>', body_close + 6);
-        body_scan = close_end == std::string::npos ? body_close + 6 : close_end + 1;
+        const bool section = name == "section" && !empty;
+        if (section && !depth) {
+            if (!finish(start)) return false;
+            begin(start, false);
+            part.id = xml_attr(raw, "id");
+        } else if (!notes && !depth && !containers && part.href.empty() &&
+                   (name == "p" || name == "image" || name == "poem" || name == "cite")) {
+            begin(start, false);
+            part.title = title.empty() ? "Book" : title;
+        }
+        // Cut only between complete blocks. A continuation remains in the
+        // same TOC chapter and reopens the enclosing section wrappers.
+        if (!notes && !part.href.empty() && !containers && start - part.start >= 96 * 1024 &&
+            (section || name == "p" || name == "subtitle" || name == "image" ||
+             name == "poem" || name == "cite" || name == "table")) {
+            if (!finish(start)) return false;
+            begin(start, true);
+        }
+        if (section) ++depth;
+        else if (!empty) ++containers;
+        if (!part.href.empty() && raw.find('=') != std::string::npos) {
+            auto id = xml_attr(raw, "id");
+            if (id.empty()) id = xml_attr(raw, "name");
+            if (!id.empty()) {
+                if (!budget.add(_anchor_hrefs.size(), 64, {id.size(), part.href.size()})) return false;
+                _anchor_hrefs[id] = part.href;
+            }
+        }
+        return true;
+    };
+
+    std::string raw;
+    size_t tag_start = 0;
+    bool in_tag = false;
+    char quote = 0;
+    const char *terminator = nullptr;
+    char prev = 0, prev2 = 0;
+    const size_t size = static_cast<size_t>(info.st_size);
+    for (size_t base = 0; base < size; base += chunk) {
+        const size_t n = std::min(chunk, size - base);
+        char *data = buffer.get();
+        if (std::fread(data, 1, n, file.get()) != n) return fail("Could not read FB2 file");
+        if (!base && n >= 2 && (!std::memcmp(data, "\xff\xfe", 2) || !std::memcmp(data, "\xfe\xff", 2)))
+            return fail("UTF-16 FB2 is not supported; convert it to UTF-8");
+        for (size_t i = 0; i < n; ++i) {
+            const char c = data[i];
+            if (terminator) {
+                if (c == '>' && prev2 == terminator[0] && prev == terminator[1]) terminator = nullptr;
+                prev2 = prev;
+                prev = c;
+            } else if (!in_tag) {
+                const char *lt = static_cast<const char *>(std::memchr(data + i, '<', n - i));
+                const size_t stop = lt ? static_cast<size_t>(lt - data) : n;
+                if (!capture.empty()) text.append(data + i, std::min(stop - i, 8192 - text.size()));
+                if (!lt) break;
+                i = stop;
+                tag_start = base + i;
+                raw.clear();
+                in_tag = true;
+            } else if (!quote && c == '>') {
+                if (!on_tag(raw, tag_start, base + i + 1))
+                    return fail("Book navigation exceeds metadata memory limit");
+                in_tag = false;
+            } else {
+                if (raw.size() >= 8192) return fail("FB2 XML tag too long");
+                raw += c;
+                if (quote == c) quote = 0;
+                else if (!quote && (c == '"' || c == '\'')) quote = c;
+                if ((raw.size() == 3 && raw == "!--") || (raw.size() == 8 && raw == "![CDATA[")) {
+                    terminator = raw.size() == 3 ? "--" : "]]";
+                    prev = prev2 = 0;
+                    in_tag = false;
+                }
+            }
+        }
     }
+    if (!root || body || in_tag || terminator) return fail("Not a FictionBook 2 document");
+    author = first + ((!first.empty() && !last.empty()) ? " " : "") + last;
+    const auto found = _binary_hrefs.find(cover_id);
+    if (found != _binary_hrefs.end()) _cover_href = found->second;
+    buffer.reset();
 
     if (title.empty()) {
         const char *slash = std::strrchr(path, '/');
@@ -412,6 +397,7 @@ void Fb2Book::close()
     _last_error.clear();
     _stylesheet_start = _stylesheet_end = 0;
     title.clear();
+    language.clear();
     author.clear();
     metadata_memory::release(_sections);
     metadata_memory::release(_spine_indices);
@@ -423,6 +409,14 @@ void Fb2Book::close()
 bool Fb2Book::read_range(uint64_t start, uint64_t end, std::string *out) const
 {
     if (!out || start >= end) return false;
+#ifdef ESP_PLATFORM
+    const size_t bytes = static_cast<size_t>(end - start);
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < bytes + 1 ||
+        heap_caps_get_free_size(MALLOC_CAP_SPIRAM) < 3 * bytes + 512 * 1024) {
+        ESP_LOGW(TAG, "insufficient PSRAM for FB2 range bytes=%u", static_cast<unsigned>(bytes));
+        return false;
+    }
+#endif
     FILE *file = std::fopen(_path.c_str(), "rb");
     if (!file || std::fseek(file, static_cast<long>(start), SEEK_SET) != 0) {
         if (file) std::fclose(file);
@@ -444,6 +438,8 @@ std::string Fb2Book::transform_section(const Fb2SectionItem &section,
         out += "<head><style>" + css + "</style></head>";
     out += "<body>";
     out.reserve(out.size() + xml.size() + 128);
+    int wrappers = section.initial_depth;
+    for (int i = 0; i < wrappers; ++i) out += "<div data-reader-element=\"section\">";
     size_t pos = 0;
     while (pos < xml.size()) {
         const size_t start = xml.find('<', pos);
@@ -502,8 +498,10 @@ std::string Fb2Book::transform_section(const Fb2SectionItem &section,
         } else if (name == "title") simple("h2");
         else if (name == "subtitle") simple("h3");
         else if (name == "section") {
-            if (closing) out += "</div>";
-            else {
+            if (closing) {
+                if (wrappers > 0) { --wrappers; out += "</div>"; }
+            } else {
+                ++wrappers;
                 out += "<div data-reader-element=\"section\"";
                 const std::string id = xml_attr(raw, "id");
                 if (!id.empty()) out += " id=\"" + id + "\"";
@@ -526,6 +524,7 @@ std::string Fb2Book::transform_section(const Fb2SectionItem &section,
                  name == "code" || name == "strikethrough") simple(name == "strikethrough" ? "span" : name.c_str());
         pos = end + 1;
     }
+    while (wrappers-- > 0) out += "</div>";
     out += "</body></html>";
     (void)section;
     return out;

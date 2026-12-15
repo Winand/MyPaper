@@ -97,6 +97,7 @@ TextId phase_label(Phase phase)
 void centered(const char *value, int center_x, int center_y, int width, int px,
               uint16_t foreground = TFT_BLACK, uint16_t background = TFT_WHITE)
 {
+    while (px > 18 && system_font::measure(value, px) > width) px -= 2;
     const auto label = app_status_bar::fit(value, width, px);
     system_font::draw_on_background(M5.Display, label,
         center_x - system_font::measure(label, px) / 2,
@@ -253,7 +254,7 @@ private:
         char when[24]{}, info[96]{};
         if (!time_basis_format_utc(due,when,sizeof(when),nullptr)) return;
         const int minutes=int((due-now+59)/60);
-        std::snprintf(info,sizeof(info),"%s   剩余 %d小时%02d分",when+5,minutes/60,minutes%60);
+        std::snprintf(info,sizeof(info),text(TextId::AlarmRemaining),when+5,minutes/60,minutes%60);
         auto &g=M5.Display;
         const int y=layout.at(13);
         if (partial) {
@@ -305,9 +306,10 @@ private:
     void draw_alarm(const Layout &layout,int px) {
         auto &g=M5.Display;
         const int mid=layout.width/2;
-        const char *modes[]={"仅一次","每天","周一至周五","周六和周日"};
-        const char *status=_start_failed?"保存失败，请检查系统时间":
-            edited?"尚未保存":draft.enabled?(saved?"已保存并开启":"闹钟已开启"):"闹钟已关闭";
+        constexpr TextId modes[]={TextId::AlarmOnce,TextId::AlarmDaily,TextId::AlarmWeekdays,TextId::AlarmWeekend};
+        const auto status=_start_failed ? TextId::AlarmSaveError :
+            edited ? TextId::AlarmUnsaved : !draft.enabled ? TextId::AlarmDisabled :
+            saved ? TextId::AlarmSaved : TextId::AlarmEnabled;
         centered(status,mid,layout.at(7),layout.width-2*inset,px);
         alarm_progress(layout,false);
         draw_digits(layout,draft.minute,true);
@@ -318,18 +320,18 @@ private:
         }
         for (int i=0;i<2;++i) {
             int y=layout.at(59+9*i);
-            centered(i?"提醒":"重复",inset+60,y,120,px);
-            centered(i?(draft.sound?"铃声和振动":"仅振动"):modes[draft.repeat],
+            centered(i?TextId::AlarmAlert:TextId::AlarmRepeat,inset+80,y,160,std::min(px,34));
+            centered(i?(draft.sound?TextId::AlarmSoundVibrate:TextId::AlarmVibrateOnly):modes[draft.repeat],
                      layout.width-inset-170,y,320,std::min(px,36));
             g.drawFastHLine(inset,layout.at(64+9*i),layout.width-2*inset,0xbdf7);
             auto r=layout.button(i);
             if (!i) g.fillRoundRect(r.x,r.y,r.w,r.h,12,TFT_BLACK);
             else g.drawRoundRect(r.x,r.y,r.w,r.h,12,TFT_BLACK);
-            centered(i?"关闭":"保存并开启",r.x+r.w/2,r.y+r.h/2,r.w-16,px,
+            centered(i?TextId::AlarmDisable:TextId::AlarmEnable,r.x+r.w/2,r.y+r.h/2,r.w-16,px,
                      i?TFT_BLACK:TFT_WHITE,i?TFT_WHITE:TFT_BLACK);
             if (_focus==i) g.fillRect(r.x+r.w/2-18,r.y+r.h+8,36,4,TFT_BLACK);
         }
-        centered("待机可提醒，关机不提醒",mid,layout.at(94),layout.width-2*inset,24);
+        centered(TextId::AlarmHint,mid,layout.at(94),layout.width-2*inset,24);
     }
 #else
     static constexpr bool _alarm=false;

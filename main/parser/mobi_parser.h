@@ -25,6 +25,7 @@ struct MobiTocItem {
 
 class MobiBook {
 public:
+    std::string language;
     std::string title;
     std::string author;
 

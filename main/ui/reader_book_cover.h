@@ -21,7 +21,9 @@ void reader_book_cover_file_deleted(const char *path);
 // so standby can fall back to the system wallpaper. No settings are changed.
 // PNG alpha is blended over reading_page in a temporary surface, never cached
 // to disk with the page underneath. Other formats use the existing image cache.
+// A nonnegative fit_top fits the embedded cover below the clock. Custom
+// artwork keeps the default full-screen centered crop.
 bool reader_book_cover_prepare(const char *path, int width, int height,
-                               lgfx::LGFXBase *reading_page = nullptr);
+                               lgfx::LGFXBase *reading_page = nullptr, int fit_top = -1);
 bool reader_book_cover_draw(lgfx::LGFXBase &gfx, int width, int height);
 void reader_book_cover_release();
