@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -28,6 +29,8 @@ public:
                            size_t max_bytes = 64 * 1024);
     bool read_entry_to_memory(const std::string &name, std::vector<uint8_t> *out,
                               uint32_t max_size = 12 * 1024 * 1024);
+    using EntrySink = std::function<bool(const uint8_t *, size_t)>;
+    bool stream_entry(const std::string &name, uint32_t max_size, const EntrySink &sink);
     bool extract_entry_to_file(const std::string &name, const std::string &out_path, uint32_t max_size = 12 * 1024 * 1024);
     bool extract_unique_suffix_to_file(const std::string &name, const std::string &out_path,
                                        uint32_t max_size = 12 * 1024 * 1024);

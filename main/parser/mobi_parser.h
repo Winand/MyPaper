@@ -108,6 +108,9 @@ private:
     bool parse_record_zero(const std::vector<uint8_t> &record);
     bool build_text_index();
     bool build_kf8_index();
+    uint32_t _ncx_index = UINT32_MAX;
+    bool load_native_toc();
+    template<class Visitor> bool visit_index(uint32_t record_index, Visitor visit) const;
     bool read_kf8_part(size_t index, std::string *out) const;
     bool load_huff_dictionary();
     bool load_metadata_cache();

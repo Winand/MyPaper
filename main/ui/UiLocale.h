@@ -904,6 +904,7 @@ enum class TextId : uint16_t {
     AiTranslating,
     AiTranslationNoText,
     AiTranslationTruncated,
+    AiTranslationWrongLanguage,
     AiSpeechModel,
     AiSpeechConfigure,
     AiSpeechAlibabaKey,

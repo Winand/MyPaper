@@ -699,6 +699,20 @@ bool EpubZip::read_entry_to_memory(const std::string &name,
 
 bool EpubZip::extract_entry_to_file(const std::string &name, const std::string &out_path, uint32_t max_size)
 {
+    // Open lazily so a missing entry does not truncate an existing destination.
+    FILE *out = nullptr;
+    bool ok = stream_entry(name, max_size, [&](const uint8_t *data, size_t size) {
+        if (!out) out = std::fopen(out_path.c_str(), "wb");
+        return out && (!size || std::fwrite(data, 1, size, out) == size);
+    });
+    if (out && std::fclose(out)) ok = false;
+    if (!ok && out) std::remove(out_path.c_str());
+    return ok;
+}
+
+bool EpubZip::stream_entry(const std::string &name, uint32_t max_size, const EntrySink &sink)
+{
+    if (!sink) return false;
     Entry entry;
     if (!entry_info(name, &entry)) {
         ESP_LOGW(TAG, "entry not found: %s", name.c_str());
@@ -717,14 +731,9 @@ bool EpubZip::extract_entry_to_file(const std::string &name, const std::string &
     if (ok) ok = std::fseek(fp, (long)data_offset, SEEK_SET) == 0;
 
     if (ok && entry.method == 0) {
-        FILE *out = std::fopen(out_path.c_str(), "wb");
-        if (!out) {
-            std::fclose(fp);
-            ESP_LOGW(TAG, "output open failed: %s", out_path.c_str());
-            return false;
-        }
-
-        std::vector<uint8_t> buf(64 * 1024);
+        if (entry.compressed_size != entry.uncompressed_size) ok = false;
+        if (ok && !entry.uncompressed_size) ok = sink(nullptr, 0);
+        std::vector<uint8_t> buf(32 * 1024);
         uint32_t remaining = entry.uncompressed_size;
         int64_t last_yield_us = esp_timer_get_time();
         while (ok && remaining > 0) {
@@ -733,7 +742,7 @@ bool EpubZip::extract_entry_to_file(const std::string &name, const std::string &
                 ok = false;
                 break;
             }
-            if (std::fwrite(buf.data(), 1, chunk, out) != chunk) {
+            if (!sink(buf.data(), chunk)) {
                 ok = false;
                 break;
             }
@@ -741,7 +750,6 @@ bool EpubZip::extract_entry_to_file(const std::string &name, const std::string &
             cooperative_yield_if_due(&last_yield_us);
         }
 
-        std::fclose(out);
         std::fclose(fp);
         return ok;
     }
@@ -768,16 +776,9 @@ bool EpubZip::extract_entry_to_file(const std::string &name, const std::string &
         std::fclose(in);
         return false;
     }
-    FILE *out = std::fopen(out_path.c_str(), "wb");
-    if (!out) {
-        ESP_LOGW(TAG, "output open failed: %s", out_path.c_str());
-        std::fclose(in);
-        return false;
-    }
     if (entry.uncompressed_size == 0) {
-        std::fclose(out);
         std::fclose(in);
-        return true;
+        return sink(nullptr, 0);
     }
 
     std::vector<uint8_t> input(std::min<size_t>(INPUT_CHUNK, entry.compressed_size));
@@ -826,7 +827,7 @@ bool EpubZip::extract_entry_to_file(const std::string &name, const std::string &
         input_offset += input_size;
 
         if (output_size > 0) {
-            if (std::fwrite(dict + dict_offset, 1, output_size, out) != output_size) {
+            if (output_size > entry.uncompressed_size - written || !sink(dict + dict_offset, output_size)) {
                 ok = false;
                 break;
             }
@@ -860,8 +861,6 @@ bool EpubZip::extract_entry_to_file(const std::string &name, const std::string &
     }
 
     if (dict) heap_caps_free(dict);
-    std::fclose(out);
     std::fclose(in);
-    if (!ok) std::remove(out_path.c_str());
     return ok;
 }

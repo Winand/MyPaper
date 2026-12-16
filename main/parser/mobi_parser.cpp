@@ -323,6 +323,9 @@ bool MobiBook::open(const char *path)
         return false;
     }
     if (!metadata_cached) save_metadata_cache();
+    // The cache stores physical sections. The native index can have several
+    // destinations per section, so overlay it on both cold and cached opens.
+    if (load_native_toc()) ESP_LOGI(TAG, "native NCX entries=%d", toc_count());
     ESP_LOGI(TAG, "opened title=%s records=%u text_records=%u sections=%u compression=%u version=%lu meta_cache=%d time=%lld ms spiram_free=%u",
              title.c_str(), static_cast<unsigned>(_records.size()), _text_record_count,
              static_cast<unsigned>(_sections.size()), _compression,
@@ -627,6 +630,8 @@ bool MobiBook::parse_record_zero(const std::vector<uint8_t> &record)
     _encryption = read_be16(record.data() + 12);
     uint32_t header_length = read_be32(record.data() + 20);
     _encoding = read_be32(record.data() + 28);
+    _ncx_index = record.size() >= 248 && header_length >= 232
+        ? read_be32(record.data() + 244) : UINT32_MAX;
     // MOBI version is at absolute record-zero offset 0x24. The old code read
     // 0x68 (minimum reader version), which happens to look like 6 for many
     // MOBI files but cannot reliably distinguish KF8/AZW3.
@@ -854,19 +859,179 @@ bool MobiBook::decode_text_record(size_t index, std::string *out) const
     return true;
 }
 
+namespace {
+struct TagDefinition {
+    uint8_t id = 0;
+    uint8_t values_per_entry = 0;
+    uint8_t mask = 0;
+    uint8_t end_flag = 0;
+};
+struct IndexEntry {
+    std::string text;
+    std::unordered_map<uint8_t, std::vector<uint32_t>> tags;
+};
+
+static bool read_vwi(const std::vector<uint8_t> &data, size_t *position,
+                   size_t limit, uint32_t *value) {
+    if (!position || !value) return false;
+    uint32_t result = 0;
+    for (unsigned i = 0; i < 5 && *position < limit; ++i) {
+        const uint8_t byte = data[(*position)++];
+        if (result > (0xffffffffu >> 7)) return false;
+        result = (result << 7) | (byte & 0x7fu);
+        if (byte & 0x80u) {
+            *value = result;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+template<class Visitor>
+bool MobiBook::visit_index(uint32_t record_index, Visitor visit) const
+{
+    if (record_index >= _records.size()) return false;
+    std::vector<uint8_t> main;
+    if (!read_record(record_index, &main) || main.size() < 0x38 ||
+        std::memcmp(main.data(), "INDX", 4) != 0) return false;
+    const uint32_t header_length = read_be32(main.data() + 4);
+    const uint32_t record_count = read_be32(main.data() + 0x18);
+    if (header_length > main.size() || record_count == 0 || record_count > 65535 ||
+        static_cast<uint64_t>(record_index) + record_count >= _records.size() ||
+        header_length + 12 > main.size() ||
+        std::memcmp(main.data() + header_length, "TAGX", 4) != 0) return false;
+    const uint32_t tagx_length = read_be32(main.data() + header_length + 4);
+    const uint32_t control_bytes = read_be32(main.data() + header_length + 8);
+    if (tagx_length < 12 || tagx_length > main.size() - header_length ||
+        control_bytes == 0 || control_bytes > 64) return false;
+
+    std::vector<TagDefinition> definitions;
+    for (size_t pos = header_length + 12; pos + 4 <= header_length + tagx_length; pos += 4) {
+        definitions.push_back({main[pos], main[pos + 1], main[pos + 2], main[pos + 3]});
+    }
+
+    for (uint32_t record_number = 1; record_number <= record_count; ++record_number) {
+        std::vector<uint8_t> data;
+        if (!read_record(record_index + record_number, &data) || data.size() < 0x1c ||
+            std::memcmp(data.data(), "INDX", 4) != 0) return false;
+        const uint32_t idxt = read_be32(data.data() + 0x14);
+        const uint32_t entry_count = read_be32(data.data() + 0x18);
+        if (idxt > 0xffffu || idxt + 4ULL + entry_count * 2ULL > data.size() ||
+            std::memcmp(data.data() + idxt, "IDXT", 4) != 0) return false;
+        std::vector<uint16_t> positions;
+        positions.reserve(entry_count + 1);
+        for (uint32_t i = 0; i < entry_count; ++i) {
+            const uint16_t offset = read_be16(data.data() + idxt + 4 + i * 2);
+            if (offset >= idxt) return false;
+            positions.push_back(offset);
+        }
+        positions.push_back(static_cast<uint16_t>(std::min<uint32_t>(idxt, 0xffffu)));
+
+        for (uint32_t i = 0; i < entry_count; ++i) {
+            size_t pos = positions[i];
+            const size_t end = positions[i + 1];
+            if (pos >= end || end > idxt) return false;
+            const uint8_t text_length = data[pos++];
+            if (pos + text_length > end || pos + text_length + control_bytes > end) return false;
+            IndexEntry entry;
+            entry.text.assign(reinterpret_cast<const char *>(data.data() + pos), text_length);
+            pos += text_length;
+            const size_t control_start = pos;
+            size_t value_pos = control_start + control_bytes;
+            size_t control_index = 0;
+            struct PendingTag { uint8_t id; uint32_t count; uint32_t bytes; uint8_t values_per; };
+            std::vector<PendingTag> pending;
+            for (const auto &definition : definitions) {
+                if (definition.end_flag == 1) {
+                    ++control_index;
+                    continue;
+                }
+                if (control_index >= control_bytes) return false;
+                uint8_t masked = data[control_start + control_index] & definition.mask;
+                if (!masked) continue;
+                if (masked == definition.mask && (definition.mask & (definition.mask - 1u))) {
+                    uint32_t byte_count = 0;
+                    if (!read_vwi(data, &value_pos, end, &byte_count)) return false;
+                    pending.push_back({definition.id, 0, byte_count, definition.values_per_entry});
+                } else {
+                    uint8_t mask = definition.mask;
+                    while ((mask & 1u) == 0) { mask >>= 1; masked >>= 1; }
+                    pending.push_back({definition.id, masked, 0, definition.values_per_entry});
+                }
+            }
+            for (const auto &item : pending) {
+                auto &values = entry.tags[item.id];
+                if (item.bytes) {
+                    const size_t target = value_pos + item.bytes;
+                    if (target > end) return false;
+                    while (value_pos < target) {
+                        uint32_t value = 0;
+                        if (!read_vwi(data, &value_pos, target, &value)) return false;
+                        values.push_back(value);
+                    }
+                } else {
+                    const uint32_t value_count = item.count * item.values_per;
+                    for (uint32_t n = 0; n < value_count; ++n) {
+                        uint32_t value = 0;
+                        if (!read_vwi(data, &value_pos, end, &value)) return false;
+                        values.push_back(value);
+                    }
+                }
+            }
+            if (!visit(std::move(entry))) return false;
+        }
+    }
+    return true;
+}
+
+bool MobiBook::load_native_toc()
+{
+    if (!_ncx_index || _ncx_index >= _records.size() || _sections.empty()) return false;
+    std::vector<uint8_t> header, labels;
+    if (!read_record(_ncx_index, &header) || header.size() < 56 ||
+        std::memcmp(header.data(), "INDX", 4)) return false;
+    const uint64_t first = uint64_t(_ncx_index) + 1 + read_be32(header.data() + 24);
+    const uint32_t count = read_be32(header.data() + 52);
+    if (!count || first + count > _records.size()) return false;
+    size_t loaded = SIZE_MAX;
+    metadata_memory::Vector<MobiTocItem> items;
+    metadata_memory::Budget budget;
+    const bool ok = visit_index(_ncx_index, [&](IndexEntry &&entry) {
+        // TAGX tags 1, 3 and 4 are the text position, CNCX label and depth.
+        const auto &offset = entry.tags[1];
+        const auto &label = entry.tags[3];
+        const auto &level = entry.tags[4];
+        if (offset.empty() || label.empty()) return false;
+        const auto section = std::lower_bound(_sections.begin(), _sections.end(), offset[0],
+            [](const auto &part, uint32_t pos) { return part.end <= pos; });
+        if (section == _sections.end() || offset[0] < section->start) return false;
+        const size_t record = label[0] >> 16;
+        if (record >= count) return false;
+        if (loaded != record) {
+            if (!read_record(first + record, &labels)) return false;
+            loaded = record;
+        }
+        size_t pos = label[0] & 0xffff;
+        uint32_t len = 0;
+        if (!read_vwi(labels, &pos, labels.size(), &len) || !len || len > labels.size() - pos ||
+            !budget.add(items.size(), sizeof(MobiTocItem), {len, section->href.size()+32})) return false;
+        MobiTocItem item;
+        item.title.assign(reinterpret_cast<const char *>(labels.data() + pos), len);
+        item.href = section->href + "#mobi-toc-" + std::to_string(offset[0]);
+        item.spine_index = int(section - _sections.begin());
+        item.depth = level.empty() ? 0 : int(std::min<uint32_t>(level[0], 128));
+        items.push_back(std::move(item));
+        return true;
+    });
+    if (!ok || items.empty()) return false;
+    _toc.swap(items);
+    return true;
+}
+
 bool MobiBook::build_kf8_index()
 {
-    struct TagDefinition {
-        uint8_t id = 0;
-        uint8_t values_per_entry = 0;
-        uint8_t mask = 0;
-        uint8_t end_flag = 0;
-    };
-    struct IndexEntry {
-        std::string text;
-        std::unordered_map<uint8_t, std::vector<uint32_t>> tags;
-    };
-
     _text_records.clear();
     _decoded_text_length = 0;
     for (uint16_t i = 1; i <= _text_record_count; ++i) {
@@ -905,116 +1070,11 @@ bool MobiBook::build_kf8_index()
         }
     }
 
-    auto read_vwi = [](const std::vector<uint8_t> &data, size_t *position,
-                       size_t limit, uint32_t *value) -> bool {
-        if (!position || !value) return false;
-        uint32_t result = 0;
-        for (unsigned i = 0; i < 5 && *position < limit; ++i) {
-            const uint8_t byte = data[(*position)++];
-            if (result > (0xffffffffu >> 7)) return false;
-            result = (result << 7) | (byte & 0x7fu);
-            if (byte & 0x80u) {
-                *value = result;
-                return true;
-            }
-        }
-        return false;
-    };
-
-    auto parse_index = [&](uint32_t record_index, std::vector<IndexEntry> *entries) -> bool {
-        if (!entries || record_index == 0xffffffffu || record_index >= _records.size()) return false;
-        entries->clear();
-        std::vector<uint8_t> main;
-        if (!read_record(record_index, &main) || main.size() < 0x38 ||
-            std::memcmp(main.data(), "INDX", 4) != 0) return false;
-        const uint32_t header_length = read_be32(main.data() + 4);
-        const uint32_t record_count = read_be32(main.data() + 0x18);
-        if (header_length > main.size() || record_count == 0 || record_count > 65535 ||
-            static_cast<uint64_t>(record_index) + record_count >= _records.size() ||
-            header_length + 12 > main.size() ||
-            std::memcmp(main.data() + header_length, "TAGX", 4) != 0) return false;
-        const uint32_t tagx_length = read_be32(main.data() + header_length + 4);
-        const uint32_t control_bytes = read_be32(main.data() + header_length + 8);
-        if (tagx_length < 12 || header_length + tagx_length > main.size() ||
-            control_bytes == 0 || control_bytes > 64) return false;
-
-        std::vector<TagDefinition> definitions;
-        for (size_t pos = header_length + 12; pos + 4 <= header_length + tagx_length; pos += 4) {
-            definitions.push_back({main[pos], main[pos + 1], main[pos + 2], main[pos + 3]});
-        }
-
-        for (uint32_t record_number = 1; record_number <= record_count; ++record_number) {
-            std::vector<uint8_t> data;
-            if (!read_record(record_index + record_number, &data) || data.size() < 0x1c ||
-                std::memcmp(data.data(), "INDX", 4) != 0) return false;
-            const uint32_t idxt = read_be32(data.data() + 0x14);
-            const uint32_t entry_count = read_be32(data.data() + 0x18);
-            if (idxt > 0xffffu || idxt + 4ULL + entry_count * 2ULL > data.size() ||
-                std::memcmp(data.data() + idxt, "IDXT", 4) != 0) return false;
-            std::vector<uint16_t> positions;
-            positions.reserve(entry_count + 1);
-            for (uint32_t i = 0; i < entry_count; ++i) {
-                const uint16_t offset = read_be16(data.data() + idxt + 4 + i * 2);
-                if (offset >= idxt) return false;
-                positions.push_back(offset);
-            }
-            positions.push_back(static_cast<uint16_t>(std::min<uint32_t>(idxt, 0xffffu)));
-
-            for (uint32_t i = 0; i < entry_count; ++i) {
-                size_t pos = positions[i];
-                const size_t end = positions[i + 1];
-                if (pos >= end || end > idxt) return false;
-                const uint8_t text_length = data[pos++];
-                if (pos + text_length > end || pos + text_length + control_bytes > end) return false;
-                IndexEntry entry;
-                entry.text.assign(reinterpret_cast<const char *>(data.data() + pos), text_length);
-                pos += text_length;
-                const size_t control_start = pos;
-                size_t value_pos = control_start + control_bytes;
-                size_t control_index = 0;
-                struct PendingTag { uint8_t id; uint32_t count; uint32_t bytes; uint8_t values_per; };
-                std::vector<PendingTag> pending;
-                for (const auto &definition : definitions) {
-                    if (definition.end_flag == 1) {
-                        ++control_index;
-                        continue;
-                    }
-                    if (control_index >= control_bytes) return false;
-                    uint8_t masked = data[control_start + control_index] & definition.mask;
-                    if (!masked) continue;
-                    if (masked == definition.mask && (definition.mask & (definition.mask - 1u))) {
-                        uint32_t byte_count = 0;
-                        if (!read_vwi(data, &value_pos, end, &byte_count)) return false;
-                        pending.push_back({definition.id, 0, byte_count, definition.values_per_entry});
-                    } else {
-                        uint8_t mask = definition.mask;
-                        while ((mask & 1u) == 0) { mask >>= 1; masked >>= 1; }
-                        pending.push_back({definition.id, masked, 0, definition.values_per_entry});
-                    }
-                }
-                for (const auto &item : pending) {
-                    auto &values = entry.tags[item.id];
-                    if (item.bytes) {
-                        const size_t target = value_pos + item.bytes;
-                        if (target > end) return false;
-                        while (value_pos < target) {
-                            uint32_t value = 0;
-                            if (!read_vwi(data, &value_pos, target, &value)) return false;
-                            values.push_back(value);
-                        }
-                    } else {
-                        const uint32_t value_count = item.count * item.values_per;
-                        for (uint32_t n = 0; n < value_count; ++n) {
-                            uint32_t value = 0;
-                            if (!read_vwi(data, &value_pos, end, &value)) return false;
-                            values.push_back(value);
-                        }
-                    }
-                }
-                entries->push_back(std::move(entry));
-            }
-        }
-        return !entries->empty();
+    auto parse_index = [&](uint32_t record, std::vector<IndexEntry> *entries) {
+        return visit_index(record, [&](IndexEntry &&entry) {
+            entries->push_back(std::move(entry));
+            return true;
+        }) && !entries->empty();
     };
 
     std::vector<IndexEntry> skeletons;
@@ -1272,6 +1332,27 @@ bool MobiBook::read_section_to_string(const std::string &href, std::string *out)
         if (!read_kf8_part(section_index, out)) return false;
     } else if (!read_text_range(section->start, section->end, out)) {
         return false;
+    }
+
+    // File positions refer to the unmodified stream. Insert markers in
+    // descending order before rewriting image URLs and footnote links.
+    std::vector<size_t> offsets;
+    for (const auto &entry : _toc) {
+        if (entry.spine_index != int(section_index)) continue;
+        const auto hash = entry.href.find("#mobi-toc-");
+        if (hash == std::string::npos) continue;
+        const auto pos = std::strtoull(entry.href.c_str() + hash + 10, nullptr, 10);
+        if (pos >= section->start && pos - section->start < out->size())
+            offsets.push_back(size_t(pos - section->start));
+    }
+    std::sort(offsets.rbegin(), offsets.rend());
+    offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+    for (auto offset : offsets) {
+        size_t at = offset;
+        while (at && (static_cast<unsigned char>((*out)[at]) & 0xc0) == 0x80) --at;
+        const auto delimiter = out->find_last_of("<>", at);
+        if (delimiter != std::string::npos && (*out)[delimiter] == '<') at = delimiter;
+        out->insert(at, "<span id=\"mobi-toc-" + std::to_string(section->start + offset) + "\"></span>");
     }
 
     std::string normalized;

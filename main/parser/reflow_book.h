@@ -1,4 +1,5 @@
 #pragma once
+#include "parser/markdown_parser.h"
 #include "memory/MetadataAllocator.h"
 
 #include "parser/epub_parser.h"
@@ -66,6 +67,7 @@ private:
     MobiBook _mobi;
     Fb2Book _fb2;
     DocxBook _docx;
+    MarkdownSections _markdown;
     ComicZip _comic;
     metadata_memory::Vector<ReflowSectionItem> _sections;
     metadata_memory::Vector<ReflowTocItem> _toc;

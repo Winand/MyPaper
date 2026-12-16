@@ -4,13 +4,13 @@
   "chip": "ESP32-S31",
   "chipId": 32,
   "flashBytes": 16777216,
-  "version": "2026.12.15-8c1d466c-dirty",
-  "packagedAt": "2026-12-15T21:47:44+08:00",
+  "version": "2026.12.16-74dc961a-dirty",
+  "packagedAt": "2026-12-16T22:01:49+08:00",
   "system": {
     "project": "MyPaperS31",
-    "version": "8c1d466c-dirty",
-    "time": "20:19:49",
-    "date": "Dec 13 2026",
+    "version": "74dc961a-dirty",
+    "time": "21:18:21",
+    "date": "Dec 16 2026",
     "sdk": "v6.1"
   },
   "emulator": {
@@ -41,9 +41,9 @@
       "id": "system",
       "path": "firmware/MyPaperS31.bin",
       "address": 65536,
-      "size": 6043200,
-      "sha256": "bdf96b85f843a1c9a2abf4c68ea11642ab00f7052f9e6b87a1120f5327478956",
-      "md5": "f15a109648deece4ead7163615de8537"
+      "size": 6073328,
+      "sha256": "d0fdef4fd15276b7e24b5aca5c1901ed1a19bafc37d6f7c16b3c0ed3cbc41e87",
+      "md5": "d7d3ff7800fec5a83782a46092d74649"
     },
     {
       "id": "emulator",

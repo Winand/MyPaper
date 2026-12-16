@@ -6,7 +6,14 @@
 #include <unordered_map>
 #include <vector>
 
+struct Fb2Heading {
+    metadata_memory::String title;
+    uint64_t offset;
+    int depth;
+};
+
 struct Fb2SectionItem {
+    metadata_memory::Vector<Fb2Heading> children;
     metadata_memory::String id;
     metadata_memory::String href;
     metadata_memory::String title;

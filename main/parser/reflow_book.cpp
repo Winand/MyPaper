@@ -37,23 +37,6 @@ std::string file_stem(const std::string &path)
     return path.substr(first, dot - first);
 }
 
-bool read_regular_file(const std::string &path, std::string *out)
-{
-    if (!out) return false;
-    out->clear();
-    struct stat info = {};
-    if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0) return false;
-    FILE *fp = std::fopen(path.c_str(), "rb");
-    if (!fp) return false;
-    out->resize(static_cast<size_t>(info.st_size));
-    const bool ok = std::fread(&(*out)[0], 1, out->size(), fp) == out->size();
-    std::fclose(fp);
-    if (!ok) out->clear();
-    if (ok && out->size() >= 3 && (uint8_t)(*out)[0] == 0xEF &&
-        (uint8_t)(*out)[1] == 0xBB && (uint8_t)(*out)[2] == 0xBF) out->erase(0, 3);
-    return ok;
-}
-
 bool read_regular_file_bytes(const std::string &path,
                              std::vector<uint8_t> *out,
                              size_t max_bytes,
@@ -147,7 +130,8 @@ bool ReflowBook::open(const char *path)
             const int index = static_cast<int>(_sections.size());
             if (!budget.add(_sections.size(),sizeof(ReflowSectionItem),{256})) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
             _sections.push_back({"docx-" + std::to_string(index), section.href,
-                                 "application/xhtml+xml", static_cast<uint32_t>(section.html.size())});
+                                 "application/xhtml+xml", section.bytes});
+            if (section.continuation) continue;
             if (!budget.add(_toc.size(),sizeof(ReflowTocItem),{256})) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
             _toc.push_back({section.title, section.href, index, section.depth});
         }
@@ -172,33 +156,43 @@ bool ReflowBook::open(const char *path)
                 ? static_cast<uint32_t>(std::min<uint64_t>(source.end - source.start, UINT32_MAX)) : 0;
             if (!budget.add(_sections.size(),sizeof(ReflowSectionItem),{256})) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
             _sections.push_back({source.id, source.href, "application/xhtml+xml", size});
-            if (source.continuation) continue;
-            if (!budget.add(_toc.size(),sizeof(ReflowTocItem),{256})) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
-            _toc.push_back({source.title, source.href, i, 0});
+            if (!source.continuation) {
+                if (!budget.add(_toc.size(),sizeof(ReflowTocItem),{source.title.size(),source.href.size()})) {
+                    close(); _last_error="Book navigation exceeds metadata memory limit"; return false;
+                }
+                _toc.push_back({source.title, source.href, i, 0});
+            }
+            for (const auto &heading : source.children) {
+                if (!budget.add(_toc.size(),sizeof(ReflowTocItem),{heading.title.size(),source.href.size()+32})) {
+                    close(); _last_error="Book navigation exceeds metadata memory limit"; return false;
+                }
+                _toc.push_back({heading.title, source.href + "#fb2-title-" + std::to_string(heading.offset),
+                                i, heading.depth});
+            }
         }
         return true;
     }
     if (ext == ".md" || ext == ".markdown") {
-        std::string markdown;
-        if (!read_regular_file(path, &markdown)) {
-            _last_error = "Could not read Markdown file";
-            return false;
-        }
-        std::vector<EpubContentBlock> parsed;
-        std::vector<MarkdownTocItem> headings;
-        if (!markdown_parse_blocks(markdown, path, &parsed, &headings)) {
-            _last_error = "Markdown document has no readable content";
-            return false;
+        if (!markdown_index(path, _markdown)) {
+            close(); _last_error = "Could not index Markdown document"; return false;
         }
         _format = Format::Markdown;
-        title = !headings.empty() ? headings.front().title : file_stem(path);
-        if (!budget.add(_sections.size(),sizeof(ReflowSectionItem),{256})) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
-        _sections.push_back({"markdown", _path, "text/markdown", static_cast<uint32_t>(std::min<size_t>(markdown.size(), UINT32_MAX))});
-        // Navigation currently addresses sections, not offsets inside a
-        // section. Keep one valid entry rather than listing headings that
-        // would all jump back to the first page.
-        if (!budget.add(_toc.size(),sizeof(ReflowTocItem),{256})) { close(); _last_error="Book navigation exceeds metadata memory limit"; return false; }
-        _toc.push_back({title, _path, 0, 0});
+        for (const auto &part : _markdown) {
+            const int index = int(_sections.size());
+            const std::string href = "md-" + std::to_string(index);
+            if (!budget.add(_sections.size(), sizeof(ReflowSectionItem), {href.size()*2+16})) {
+                close(); _last_error="Book navigation exceeds metadata memory limit"; return false;
+            }
+            _sections.push_back({href, href, "text/markdown", part.bytes});
+            if (part.title.empty()) continue;
+            if (title.empty()) title = part.title;
+            if (!budget.add(_toc.size(), sizeof(ReflowTocItem), {part.title.size(),href.size()})) {
+                close(); _last_error="Book navigation exceeds metadata memory limit"; return false;
+            }
+            _toc.push_back({part.title, href, index, part.depth});
+        }
+        if (title.empty()) title = file_stem(path);
+        if (_toc.empty()) _toc.push_back({title, _sections.front().href, 0, 0});
         return true;
     }
 
@@ -220,6 +214,7 @@ void ReflowBook::close()
     _mobi.close();
     _fb2.close();
     _docx.close();
+    metadata_memory::release(_markdown);
     _comic.close();
     _format = Format::None;
     _path.clear();
@@ -243,7 +238,11 @@ bool ReflowBook::read_item_to_string(const std::string &href, std::string *out)
     if (_format == Format::Docx) return _docx.read_section(href, out);
     if (_format == Format::ComicZip) return _comic.read_page(href, out);
     if (_format == Format::Epub) return _epub.read_item_to_string(href, out);
-    if (_format == Format::Markdown) return read_regular_file(_path, out);
+    if (_format == Format::Markdown && href.rfind("md-", 0) == 0) {
+        const auto i = std::strtoul(href.c_str() + 3, nullptr, 10);
+        return i < _markdown.size() && _sections[i].href == href &&
+               markdown_read(_path.c_str(), _markdown[i], out);
+    }
     return false;
 }
 

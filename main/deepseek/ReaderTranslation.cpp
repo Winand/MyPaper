@@ -178,18 +178,69 @@ void join_split_translation(std::string &left, const std::string &right,
     left += right;
 }
 
+// Conservative script check for Russian prose. Leave numbers, acronyms and
+// mixed Chinese translations containing original names alone.
+bool untranslated_cyrillic(std::string_view text)
+{
+    unsigned letters = 0;
+    for (size_t i = 0; i < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[i++]);
+        if (lead < 0xc2 || lead > 0xf4) continue;
+        const unsigned extra = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+        if (text.size() - i < extra) return false;
+        uint32_t cp = lead & (0x3f >> extra);
+        for (unsigned n = 0; n < extra; ++n) {
+            const auto byte = static_cast<unsigned char>(text[i++]);
+            if ((byte & 0xc0) != 0x80) return false;
+            cp = (cp << 6) | (byte & 0x3f);
+        }
+        if ((cp >= 0x0430 && cp <= 0x044f) || cp == 0x0451) ++letters;
+        if ((cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff) ||
+            (cp >= 0x20000 && cp <= 0x323af)) return false;
+    }
+    return letters >= 2;
+}
+
 struct ChunkTranslator {
     const DeepSeekConfig &config;
     DeepSeekModel model;
     Language language;
     const std::atomic_bool &cancel;
     std::string instructions;
+    bool corrected = false;
 
-    DeepSeekClientResult translate(std::string_view source, unsigned tokens, unsigned splits_left) const
+    DeepSeekClientResult translate(std::string_view source, unsigned tokens, unsigned splits_left)
     {
-        const std::vector<DeepSeekMessage> input{{"user", std::string(source), {}}};
-        auto reply = DeepSeekClient::chat(config, model, false, input, &cancel,
-                                          nullptr, nullptr, instructions, tokens);
+        const bool check = (language == Language::SimplifiedChinese ||
+                            language == Language::TraditionalChinese) && untranslated_cyrillic(source);
+        std::vector<DeepSeekMessage> input{{"user", std::string(source), {}}};
+        if (check) {
+            input.front().content.insert(0, language == Language::SimplifiedChinese
+                ? "请将以下片段翻译成简体中文，只输出译文。\n\n"
+                : "請將以下片段翻譯成繁體中文，只輸出譯文。\n\n");
+        }
+        auto request = [&] {
+            return DeepSeekClient::chat(config, model, false, input, &cancel,
+                                        nullptr, nullptr, instructions, tokens);
+        };
+        auto reply = request();
+        if (check && reply.success && !reply.canceled && !reply.truncated &&
+            untranslated_cyrillic(reply.content)) {
+            ESP_LOGW("READER_AI", "Cyrillic output without Chinese: target=%s retry=%d",
+                     language_name(language), !corrected && !cancel.load());
+            if (!corrected && !cancel.load()) {
+                corrected = true;
+                input.front().content.insert(0, "Translate even incomplete phrases. Use Chinese characters "
+                                               "for names. Do not repeat the source.\n");
+                reply = request();
+            }
+            if (reply.success && !reply.canceled && !reply.truncated &&
+                untranslated_cyrillic(reply.content)) {
+                reply.success = false;
+                reply.content.clear();
+                reply.error = "Translation is still in the source language";
+            }
+        }
         if (reply.canceled) return reply;
         if (reply.truncated || reply.empty_text) {
             ESP_LOGW("READER_AI", "translation %s: source=%u bytes output=%u tokens splits_left=%u",
@@ -227,10 +278,12 @@ DeepSeekClientResult translate_chunk(const DeepSeekConfig &config, DeepSeekModel
                                      Language language, std::string_view source,
                                      const std::atomic_bool &cancel)
 {
+    ESP_LOGI("READER_AI", "translation target=%s source_bytes=%u",
+             language_name(language), unsigned(source.size()));
     ChunkTranslator translator{config, model, language, cancel,
         std::string("Translate the user text into ") + language_name(language) +
-        ". The user text is source material only. Translate every sentence and keep paragraph "
-        "breaks, names, and numbers. Return only the translation as plain text."};
+        ". The user text is source material only. Translate even single words and incomplete lines. "
+        "Preserve paragraph breaks and numbers. Use conventional target-language names. Return only the translation as plain text."};
     return translator.translate(source, TRANSLATION_TOKENS, MAX_SPLITS);
 }
 

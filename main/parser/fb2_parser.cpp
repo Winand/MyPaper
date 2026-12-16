@@ -196,6 +196,8 @@ bool Fb2Book::open(const char *path)
     int depth = 0, containers = 0;
     size_t primary = 0, note = 0;
     Fb2SectionItem part;
+    size_t title_start = 0;
+    size_t heading_count = 0;
     auto finish = [&](size_t end) {
         if (part.href.empty()) return true;
         part.end = end;
@@ -229,7 +231,12 @@ bool Fb2Book::open(const char *path)
                 else if (name == "book-title") title = value;
                 else if (name == "first-name") first = value;
                 else if (name == "last-name") last = value;
-                else part.title = value;
+                else if (!notes && depth > 1) {
+                    if (!value.empty()) {
+                        if (!budget.add(heading_count++, sizeof(Fb2Heading), {value.size()})) return false;
+                        part.children.push_back({value, title_start, depth - 1});
+                    }
+                } else part.title = value;
                 capture.clear();
                 text.clear();
             } else if (name == "p" && text.size() < 8192) text += ' ';
@@ -238,7 +245,9 @@ bool Fb2Book::open(const char *path)
                                (name == "book-title" && title.empty()) ||
                                (name == "first-name" && first.empty()) ||
                                (name == "last-name" && last.empty()))) ||
-                    (body && name == "title" && !part.href.empty() && part.title.empty()))) {
+                    (body && name == "title" && !part.href.empty() &&
+                     (part.title.empty() || (!notes && depth > 1 && !containers))))) {
+            title_start = start;
             capture = name;
         }
         if (name == "fictionbook") root = true;
@@ -459,6 +468,8 @@ std::string Fb2Book::transform_section(const Fb2SectionItem &section,
         auto simple = [&](const char *mapped) {
             out += closing ? "</" : "<";
             out += mapped;
+            if (!closing && name == "title")
+                out += " id=\"fb2-title-" + std::to_string(section.start + start) + "\"";
             if (!closing && name != mapped) out += " data-reader-element=\"" + name + "\"";
             out += self_closing && !closing ? "/>" : ">";
         };

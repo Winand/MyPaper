@@ -284,15 +284,61 @@ int ReaderOverlay::chapter_count() const
     return m_chapters.count ? std::max(0, m_chapters.count(m_chapters.context)) : 0;
 }
 
+int ReaderOverlay::chapter_depth(int index) const
+{
+    return m_chapters.depth ? std::max(0, m_chapters.depth(m_chapters.context, index)) : 0;
+}
+
+bool ReaderOverlay::has_children(int index) const
+{
+    return index + 1 < chapter_count() && chapter_depth(index + 1) > chapter_depth(index);
+}
+
+int ReaderOverlay::chapter_text_offset(int index) const
+{
+    const int indent = std::clamp(system_font::line_height() / 2, 16, 30);
+    return list_focus::text_inset() + std::min(chapter_depth(index), 5) * indent +
+           (m_tree_gutter ? 46 : 0);
+}
+
+void ReaderOverlay::rebuild_chapters(int focus, bool reveal)
+{
+    const int count = chapter_count();
+    m_expanded.resize(count, 0);
+    m_visible_chapters.clear();
+    m_chapter_focus = 0;
+    if (!count) return;
+    focus = std::clamp(focus, 0, count - 1);
+    if (reveal) {
+        int depth = chapter_depth(focus);
+        for (int i = focus - 1; i >= 0 && depth > 0; --i) {
+            if (chapter_depth(i) < depth) {
+                m_expanded[i] = 1;
+                depth = chapter_depth(i);
+            }
+        }
+    }
+    m_tree_gutter = false;
+    int collapsed = -1;
+    for (int i = 0; i < count; ++i) {
+        const int depth = chapter_depth(i);
+        if (depth > 0) m_tree_gutter = true;
+        if (collapsed >= 0 && depth > collapsed) continue;
+        if (i == focus) m_chapter_focus = int(m_visible_chapters.size());
+        m_visible_chapters.push_back(i);
+        collapsed = m_expanded[i] ? -1 : depth;
+    }
+}
+
 int ReaderOverlay::visible_chapter_rows() const
 {
     Geometry g = geometry();
-    return std::max(1, (g.body_h - CHAPTER_INDEX_H - PROGRESS_AREA_H) / 66);
+    return std::max(1, (g.body_h - CHAPTER_INDEX_H - PROGRESS_AREA_H) / std::max(66, system_font::line_height() + 12));
 }
 
 void ReaderOverlay::clamp_chapter_scroll()
 {
-    int count = chapter_count();
+    int count = int(m_visible_chapters.size());
     if (count <= 0) {
         m_chapter_focus = 0;
         m_chapter_scroll = 0;
@@ -344,21 +390,18 @@ void ReaderOverlay::select_tab(Tab tab)
         m_setting_focus = std::max(0, std::min(active_setting_count() - 1, m_setting_focus));
     }
     if (m_tab != Tab::Chapters) return;
-    if (m_pending_progress >= 0 && chapter_count() > 0) {
-        const int count = chapter_count();
-        m_chapter_focus = count == 1 ? 0
-            : std::clamp((m_pending_progress * (count - 1) + 50) / 100,
-                         0, count - 1);
-        m_chapter_scroll = std::max(0, m_chapter_focus - visible_chapter_rows() / 2);
-    } else if (m_chapters.current) {
-        m_chapter_focus = m_chapters.current(m_chapters.context);
-        m_chapter_scroll = std::max(0, m_chapter_focus - visible_chapter_rows() / 2);
-    }
+    const int count = chapter_count();
+    const int current = m_chapters.current ? m_chapters.current(m_chapters.context) : 0;
+    rebuild_chapters(m_pending_progress >= 0 && count > 1
+        ? (m_pending_progress * (count - 1) + 50) / 100 : current, true);
+    m_chapter_scroll = std::max(0, m_chapter_focus - visible_chapter_rows() / 2);
     clamp_chapter_scroll();
 }
 
 void ReaderOverlay::open(Tab tab)
 {
+    m_expanded.clear();
+    m_visible_chapters.clear();
     m_header_style_visible = false;
     m_fonts_visible = false;
     if (!m_visible) m_pending_progress = -1;
@@ -497,7 +540,7 @@ void ReaderOverlay::move_setting_focus(int delta)
 
 void ReaderOverlay::move_chapter_focus(int delta)
 {
-    int count = chapter_count();
+    int count = int(m_visible_chapters.size());
     if (count <= 0) return;
     m_chapter_focus = std::max(0, std::min(count - 1, m_chapter_focus + delta));
     clamp_chapter_scroll();
@@ -551,7 +594,7 @@ int ReaderOverlay::hit_chapter(int y) const
     int list_h = std::max(1, g.body_h - CHAPTER_INDEX_H - PROGRESS_AREA_H);
     if (y < list_y || y >= list_y + list_h) return -1;
     int index = m_chapter_scroll + (y - list_y) * visible_chapter_rows() / list_h;
-    return index >= 0 && index < chapter_count() ? index : -1;
+    return index >= 0 && index < int(m_visible_chapters.size()) ? index : -1;
 }
 
 int ReaderOverlay::hit_progress(int x, int y) const
@@ -589,8 +632,8 @@ ReaderOverlay::Action ReaderOverlay::activate_setting()
 
 ReaderOverlay::Action ReaderOverlay::activate_chapter()
 {
-    if (!m_chapters.activate || chapter_count() <= 0) return Action::None;
-    if (m_chapters.activate(m_chapters.context, m_chapter_focus)) {
+    if (!m_chapters.activate || m_chapter_focus >= int(m_visible_chapters.size())) return Action::None;
+    if (m_chapters.activate(m_chapters.context, m_visible_chapters[m_chapter_focus])) {
         m_pending_progress = -1;
         m_visible = false;
         return Action::ChapterOpened;
@@ -754,8 +797,7 @@ ReaderOverlay::Action ReaderOverlay::on_touch(const TouchEvent &event)
         m_pending_progress = percent;
         const int count = chapter_count();
         if (count > 0) {
-            m_chapter_focus = count == 1 ? 0
-                : std::clamp((percent * (count - 1) + 50) / 100, 0, count - 1);
+            rebuild_chapters((percent * (count - 1) + 50) / 100, true);
             clamp_chapter_scroll();
         }
         redraw();
@@ -763,6 +805,14 @@ ReaderOverlay::Action ReaderOverlay::on_touch(const TouchEvent &event)
     }
     int index = hit_chapter(event.y);
     if (index < 0) return Action::None;
+    const int toc = m_visible_chapters[index];
+    if (has_children(toc) && event.x < g.x + PANEL_PAD + chapter_text_offset(toc)) {
+        m_expanded[toc] ^= 1;
+        rebuild_chapters(toc, false);
+        clamp_chapter_scroll();
+        redraw();
+        return Action::None;
+    }
     m_chapter_focus = index;
     return activate_chapter();
 }
@@ -1089,36 +1139,46 @@ void ReaderOverlay::draw_beauty(const Geometry &g)
 
 void ReaderOverlay::draw_chapters(const Geometry &g)
 {
-    int count = chapter_count();
+    int count = int(m_visible_chapters.size());
     clamp_chapter_scroll();
     int rows = visible_chapter_rows();
     int list_y = g.body_y + CHAPTER_INDEX_H;
     int list_h = std::max(1, g.body_h - CHAPTER_INDEX_H - PROGRESS_AREA_H);
     char position[40] = {};
     if (count > 0) snprintf(position, sizeof(position), "%s  %d / %d",
-                            ui_locale::text(ui_locale::TextId::Chapter), m_chapter_focus + 1, count);
+                            ui_locale::text(ui_locale::TextId::Chapter), m_visible_chapters[m_chapter_focus] + 1, chapter_count());
     else snprintf(position, sizeof(position), "%s", ui_locale::text(ui_locale::TextId::NoChapterDirectory));
     int index_text_y = g.body_y + std::max(1, (CHAPTER_INDEX_H - system_font::line_height()) / 2);
     system_font::draw_center(M5.Display, position, g.x + g.w / 2, index_text_y, TFT_BLACK);
     M5.Display.drawFastHLine(g.x + PANEL_PAD, list_y, g.w - PANEL_PAD * 2, TFT_BLACK);
 
+    const int current = m_chapters.current ? m_chapters.current(m_chapters.context) : -1;
     for (int i = 0; count > 0 && i < rows; ++i) {
-        int index = m_chapter_scroll + i;
-        if (index >= count) break;
+        const int row = m_chapter_scroll + i;
+        if (row >= count) break;
+        const int index = m_visible_chapters[row];
         int row_y0 = list_y + i * list_h / rows;
         int row_y1 = list_y + (i + 1) * list_h / rows;
         int row_h = row_y1 - row_y0;
-        bool selected = index == m_chapter_focus;
+        bool selected = index == current;
         constexpr uint16_t bg = TFT_WHITE;
         constexpr uint16_t fg = TFT_BLACK;
         M5.Display.fillRect(g.x + PANEL_PAD, row_y0 + 1, g.w - PANEL_PAD * 2, row_h - 1, bg);
         list_focus::draw(M5.Display, g.x + PANEL_PAD, row_y0, row_h, selected);
-        if (i + 1 < rows && index + 1 < count) {
+        if (row == m_chapter_focus && !selected)
+            M5.Display.fillCircle(g.x + g.w - PANEL_PAD - 8, row_y0 + row_h / 2, 4, fg);
+        if (i + 1 < rows && row + 1 < count) {
             M5.Display.drawFastHLine(g.x + PANEL_PAD, row_y1, g.w - PANEL_PAD * 2, TFT_BLACK);
         }
-        int depth = m_chapters.depth ? std::max(0, m_chapters.depth(m_chapters.context, index)) : 0;
         std::string title = m_chapters.title ? m_chapters.title(m_chapters.context, index) : std::string();
-        int text_x = g.x + PANEL_PAD + list_focus::text_inset() + std::min(depth, 4) * 18;
+        const int text_x = g.x + PANEL_PAD + chapter_text_offset(index);
+        if (has_children(index)) {
+            const int x = text_x - 24, y = row_y0 + row_h / 2;
+            if (m_expanded[index])
+                M5.Display.fillTriangle(x - 10, y - 6, x + 10, y - 6, x, y + 7, fg);
+            else
+                M5.Display.fillTriangle(x - 6, y - 10, x - 6, y + 10, x + 7, y, fg);
+        }
         title = system_font::ellipsize(title, g.x + g.w - PANEL_PAD - 18 - text_x);
         int text_y = row_y0 + std::max(1, (row_h - system_font::line_height()) / 2);
         system_font::draw_left(M5.Display, title, text_x, text_y, fg);

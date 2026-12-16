@@ -4,6 +4,7 @@
 #include "ui/ReaderProfile.h"
 
 #include <string>
+#include "memory/MetadataAllocator.h"
 #include <vector>
 #include "renderer/TextRenderer.h"
 #include "ui/script_conversion.h"
@@ -90,6 +91,10 @@ private:
     int active_setting_count() const;
     void move_chapter_focus(int delta);
     int chapter_count() const;
+    int chapter_depth(int index) const;
+    bool has_children(int index) const;
+    int chapter_text_offset(int index) const;
+    void rebuild_chapters(int focus, bool reveal);
     int visible_chapter_rows() const;
     void clamp_chapter_scroll();
     int hit_setting(int x, int y, int *direction, bool *right_margin) const;
@@ -132,7 +137,10 @@ private:
     int m_ai_focus = 0;
     bool m_ai_save_failed = false;
     bool m_right_margin_focus = false;
-    int m_chapter_focus = 0;
+    bool m_tree_gutter = false;
+    metadata_memory::Vector<int> m_visible_chapters;
+    metadata_memory::Vector<uint8_t> m_expanded;
+    int m_chapter_focus = 0; // Row in the visible tree, never a source TOC index.
     int m_chapter_scroll = 0;
     int m_pending_progress = -1;
     bool m_header_style_visible = false;

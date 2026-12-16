@@ -8,7 +8,8 @@
 struct DocxSection {
     metadata_memory::String href;
     metadata_memory::String title;
-    std::string html;
+    uint32_t offset = 0, bytes = 0;
+    bool continuation = false;
     int depth = 0;
 };
 
@@ -27,7 +28,7 @@ public:
     bool extract_resource(const std::string &href, const std::string &path);
 private:
     EpubZip zip_;
-    std::string title_, error_;
+    std::string title_, error_, cache_;
     metadata_memory::Vector<DocxSection> sections_;
     std::string notes_href_, notes_html_;
 };

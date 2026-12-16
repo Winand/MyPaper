@@ -15,6 +15,7 @@
 #include "reader_font.h"
 #include "reader_style.h"
 #include "renderer/DocumentLayout.h"
+#include "renderer/ChapterPages.h"
 #include "renderer/P4JpegDecoder.h"
 #include "renderer/TextRenderer.h"
 #include "renderer/ReaderPageBuffer.h"
@@ -441,31 +442,14 @@ public:
             return on_key(key);
         }
 
-        // Match the chapter picker: entries in the same spine share a destination.
-        // Find adjacent distinct starts in reading order, even for nested TOCs.
-        const int end = g_epub.spine_count();
-        int previous = -1, current = -1, next = end;
-        int first = end, last = -1;
-        for (int i = 0; i < g_epub.toc_count(); ++i) {
-            const int start = g_epub.toc_item(i).spine_index;
-            if (start < 0 || start >= end) continue;
-            first = std::min(first, start);
-            last = std::max(last, start);
-            if (start > _spine_index) {
-                next = std::min(next, start);
-            } else if (start > current) {
-                previous = current;
-                current = start;
-            } else if (start < current) {
-                previous = std::max(previous, start);
-            }
-        }
-        // Single-section books may have a synthetic title entry only.
-        if (first >= last) return on_key(key);
-
+        int current = current_toc();
+        int target = current + (direction < 0 ? -1 : 1);
+        // Parent headings and their first children often share one anchor.
+        while (target >= 0 && target < g_epub.toc_count() && current >= 0 &&
+               g_epub.toc_item(target).href == g_epub.toc_item(current).href)
+            target += direction < 0 ? -1 : 1;
         _auto_page.reset();
-        const int target = direction < 0 ? previous : next;
-        if (target >= 0 && target < end && jump_to_spine(target)) {
+        if (target >= 0 && target < g_epub.toc_count() && jump_to_toc(target)) {
             redraw(M5.Display.width(), M5.Display.height());
         }
         // Consume boundary presses so Previous never falls through to Back.
@@ -518,17 +502,40 @@ public:
         return true;
     }
 
-    int current_spine_index() const
+    int toc_page(int index) const
     {
-        return _spine_index;
+        auto it = std::lower_bound(_anchors.begin(), _anchors.end(), index,
+            [](const auto &a, int i) { return a.toc < i; });
+        if (it == _anchors.end() || it->toc != index) return 0;
+        return it->block == SIZE_MAX ? -1 : it->page;
     }
 
-    bool jump_to_spine(int index)
+    int current_toc() const
     {
-        if (!_ok || index < 0 || index >= g_epub.spine_count()) return false;
+        if (_chosen_toc >= 0 && g_epub.toc_item(_chosen_toc).spine_index == _spine_index &&
+            toc_page(_chosen_toc) == _page_index) return _chosen_toc;
+        int result = -1;
+        for (int i = 0; i < g_epub.toc_count(); ++i) {
+            const int spine = g_epub.toc_item(i).spine_index;
+            if (spine < _spine_index) result = i;
+            else if (spine == _spine_index) {
+                const int page = toc_page(i);
+                if (page >= 0 && page <= _page_index) result = i;
+            }
+        }
+        return result;
+    }
+
+    bool jump_to_toc(int index)
+    {
+        const int spine = g_epub.toc_item(index).spine_index;
+        if (!_ok || spine < 0 || spine >= g_epub.spine_count()) return false;
         invalidate_page_prefetch(true);
-        if (!load_spine(index)) return false;
-        _page_index = 0;
+        if (spine != _spine_index && !load_spine(spine)) return false;
+        const int target = toc_page(index);
+        if (target < 0) ESP_LOGW(TAG, "missing TOC anchor: item=%d spine=%d", index, spine);
+        _page_index = std::max(0, target);
+        _chosen_toc = target >= 0 ? index : -1;
         mark_progress_dirty();
         return true;
     }
@@ -617,14 +624,7 @@ private:
     static int overlay_current_chapter(void *context)
     {
         EpubReaderActivity *reader = static_cast<EpubReaderActivity *>(context);
-        int current_spine = reader ? reader->current_spine_index() : 0;
-        int count = g_epub.toc_count();
-        int current = 0;
-        for (int i = 0; i < count; ++i) {
-            if (g_epub.toc_item(i).spine_index > current_spine) break;
-            current = i;
-        }
-        return current;
+        return reader ? std::max(0, reader->current_toc()) : 0;
     }
 
     static std::string overlay_chapter_title(void *context, int index)
@@ -646,7 +646,7 @@ private:
     {
         EpubReaderActivity *reader = static_cast<EpubReaderActivity *>(context);
         if (!reader || index < 0 || index >= g_epub.toc_count()) return false;
-        return reader->jump_to_spine(g_epub.toc_item(index).spine_index);
+        return reader->jump_to_toc(index);
     }
 
     static int overlay_progress(void *context)
@@ -673,10 +673,9 @@ private:
         if (!reader || !reader->_ok) return false;
         percent = std::clamp(percent, 0, 100);
         const int toc_count = g_epub.toc_count();
-        if (toc_count > 0) {
-            const int index = toc_count == 1 ? 0
-                : (percent * (toc_count - 1) + 50) / 100;
-            return reader->jump_to_spine(g_epub.toc_item(index).spine_index);
+        if (toc_count > 1) {
+            const int index = (percent * (toc_count - 1) + 50) / 100;
+            return reader->jump_to_toc(index);
         }
 
         const int spine_count = g_epub.spine_count();
@@ -798,6 +797,7 @@ private:
         uint32_t layout_sig = 0;
         Stage stage = Stage::Empty;
         document_layout::Pages pages;
+        EpubTocAnchors anchors;
         ReaderPageBuffer *framebuffer = nullptr;
         size_t framebuffer_item = 0;
         int framebuffer_y = 0;
@@ -830,6 +830,8 @@ private:
     int _non_quality_refresh_count = 0;
     bool _post_image_quality_pending = false;
     document_layout::Pages _pages;
+    EpubTocAnchors _anchors;
+    int _chosen_toc = -1;
     std::unordered_map<std::string, CachedImage> _image_cache;
     std::unordered_map<std::string, CachedImage> _image_info_cache;
     std::unordered_set<std::string> _missing_images;
@@ -854,6 +856,7 @@ private:
         size_t image_count = _image_cache.size();
 
         document_layout::Pages().swap(_pages);
+        metadata_memory::release(_anchors);
         invalidate_page_prefetch();
         std::unordered_map<std::string, CachedImage>().swap(_image_cache);
         std::unordered_map<std::string, CachedImage>().swap(_image_info_cache);
@@ -920,23 +923,12 @@ private:
     uint64_t page_position(int page_index) const
     {
         if (page_index < 0 || page_index >= (int)_pages.size()) return 0;
-        const auto &page = _pages[(size_t)page_index];
-        for (const auto &item : page) {
-            if (item.type != PageItemType::Space) return item.content_position;
-        }
-        return page.empty() ? 0 : page.front().content_position;
+        return chapter_pages::start(_pages[size_t(page_index)]);
     }
 
     int page_for_position(uint64_t position) const
     {
-        if (_pages.empty()) return 0;
-        int result = 0;
-        for (int i = 0; i < (int)_pages.size(); ++i) {
-            uint64_t start = page_position(i);
-            if (start > position) break;
-            result = i;
-        }
-        return result;
+        return chapter_pages::find(_pages, position);
     }
 
     bool load_progress(int *spine, uint64_t *position)
@@ -975,17 +967,32 @@ private:
         }
         // Older FB2 progress used one spine item per TOC chapter. Approximate
         // offsets inside long chapters using XML bytes, then save normally.
-        if (_is_fb2 && old_count == static_cast<uint32_t>(g_epub.toc_count()) &&
-            old_count != static_cast<uint32_t>(g_epub.spine_count()) && saved_spine < old_count) {
-            const int chapter = static_cast<int>(saved_spine);
-            int index = g_epub.toc_item(chapter).spine_index;
-            const int limit = chapter + 1 < g_epub.toc_count()
-                ? g_epub.toc_item(chapter + 1).spine_index : g_epub.spine_count();
+        if (_is_fb2 && old_count != static_cast<uint32_t>(g_epub.spine_count()) && saved_spine < old_count) {
+            uint32_t roots = 0;
+            int index = 0, limit = g_epub.spine_count();
+            for (int i = 0; i < g_epub.toc_count(); ++i) {
+                const auto &item = g_epub.toc_item(i);
+                if (item.depth) continue;
+                if (roots == saved_spine) index = item.spine_index;
+                if (roots == saved_spine + 1) limit = item.spine_index;
+                ++roots;
+            }
+            if (roots != old_count) return false;
             while (index + 1 < limit && saved_position >= g_epub.spine_item(index).uncompressed_size) {
                 saved_position -= g_epub.spine_item(index).uncompressed_size;
                 ++index;
             }
             saved_spine = static_cast<uint32_t>(index);
+        }
+        // Legacy Markdown progress was one display-byte offset for the
+        // whole file. Approximate its chunk using the original UTF-8 bytes.
+        if (_is_markdown && saved_spine == 0) {
+            while (saved_spine + 1 < uint32_t(g_epub.spine_count())) {
+                const auto bytes = g_epub.spine_item(int(saved_spine)).uncompressed_size;
+                if (saved_position < bytes) break;
+                saved_position -= bytes;
+                ++saved_spine;
+            }
         }
         if (saved_spine >= (uint32_t)g_epub.spine_count()) return false;
 
@@ -1206,7 +1213,8 @@ private:
         const bool vertical = _writing_override == reader_writing_mode::Mode::VerticalRl ||
             (_writing_override == reader_writing_mode::Mode::Auto && declared_vertical);
         std::vector<EpubContentBlock> blocks;
-        if (!parse_source_blocks(xhtml, spine.href, &blocks, declared_vertical)) {
+        EpubTocAnchors anchors;
+        if (!parse_source_blocks(xhtml, spine.href, &blocks, declared_vertical, index, anchors)) {
             ESP_LOGW(TAG, "parse spine failed index=%d href=%s", index, spine.href.c_str());
             return false;
         }
@@ -1225,6 +1233,9 @@ private:
         _spine_index = index;
         _page_index = 0;
         build_pages(blocks, vertical);
+        _anchors = std::move(anchors);
+        _chosen_toc = -1;
+        chapter_pages::resolve(_anchors, _pages);
         int64_t t_layout = esp_timer_get_time();
 
         ESP_LOGI(TAG, "load_spine index=%d/%d href=%s blocks=%u pages=%d writing=%s declared=%d footnotes=%u ruby=%u inline_sup=%u read=%lld parse=%lld layout=%lld total=%lld ms",
@@ -1249,8 +1260,11 @@ private:
     {
         invalidate_page_prefetch();
         uint64_t old_position = page_position(_page_index);
-        load_spine(_spine_index);
-        if (_page_count > 0) _page_index = page_for_position(old_position);
+        const int chosen = _chosen_toc;
+        if (load_spine(_spine_index) && _page_count > 0) {
+            _chosen_toc = chosen;
+            _page_index = chosen >= 0 ? std::max(0, toc_page(chosen)) : page_for_position(old_position);
+        }
     }
 
     std::string image_cache_path(const std::string &href) const
@@ -1390,8 +1404,17 @@ private:
 
     bool parse_source_blocks(const std::string &source, const std::string &href,
                              std::vector<EpubContentBlock> *blocks,
-                             bool vertical) const
+                             bool vertical, int spine, EpubTocAnchors &anchors) const
     {
+        anchors.clear();
+        for (int i = 0; i < g_epub.toc_count(); ++i) {
+            const auto &item = g_epub.toc_item(i);
+            if (item.spine_index != spine) continue;
+            std::string_view link(item.href.data(), item.href.size());
+            const auto hash = link.find('#');
+            if (hash != link.npos && hash + 1 < link.size())
+                anchors.push_back({link.substr(hash + 1), i});
+        }
         const auto format = g_epub.format();
         const bool preserve_inline_styles = format == ReflowBook::Format::Epub ||
                                             format == ReflowBook::Format::Mobi ||
@@ -1413,7 +1436,7 @@ private:
         return _is_markdown
             ? markdown_parse_blocks(source, g_epub.path(), blocks)
             : epub_parse_xhtml_blocks(source, href, blocks, vertical, preserve_inline_styles, true,
-                                     read_stylesheet, _is_mobi ? "kindle:flow:0001" : nullptr);
+                                     read_stylesheet, _is_mobi ? "kindle:flow:0001" : nullptr, false, &anchors);
     }
 
     bool probe_resource_image(const std::string &href, CachedImage *image)
@@ -2075,7 +2098,7 @@ private:
         _page_index = std::min(_page_index, std::max(0, _page_count - 1));
     }
 
-    bool load_spine_pages(int index, document_layout::Pages *out_pages)
+    bool load_spine_pages(int index, document_layout::Pages *out_pages, EpubTocAnchors &anchors)
     {
         if (!_ok || index < 0 || index >= g_epub.spine_count() || !out_pages) return false;
 
@@ -2092,13 +2115,14 @@ private:
         const bool vertical = _writing_override == reader_writing_mode::Mode::VerticalRl ||
             (_writing_override == reader_writing_mode::Mode::Auto && declared_vertical);
         std::vector<EpubContentBlock> blocks;
-        if (!parse_source_blocks(xhtml, spine.href, &blocks, declared_vertical)) {
+        if (!parse_source_blocks(xhtml, spine.href, &blocks, declared_vertical, index, anchors)) {
             ESP_LOGW(TAG, "prefetch parse spine failed index=%d href=%s", index, spine.href.c_str());
             return false;
         }
         int64_t t_parse = esp_timer_get_time();
 
         if (!paginate_blocks(blocks, out_pages, vertical)) return false;
+        chapter_pages::resolve(anchors, *out_pages);
         int64_t t_layout = esp_timer_get_time();
 
         ESP_LOGI(TAG,
@@ -2169,6 +2193,7 @@ private:
         _prefetch.pending = false;
         _prefetch.valid = false;
         _prefetch.has_pages = false;
+        metadata_memory::release(_prefetch.anchors);
         _prefetch.glyph_ready = false;
         _prefetch.images_ready = false;
         _prefetch.framebuffer_ready = false;
@@ -2504,7 +2529,7 @@ private:
                 bool found = false;
                 for (int i = target_spine; i < g_epub.spine_count(); ++i) {
                     next.pages.clear();
-                    if (!load_spine_pages(i, &next.pages) || next.pages.empty()) {
+                    if (!load_spine_pages(i, &next.pages, next.anchors) || next.pages.empty()) {
                         continue;
                     }
                     target_spine = i;
@@ -2844,6 +2869,7 @@ private:
         _page_turn_direction = 0;
         if (!_ok) return;
         if (_page_index + 1 < _page_count) {
+            _chosen_toc = -1;
             _page_index++;
             _page_turn_direction = 1;
             return;
@@ -2855,6 +2881,8 @@ private:
                 _spine_index = next_spine;
                 _page_index = 0;
                 _pages = std::move(_prefetch.pages);
+                _anchors = std::move(_prefetch.anchors);
+                _chosen_toc = -1;
                 _page_count = (int)_pages.size();
                 ESP_LOGI(TAG,
                          "prefetch spine hit index=%d/%d pages=%d",
@@ -2880,6 +2908,7 @@ private:
         if (!_ok) return;
         invalidate_page_prefetch(true);
         if (_page_index > 0) {
+            _chosen_toc = -1;
             _page_index--;
             _page_turn_direction = -1;
             return;

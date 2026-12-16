@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <esp_log.h>
@@ -26,7 +27,7 @@ static void log_book_heap(const char *stage)
 #endif
 }
 static const uint32_t EPUB_META_MAGIC = 0x4154454D; // META
-static const uint32_t EPUB_META_VERSION = 3; // Includes the primary OPF language.
+static const uint32_t EPUB_META_VERSION = 4; // Keep TOC fragments for in-document navigation.
 static const uint32_t EPUB_META_MAX_BYTES = 8 * 1024 * 1024;
 
 static uint32_t meta_rd32(const uint8_t *p)
@@ -513,6 +514,24 @@ bool EpubBook::parse_opf(const std::string &xml)
     return !_spine.empty();
 }
 
+static std::string navigation_href(const std::string &base, const std::string &document,
+                                   const std::string &raw)
+{
+    const auto hash = raw.find('#');
+    std::string path = hash == 0 ? document : normalize_join(base, raw);
+    if (hash == std::string::npos) return path;
+    // Decode escaped UTF-8 IDs only after resolving the file path.
+    path += '#';
+    for (size_t i = hash + 1; i < raw.size(); ++i) {
+        if (raw[i] == '%' && i + 2 < raw.size() &&
+            std::isxdigit((unsigned char)raw[i + 1]) && std::isxdigit((unsigned char)raw[i + 2])) {
+            path += static_cast<char>(std::strtoul(raw.substr(i + 1, 2).c_str(), nullptr, 16));
+            i += 2;
+        } else path += raw[i];
+    }
+    return path;
+}
+
 void EpubBook::load_toc()
 {
     _toc.clear();
@@ -581,7 +600,7 @@ bool EpubBook::parse_ncx_toc(const std::string &xml, const std::string &toc_path
                         std::string content_name;
                         std::unordered_map<std::string, std::string> content_attrs;
                         if (parse_tag_attrs(content_tag, &content_name, &content_attrs)) {
-                            href = normalize_join(base, attr_value(content_attrs, "src"));
+                            href = navigation_href(base, toc_path, attr_value(content_attrs, "src"));
                         }
                     }
                 }
@@ -612,6 +631,10 @@ bool EpubBook::parse_nav_toc(const std::string &xhtml, const std::string &toc_pa
     bool in_nav = false;
     int nav_depth = 0;
     int list_depth = 0;
+    // A NAV group may use a non-link span. Bind it to its first linked child.
+    struct Group { int depth; std::string title; };
+    std::vector<Group> groups;
+    bool label_expected = false;
     size_t pos = 0;
 
     while ((pos = xhtml.find('<', pos)) != std::string::npos) {
@@ -653,16 +676,22 @@ bool EpubBook::parse_nav_toc(const std::string &xhtml, const std::string &toc_pa
         }
 
         if (!closing && !self_closing) nav_depth++;
-        if (name == "ol" || name == "ul") {
+        if (name == "li") {
+            label_expected = !closing;
+            if (closing && !groups.empty() && groups.back().depth == list_depth - 1)
+                groups.pop_back();
+        } else if (name == "ol" || name == "ul") {
             if (closing) list_depth = std::max(0, list_depth - 1);
             else list_depth++;
-        } else if (!closing && name == "a") {
-            std::string href = normalize_join(base, attr_value(attrs, "href"));
+        } else if (!closing && (name == "a" || (name == "span" && label_expected))) {
+            label_expected = false;
+            const bool group = name == "span";
+            std::string href = navigation_href(base, toc_path, attr_value(attrs, "href"));
             int spine = spine_index_for_href(href);
             size_t text_start = end + 1;
-            size_t text_end = xhtml.find("</a>", text_start);
-            if (text_end == std::string::npos) text_end = xhtml.find("</A>", text_start);
-            if (text_end != std::string::npos && spine >= 0) {
+            size_t text_end = xhtml.find(group ? "</span>" : "</a>", text_start);
+            if (text_end == std::string::npos) text_end = xhtml.find(group ? "</SPAN>" : "</A>", text_start);
+            if (text_end != std::string::npos && (group || spine >= 0)) {
                 std::string raw = xhtml.substr(text_start, text_end - text_start);
                 std::string label;
                 bool in_tag = false;
@@ -676,7 +705,15 @@ bool EpubBook::parse_nav_toc(const std::string &xhtml, const std::string &toc_pa
                     }
                 }
                 label = decode_entities(trim_copy(label));
-                if (!label.empty()) {
+                if (group && !label.empty()) {
+                    if (groups.size() < 128) groups.push_back({std::max(0, list_depth - 1), label});
+                } else if (!label.empty()) {
+                    for (const auto &parent : groups) {
+                        if (!_metadata_budget.add(_toc.size(), sizeof(EpubTocItem),
+                                                  {parent.title.size(), href.size()})) return false;
+                        _toc.push_back({parent.title, href, spine, parent.depth});
+                    }
+                    groups.clear();
                     EpubTocItem item;
                     item.title = label;
                     item.href = href;

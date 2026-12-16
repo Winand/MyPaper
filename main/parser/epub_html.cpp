@@ -695,7 +695,7 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
                              std::vector<EpubContentBlock> *blocks,
                              bool inline_sup_annotations, bool preserve_inline_styles,
                              bool preserve_book_styles, EpubStylesheetReader read_stylesheet,
-                             const char *fallback_stylesheet, bool web_fragment)
+                             const char *fallback_stylesheet, bool web_fragment, EpubTocAnchors *anchors)
 {
     if (!blocks) return false;
     blocks->clear();
@@ -730,6 +730,18 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
     std::vector<inline_style::Span> pending_styles;
     ParagraphAlignment pending_alignment = ParagraphAlignment::Automatic;
     int heading_level = 0;
+    if (anchors) std::sort(anchors->begin(), anchors->end(),
+        [](const auto &a, const auto &b) { return a.id < b.id; });
+    auto mark = [&](const std::string &id) {
+        if (id.empty()) return;
+        auto it = std::lower_bound(anchors->begin(), anchors->end(), std::string_view(id),
+            [](const auto &a, std::string_view value) { return a.id < value; });
+        for (; it != anchors->end() && it->id == std::string_view(id); ++it) {
+            if (it->block != SIZE_MAX) continue;
+            it->block = blocks->size();
+            it->position = static_cast<uint64_t>(std::max<int64_t>(0, int64_t(current.size()) + source_delta));
+        }
+    };
     auto flush = [&]() {
         flush_content_block(&current, blocks, heading_level, pending_alignment, &pending_footnotes,
                             &source_delta, &pending_source_points, &pending_styles);
@@ -806,6 +818,15 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
         if (skip_depth > 0) {
             pos = tag_end + 1;
             continue;
+        }
+        if (anchors && !anchors->empty() && parsed_attrs) {
+            const auto id = attr_value(attrs, "id");
+            const auto legacy = name == "a" ? attr_value(attrs, "name") : std::string{};
+            if (!id.empty() || !legacy.empty()) {
+                if (block_tag || name == "img" || name == "image" || name == "hr") flush();
+                mark(id);
+                mark(legacy);
+            }
         }
         if (preserve_book_styles) {
             if (closing) close_element(name);
@@ -1052,6 +1073,28 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
         if (definition != footnote_definitions.end()) {
             hidden_definition_text.insert(trim_copy(definition->second));
         }
+    }
+    // Resolve after filtering footnotes, in the same source-byte coordinates
+    // as DocumentLayout, independent of script conversion and font size.
+    if (anchors && !anchors->empty()) {
+        std::sort(anchors->begin(), anchors->end(),
+            [](const auto &a, const auto &b) { return a.block < b.block; });
+        auto next = anchors->begin();
+        uint64_t position = 0;
+        for (size_t i = 0; i < blocks->size(); ++i) {
+            const auto &block = (*blocks)[i];
+            const bool hidden = !hidden_definition_text.empty() && block.type == EpubContentBlockType::Text &&
+                                hidden_definition_text.count(trim_copy(block.text));
+            const size_t bytes = hidden || block.type == EpubContentBlockType::Image ? 0 :
+                (block.source_text_bytes ? block.source_text_bytes : block.text.size());
+            while (next != anchors->end() && next->block == i) {
+                next->position = position + std::min<uint64_t>(next->position, bytes);
+                ++next;
+            }
+            if (!hidden) position += bytes + 1;
+        }
+        std::sort(anchors->begin(), anchors->end(),
+            [](const auto &a, const auto &b) { return a.toc < b.toc; });
     }
     if (!hidden_definition_text.empty()) {
         blocks->erase(std::remove_if(blocks->begin(), blocks->end(), [&](const EpubContentBlock &block) {

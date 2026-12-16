@@ -3,9 +3,14 @@
 #include "parser/docx_parser.h"
 #include "parser/epub_html.h"
 #include <cassert>
+#include <algorithm>
 #include <cstdio>
 #include <unordered_map>
 
+namespace app_paths {
+const char *epub_cache_dir() { return "."; }
+void ensure_dir(const char *) {}
+}
 static std::unordered_map<std::string, std::string> package;
 bool EpubZip::open(const char *path) { _path = path; return _path != "encrypted.docx"; }
 void EpubZip::close() { _path.clear(); }
@@ -18,6 +23,15 @@ bool EpubZip::read_entry_to_string(const std::string &name, std::string *out, bo
     auto it = package.find(name);
     if (it == package.end()) return false;
     *out = it->second; return true;
+}
+bool EpubZip::stream_entry(const std::string &name, uint32_t limit, const EntrySink &sink) {
+    if (!package.count(name)) return false;
+    const auto &xml = package.at(name);
+    if (xml.size() > limit) return false;
+    for (size_t pos = 0; pos < xml.size(); pos += 31)
+        if (!sink(reinterpret_cast<const uint8_t *>(xml.data()+pos), std::min<size_t>(31,xml.size()-pos)))
+            return false;
+    return true;
 }
 bool EpubZip::read_entry_prefix(const std::string &name, std::vector<uint8_t> *out, size_t size) {
     auto it = package.find(name);
@@ -56,15 +70,20 @@ int main() {
     package["word/endnotes.xml"] = "<w:endnotes><w:endnote w:id='2'>" + para("尾注内容") + "</w:endnote></w:endnotes>";
     package["word/media/test.png"] = "PNG bytes";
     DocxBook book;
+    auto section_html = [&](const DocxSection &section) {
+        std::string html;
+        assert(book.read_section(section.href, &html));
+        return html;
+    };
     assert(book.open("sample.docx"));
     assert(book.title() == "中文 & English");
     assert(book.sections().size() == 2);
     assert(book.sections()[0].title == "第一章" && book.sections()[1].depth == 1);
     std::vector<EpubContentBlock> blocks;
     // Other formats keep the old XHTML behavior unless explicitly opted in.
-    assert(epub_parse_xhtml_blocks(book.sections()[0].html, book.sections()[0].href, &blocks));
+    assert(epub_parse_xhtml_blocks(section_html(book.sections()[0]), book.sections()[0].href, &blocks));
     for (const auto &b : blocks) assert(b.styles.empty());
-    assert(epub_parse_xhtml_blocks(book.sections()[0].html, book.sections()[0].href, &blocks, false, true));
+    assert(epub_parse_xhtml_blocks(section_html(book.sections()[0]), book.sections()[0].href, &blocks, false, true));
     bool image = false, style = false, reference = false;
     std::string text;
     for (const auto &b : blocks) {
@@ -81,7 +100,7 @@ int main() {
         }
     }
     if (!image || !style || !reference) {
-        std::fprintf(stderr, "image=%d style=%d reference=%d html=%s\n", image, style, reference, book.sections()[0].html.c_str());
+        std::fprintf(stderr, "image=%d style=%d reference=%d html=%s\n", image, style, reference, section_html(book.sections()[0]).c_str());
         for (const auto &b : blocks) std::fprintf(stderr, "block type=%d text=%s href=%s styles=%zu notes=%zu\n", (int)b.type, b.text.c_str(), b.href.c_str(), b.styles.size(), b.footnotes.size());
     }
     assert(image && style && reference);
@@ -96,7 +115,7 @@ int main() {
     // Explicit formatting-off overrides inherited paragraph formatting.
     package["word/document.xml"] = doc("<w:p><w:pPr><w:pStyle w:val='H'/></w:pPr><w:r><w:rPr><w:b w:val='0'/></w:rPr><w:t>not bold</w:t></w:r></w:p>");
     assert(book.open("off.docx"));
-    assert(book.sections()[0].html.find("<strong>") == std::string::npos);
+    assert(section_html(book.sections()[0]).find("<strong>") == std::string::npos);
     package["word/styles.xml"] = "<w:styles>"
         "<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val='22'/></w:rPr></w:rPrDefault></w:docDefaults>"
         "<w:style w:styleId='Body' w:type='paragraph' w:default='1'><w:rPr><w:sz w:val='24'/></w:rPr></w:style>"
@@ -109,7 +128,7 @@ int main() {
         "<w:r><w:rPr><w:rStyle w:val='Caption'/><w:sz w:val='24'/></w:rPr><w:t>C</w:t></w:r></w:p>"
         "<w:p><w:pPr><w:jc w:val='center'/></w:pPr><w:r><w:t>Caption</w:t></w:r></w:p>");
     assert(book.open("sizes.docx"));
-    assert(epub_parse_xhtml_blocks(book.sections()[0].html, book.sections()[0].href,
+    assert(epub_parse_xhtml_blocks(section_html(book.sections()[0]), book.sections()[0].href,
                                    &blocks, false, true, true));
     assert(blocks.size() == 2 && blocks[0].text == "ABC");
     assert(blocks[0].alignment == ParagraphAlignment::End);
@@ -123,10 +142,19 @@ int main() {
     assert(book.open("large.docx") && book.sections().size() > 1);
     size_t characters = 0;
     for (const auto &section : book.sections()) {
-        blocks.clear(); epub_parse_xhtml_blocks(section.html, section.href, &blocks);
+        blocks.clear(); epub_parse_xhtml_blocks(section_html(section), section.href, &blocks);
         for (const auto &b : blocks) characters += b.text.size();
     }
     assert(characters == 100000);
+    // One text run larger than the tokenizer window must remain readable.
+    package["word/document.xml"] = doc(para(std::string(300000, 'q')));
+    assert(book.open("one-run.docx"));
+    characters = 0;
+    for (const auto &section : book.sections()) {
+        std::string html = section_html(section);
+        characters += std::count(html.begin(), html.end(), 'q');
+    }
+    assert(characters == 300000);
     package["word/document.xml"] = "<w:document><w:p><w:r><w:t>truncated";
     assert(!book.open("broken.docx"));
     package["word/document.xml"] = "<w:document>" + para("unclosed document");

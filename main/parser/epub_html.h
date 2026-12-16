@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include "memory/MetadataAllocator.h"
 #include <vector>
 #include "renderer/InlineStyle.h"
 #include "renderer/ParagraphAlignment.h"
@@ -55,6 +57,16 @@ struct EpubContentBlock {
     ParagraphAlignment alignment = ParagraphAlignment::Automatic;
 };
 
+// IDs borrow the book's immutable TOC strings for the lifetime of this layout.
+struct EpubTocAnchor {
+    std::string_view id;
+    int toc;
+    size_t block = SIZE_MAX;
+    uint64_t position = 0;
+    int page = 0;
+};
+using EpubTocAnchors = metadata_memory::Vector<EpubTocAnchor>;
+
 bool epub_parse_xhtml_text_blocks(const std::string &xhtml, std::vector<EpubTextBlock> *blocks);
 using EpubStylesheetReader = bool (*)(const std::string &href, size_t max_size, std::string *css);
 bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_href,
@@ -64,6 +76,6 @@ bool epub_parse_xhtml_blocks(const std::string &xhtml, const std::string &item_h
                              bool preserve_book_styles = false,
                              EpubStylesheetReader read_stylesheet = nullptr,
                              const char *fallback_stylesheet = nullptr,
-                             bool web_fragment = false);
+                             bool web_fragment = false, EpubTocAnchors *anchors = nullptr);
 bool epub_resolve_footnote(const std::string &xhtml, const std::string &item_href,
                            const std::string &target, std::string *content);

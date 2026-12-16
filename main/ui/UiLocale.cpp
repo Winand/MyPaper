@@ -913,6 +913,7 @@ constexpr Translation kText[] = {
     {"Translating", "正在翻译", "正在翻譯"},
     {"No text to translate", "没有可翻译的正文", "沒有可翻譯的正文"},
     {"Translation was cut short", "译文被截断，请重试", "譯文被截斷，請重試"},
+    {"Translation is still in the source language", "译文与目标语言不符，请重试", "譯文與目標語言不符，請重試"},
     {"Speech transcription", "语音转写", "語音轉寫"},
     {"Choose a transcription model in AI settings", "请在 AI 设置中选择语音转写模型", "請在 AI 設定中選擇語音轉寫模型"},
     {"Configure the Alibaba Cloud API key", "请先配置阿里云 API Key", "請先設定阿里雲 API Key"},

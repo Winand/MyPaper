@@ -2,6 +2,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <memory>
+#include <climits>
+#include <cstring>
+#ifdef ESP_PLATFORM
+#include "utils/CooperativeYield.h"
+#endif
 
 namespace {
 
@@ -194,7 +201,121 @@ static void append_text_block(std::vector<EpubContentBlock> *blocks,
     blocks->push_back(std::move(block));
 }
 
+size_t fence_width(const std::string &line)
+{
+    if (line.empty() || (line.front() != '~' && line.front() != '`')) return 0;
+    const size_t end = line.find_first_not_of(line.front());
+    return end == std::string::npos ? line.size() : end;
+}
+
+int heading_level(const std::string &line)
+{
+    size_t n = 0;
+    while (n < line.size() && line[n] == '#') ++n;
+    return n && n <= 6 && n < line.size() && (line[n] == ' ' || line[n] == '\t') ? int(n) : 0;
+}
+
 } // namespace
+
+bool markdown_index(const char *path, MarkdownSections &sections)
+{
+    sections.clear();
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(path, "rb"), &std::fclose);
+    if (!file) return false;
+    constexpr size_t chunk = 32 * 1024;
+    metadata_memory::Vector<char> buffer(chunk);
+    metadata_memory::Budget budget;
+    std::string line;
+    uint32_t offset = 0, fence_len = 0, lines = 0;
+    char fence = 0;
+    bool continued = false, content = false;
+    auto consume = [&](bool partial) {
+        const uint32_t end = offset + uint32_t(line.size());
+        if (end < offset || end > LONG_MAX) return false;
+        if (!offset && line.compare(0, 3, "\xef\xbb\xbf") == 0) {
+            line.erase(0, 3);
+            offset += 3;
+        }
+        const auto stripped = trim(line);
+        const auto markers = continued ? 0 : fence_width(stripped);
+        const int level = fence || continued ? 0 : heading_level(stripped);
+        // Skip empty space between chunks. Never create a blank chunk just
+        // because the document ends with many blank lines or a closing fence.
+        if (!content && stripped.empty() && !fence) {
+            offset = end;
+            continued = partial;
+            line.clear();
+            return true;
+        }
+        // Also bound dense lists: every small item becomes a separate layout block.
+        if (sections.empty() || (content && (level || lines >= 512 ||
+            end - sections.back().offset > 96 * 1024))) {
+            if (!budget.add(sections.size(), sizeof(MarkdownSection), {level ? stripped.size() : 0}))
+                return false;
+            sections.emplace_back();
+            auto &part = sections.back();
+            part.offset = offset;
+            part.fence = fence;
+            part.fence_len = fence_len;
+            content = false;
+            lines = 0;
+        }
+        auto &part = sections.back();
+        if (!content && end - part.offset > 96 * 1024) {
+            part.offset = offset;
+            part.fence = fence;
+            part.fence_len = fence_len;
+        }
+        if (level) {
+            auto title = trim(stripped.substr(level));
+            while (!title.empty() && title.back() == '#') title.pop_back();
+            part.title = parse_inline(trim(title), inline_style::Bold).text;
+            part.depth = level - 1;
+        }
+        if (markers >= 3) {
+            if (!fence) { fence = stripped[0]; fence_len = uint32_t(markers); }
+            else if (stripped[0] == fence && markers >= fence_len) { fence = 0; fence_len = 0; }
+        } else if (!stripped.empty()) content = true;
+        ++lines;
+        part.bytes = end - part.offset;
+        offset = end;
+        continued = partial;
+        line.clear();
+        return true;
+    };
+#ifdef ESP_PLATFORM
+    CooperativeYield cooperative;
+#endif
+    for (;;) {
+        const size_t n = std::fread(buffer.data(), 1, chunk, file.get());
+        for (size_t i = 0; i < n; ++i) {
+            const char c = buffer[i];
+            if (line.size() >= chunk && (static_cast<unsigned char>(c) & 0xc0) != 0x80 &&
+                !consume(true)) return false;
+            line += c;
+            if (c == '\n' && !consume(false)) return false;
+        }
+#ifdef ESP_PLATFORM
+        cooperative.ifDue();
+#endif
+        if (n < chunk) break;
+    }
+    if (std::ferror(file.get()) || (!line.empty() && !consume(false))) return false;
+    if (!content && !sections.empty()) sections.pop_back();
+    return !sections.empty();
+}
+
+bool markdown_read(const char *path, const MarkdownSection &section, std::string *out)
+{
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(path, "rb"), &std::fclose);
+    if (!out || !file || std::fseek(file.get(), section.offset, SEEK_SET)) return false;
+    // Reopen a fenced block split by a size boundary without changing the file.
+    out->assign(section.fence_len, section.fence);
+    if (section.fence) *out += '\n';
+    const size_t prefix = out->size();
+    out->resize(prefix + section.bytes);
+    return std::fread(out->data() + prefix, 1, section.bytes, file.get()) == section.bytes;
+}
 
 bool markdown_parse_blocks(const std::string &source, const std::string &source_path,
                            std::vector<EpubContentBlock> *blocks,
@@ -222,10 +343,7 @@ bool markdown_parse_blocks(const std::string &source, const std::string &source_
         pos = end == std::string::npos ? source.size() + 1 : end + 1;
 
         const std::string stripped = trim(line);
-        size_t marker_count = 0;
-        while (marker_count < stripped.size() &&
-               (stripped[marker_count] == '`' || stripped[marker_count] == '~') &&
-               stripped[marker_count] == stripped[0]) ++marker_count;
+        const size_t marker_count = fence_width(stripped);
         if (marker_count >= 3) {
             if (!fenced) {
                 flush_paragraph();
@@ -250,9 +368,7 @@ bool markdown_parse_blocks(const std::string &source, const std::string &source_
             continue;
         }
 
-        size_t hashes = 0;
-        while (hashes < stripped.size() && stripped[hashes] == '#') ++hashes;
-        if (hashes > 0 && hashes <= 6 && hashes < stripped.size() && stripped[hashes] == ' ') {
+        if (const int hashes = heading_level(stripped)) {
             flush_paragraph();
             std::string heading_text = trim(stripped.substr(hashes + 1));
             while (!heading_text.empty() && heading_text.back() == '#') heading_text.pop_back();
