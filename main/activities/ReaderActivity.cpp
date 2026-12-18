@@ -80,15 +80,19 @@ static void draw_text_underline(lgfx::LGFXBase &gfx, int x, int y, int width, in
 {
     ReaderStyle style = reader_style_get();
     if (style.underline_type <= 0 || width <= 0) return;
-    int underline_y = y + std::max(1, line_h - 5);
+    const int underline_y = y + std::max(1, line_h - 5);
+    const int thickness = style.underline_px();
+    const uint16_t color = style.underline_rgb565();
+    auto hline = [&](int hx, int hw) {
+        for (int t = 0; t < thickness; ++t) gfx.drawFastHLine(hx, underline_y + t, hw, color);
+    };
     if (style.underline_type == 1) {
-        gfx.drawFastHLine(x, underline_y, width, TFT_BLACK);
+        hline(x, width);
     } else {
         constexpr int dash = 12;
         constexpr int gap = 8;
-        for (int dx = 0; dx < width; dx += dash + gap) {
-            gfx.drawFastHLine(x + dx, underline_y, std::min(dash, width - dx), TFT_BLACK);
-        }
+        for (int dx = 0; dx < width; dx += dash + gap)
+            hline(x + dx, std::min(dash, width - dx));
     }
 }
 
@@ -133,13 +137,17 @@ static void draw_content(int w, int h, lgfx::LGFXBase &gfx = M5.Display,
                                                        column_x, column_y, line_h, TFT_BLACK);
                 if (style.underline_type > 0) {
                     const int length_px = renderer.measureUtf8Vertical(column);
+                    const int thickness = style.underline_px();
+                    const uint16_t color = style.underline_rgb565();
+                    auto vline = [&](int vy, int vh) {
+                        for (int t = 0; t < thickness; ++t)
+                            gfx.drawFastVLine(column_x - 2 - t, vy, vh, color);
+                    };
                     if (style.underline_type == 1) {
-                        gfx.drawFastVLine(column_x - 2, column_y, length_px, TFT_BLACK);
+                        vline(column_y, length_px);
                     } else {
-                        for (int dy = 0; dy < length_px; dy += 20) {
-                            gfx.drawFastVLine(column_x - 2, column_y + dy,
-                                std::min(12, length_px - dy), TFT_BLACK);
-                        }
+                        for (int dy = 0; dy < length_px; dy += 20)
+                            vline(column_y + dy, std::min(12, length_px - dy));
                     }
                 }
             }
@@ -257,9 +265,7 @@ public:
         }
 
         int w = M5.Display.width(), h = M5.Display.height();
-        g_book.refresh_layout_settings();
-        g_page = g_book.read_page(g_page.start_offset);
-        m_overlay.clear_settings_dirty();
+        refresh_reader_layout();
         redraw_all(w, h, epd_mode_t::epd_quality);
     }
 
@@ -283,6 +289,7 @@ public:
     }
 
     void loop() override {
+        if (m_overlay.visible()) m_overlay.poll_contact();
         if (m_selection.active()) { m_selection.poll(); return; }
         run_prefetch();
         if (!m_overlay.visible() && !M5.Display.displayBusy())
@@ -337,7 +344,28 @@ public:
         return true;
     }
 
-    bool on_navigation_key(int direction) override { return on_key(direction < 0 ? APP_KEY_UP : APP_KEY_DOWN); }
+    bool perform_key_action(ReaderKeyAction action) {
+        const bool prev = action == ReaderKeyAction::PreviousPage ||
+                          action == ReaderKeyAction::PreviousChapter;
+        return on_key(prev ? APP_KEY_UP : APP_KEY_DOWN);
+    }
+
+    bool on_navigation_key(int direction) override {
+        const int key = direction < 0 ? APP_KEY_UP : APP_KEY_DOWN;
+        if (m_overlay.visible() || m_selection.active()) return on_key(key);
+        const auto action = reader_key_action(ReaderProfile::Shared,
+            direction < 0 ? ReaderKey::VirtualLeft : ReaderKey::VirtualRight, false);
+        if (action == ReaderKeyAction::None) return true;
+        return perform_key_action(action);
+    }
+
+    bool on_volume_key(int delta) override {
+        if (!delta || m_overlay.visible() || m_selection.active()) return false;
+        const auto action = reader_key_action(ReaderProfile::Shared,
+            delta > 0 ? ReaderKey::VolumeUp : ReaderKey::VolumeDown, false);
+        if (action == ReaderKeyAction::None) return false;
+        return perform_key_action(action);
+    }
     bool on_cover_home_key() override { return on_key(APP_KEY_BACK); }
     bool on_reader_menu_key() override {
         return on_key(m_overlay.visible() ? APP_KEY_BACK : APP_KEY_READER_MENU);
@@ -595,16 +623,20 @@ private:
         m_frames.clear();
         m_frame.reset();
         m_frame_origin = UINT32_MAX;
-        bool apply_layout = m_overlay.settings_dirty();
         m_overlay.close();
-        if (apply_layout) {
+        if (m_overlay.settings_dirty()) refresh_reader_layout();
+        redraw_all(w, h, epd_mode_t::epd_quality);
+    }
+
+    void refresh_reader_layout()
+    {
+        if (m_overlay.settings_dirty()) {
             g_book.set_script_mode(m_overlay.script_mode());
             g_book.set_writing_mode(m_overlay.writing_mode());
-            g_book.refresh_layout_settings();
-            g_page = g_book.read_page(g_page.start_offset);
-            m_overlay.clear_settings_dirty();
         }
-        redraw_all(w, h, epd_mode_t::epd_quality);
+        g_book.refresh_layout_settings();
+        g_page = g_book.read_page(g_page.start_offset);
+        m_overlay.clear_settings_dirty();
     }
 };
 

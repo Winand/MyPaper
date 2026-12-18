@@ -201,11 +201,16 @@ public:
                 _closing = true;
             } else {
 #if CONFIG_IDF_TARGET_ESP32S31
-                if (quick_hit(event.x, event.y) == 2) {
+                if (quick_hit(event.x, event.y) == 3) {
                     _lock = true;
                     return true;
                 }
 #endif
+                if (quick_hit(event.x, event.y) == 1) {
+                    frontlight_set_enabled(!frontlight_get_enabled());
+                    _dirty |= RADIO_DIRTY;
+                    return true;
+                }
                 const auto radio = radio_hit(event.x, event.y);
                 if (radio != Radio::Count) toggle_radio(radio);
             }
@@ -375,7 +380,7 @@ private:
         return -1;
     }
     static int quick_hit(int x, int y) {
-        return y >= quick_top() && y < quick_top()+quick_height() ? column_hit(x,3) : -1;
+        return y >= quick_top() && y < quick_top()+quick_height() ? column_hit(x,4) : -1;
     }
     static Radio radio_hit(int x, int y) {
         if (y >= radio_top() && y < radio_top() + radio_height()) {
@@ -384,7 +389,7 @@ private:
         }
         switch (quick_hit(x,y)) {
             case 0: return Radio::Airplane;
-            case 1: return Radio::Data;
+            case 2: return Radio::Data;
             default: return Radio::Count;
         }
     }
@@ -553,8 +558,20 @@ private:
         line(name,cy+offset,std::min(px,25));
     }
 
-    void draw_quick(int column, Radio radio, const IconBitmap1bpp &icon) const {
+    void draw_quick_tile(int column, const IconBitmap1bpp &icon, bool on, bool active) const {
         auto &d = M5.Display;
+        const auto ink = active ? TFT_BLACK : TFT_DARKGRAY;
+        const int x = column_x(column,4)+gap/2, width = column_width(4)-gap;
+        if (on) d.fillRoundRect(x,quick_top(),width,quick_height(),20,ink);
+        else {
+            d.drawRoundRect(x,quick_top(),width,quick_height(),20,ink);
+            d.drawRoundRect(x+1,quick_top()+1,width-2,quick_height()-2,19,ink);
+        }
+        draw_icon_1bpp(d,icon,column_center(column,4),quick_top()+quick_height()/2,
+                       on ? TFT_WHITE : ink,on ? ink : TFT_WHITE);
+    }
+
+    void draw_quick(int column, Radio radio, const IconBitmap1bpp &icon) const {
         const bool lock = radio == Radio::Count;
         const bool on = !lock && enabled(radio);
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -562,15 +579,7 @@ private:
 #else
         const bool active = false;
 #endif
-        const auto ink = active ? TFT_BLACK : TFT_DARKGRAY;
-        const int x = column_x(column,3)+gap/2, width = column_width(3)-gap;
-        if (on) d.fillRoundRect(x,quick_top(),width,quick_height(),20,ink);
-        else {
-            d.drawRoundRect(x,quick_top(),width,quick_height(),20,ink);
-            d.drawRoundRect(x+1,quick_top()+1,width-2,quick_height()-2,19,ink);
-        }
-        draw_icon_1bpp(d,icon,column_center(column,3),quick_top()+quick_height()/2,
-                       on ? TFT_WHITE : ink,on ? ink : TFT_WHITE);
+        draw_quick_tile(column, icon, on, active);
     }
 
     void draw_radios() const {
@@ -578,8 +587,9 @@ private:
         draw_connection(Radio::Wifi,0,ui_icons::wifi_large,ui_locale::TextId::Wlan,_wifi_name);
         draw_connection(Radio::Bluetooth,1,ui_icons::bluetooth,ui_locale::TextId::Bluetooth,_bt_name);
         draw_quick(0,Radio::Airplane,ui_icons::airplane);
-        draw_quick(1,Radio::Data,ui_icons::mobile_data_large);
-        draw_quick(2,Radio::Count,ui_icons::screen_lock);
+        draw_quick_tile(1,ui_icons::sun,frontlight_get_enabled(),true);
+        draw_quick(2,Radio::Data,ui_icons::mobile_data_large);
+        draw_quick(3,Radio::Count,ui_icons::screen_lock);
     }
 
     void draw() {

@@ -504,12 +504,15 @@ class RecorderActivity final : public StatusBarActivity {
         d.setEpdMode(epd_mode_t::epd_text);
         d.fillScreen(TFT_WHITE);
         draw_header(text(TextId::Recorder));
-        d.drawLine(32,nav_y,64,nav_y,TFT_BLACK);
-        d.drawLine(32,nav_y,48,nav_y-15,TFT_BLACK);
-        d.drawLine(32,nav_y,48,nav_y+15,TFT_BLACK);
+        if (page==Page::Capture) {
+            d.drawLine(32,nav_y,64,nav_y,TFT_BLACK);
+            d.drawLine(32,nav_y,48,nav_y-15,TFT_BLACK);
+            d.drawLine(32,nav_y,48,nav_y+15,TFT_BLACK);
+        }
         const auto title=page==Page::List ? text(TextId::RecorderAll) :
                          page==Page::Capture ? text(TextId::RecorderOrdinary) : selected.name.c_str();
-        system_font::draw_left_sized(d,app_status_bar::fit(title,width()-116,36),95,nav_y-23,36);
+        const int title_x = page==Page::Capture ? 95 : margin;
+        system_font::draw_left_sized(d,app_status_bar::fit(title,width()-title_x-margin,36),title_x,nav_y-23,36);
         if (page==Page::List) draw_list();
         else if (page==Page::Capture) draw_capture();
         else draw_detail();
@@ -746,7 +749,7 @@ public:
         if (keyboard.visible()) return keyboard.handle_touch(event);
         if (status_bar_touch(event)) return true;
         const bool tap=event.type==TouchEventType::Tap;
-        if (event.type==TouchEventType::Back || (tap && app_status_bar_layout::back_hit(event.x,event.y))) return back();
+        if (event.type==TouchEventType::Back || (page==Page::Capture && tap && app_status_bar_layout::back_hit(event.x,event.y))) return back();
         notice=TextId::Count;
         if (page==Page::List) {
             if (action) {

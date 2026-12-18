@@ -4,16 +4,12 @@
 #include <initializer_list>
 namespace fl = file_browser_layout;
 int main() {
-    for(bool home : {true,false}) {
-        const int top=fl::list_top(home), rows=fl::rows(home);
-        assert(fl::row_at(home,top-1)==-1);
-        assert(fl::row_at(home,top+rows*fl::row_height)==-1);
-        assert(top+rows*fl::row_height < fl::nav_top);
-        for(int i=0;i<rows;++i) {
-            assert(fl::row_at(home,top+i*fl::row_height)==i);
-            assert(fl::row_at(home,top+(i+1)*fl::row_height-1)==i);
-        }
-    }
+    auto measure=[](const std::string &s){ return int(s.size()); };
+    assert(fl::compact_path("/sdcard/books",13,measure)=="/sdcard/books");
+    assert(fl::compact_path("/sdcard/longfolder/books/小说",24,measure)=="/sdcard/.../books/小说");
+    assert(fl::compact_path("/sdcard/很长很长的目录名",17,measure)=="/sdcard/...录名");
+    assert(fl::content(true,32,36,30,33,120,42).count==8);
+    assert(fl::content(false,32,36,30,33,120,42).count==10);
     for(int i=0;i<3;++i) {
         auto r=fl::transfer(i);
         assert(r.contains(r.x,r.y));
@@ -34,21 +30,27 @@ int main() {
     assert(fl::sheet.y+fl::sheet.h < fl::nav_top);
     for(bool home : {true,false}) {
         for(int name_h : {30,42,60,80}) {
-            const auto c=fl::content(home,name_h+10,name_h,name_h,name_h-4,name_h,name_h+8,180);
-            assert(c.row_h>=name_h+(name_h-4)+32);
+            const auto c=fl::content(home,name_h,name_h,name_h-4,name_h,180,name_h+8);
+            assert(c.row_h>=name_h+(name_h-4)+18);
             assert(c.count>=1);
             if(home) {
-                assert(c.storage_usage_y+name_h-4+16<=c.storage_card.y+c.storage_card.h);
-                assert(c.root_y>=c.storage_card.y+c.storage_card.h+16);
-                assert(c.root_h>=name_h+16);
-                assert(c.top>=c.root_y+c.root_h+12);
+                assert(c.usage_center+(name_h+8)/2<c.usage_bar.y);
+                assert(c.root_y>=c.usage_bar.y+c.usage_bar.h+12);
+                assert(c.root_h>=name_h+10);
+                assert(c.top>=c.root_y+c.root_h+10);
                 assert(c.sort_button.y==c.root_y && c.sort_button.h==c.root_h);
                 assert(c.sort_button.x+c.sort_button.w==648);
+                const auto toggle=c.hidden_switch();
+                assert(toggle.x+toggle.w<c.sort_button.x);
+                assert(toggle.y>=c.usage_bar.y+c.usage_bar.h && toggle.y+toggle.h<=c.top);
+                assert(toggle.contains(toggle.x+40,toggle.y+toggle.h/2));
+                assert(!toggle.contains(c.sort_button.x,c.sort_button.y));
             }
             assert(c.bottom()<=1025);
             if(!home) {
-                assert(c.separator_y>=c.path_y+name_h+12);
-                assert(c.top>=c.separator_y+12);
+                assert(c.path_center-name_h/2>=76);
+                assert(c.separator_y>=c.path_center+name_h/2+6);
+                assert(c.top>=c.separator_y+6);
             }
             assert(c.row_at(c.top-1)==-1);
             assert(c.row_at(c.bottom())==-1);
@@ -58,8 +60,5 @@ int main() {
             }
         }
     }
-    const auto expanded=fl::content(true,50,34,42,34);
-    const int previous=(975-520)/expanded.row_h;
-    assert(expanded.count>previous);
     std::puts("File browser layout: PASS");
 }

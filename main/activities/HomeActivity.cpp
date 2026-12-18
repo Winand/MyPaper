@@ -20,6 +20,8 @@
 #include "activities/WifiTransferActivity.h"
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "activities/XhsReaderActivity.h"
+#include "boards/MyPaperS31/StandbyS31.h"
+#include <esp_timer.h>
 void launch_recorder();
 #if CONFIG_MYPAPER_S31_CELLULAR
 #include "modem/cellular_network.h"
@@ -40,6 +42,7 @@ void launch_recorder();
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <ctime>
 #include <cstring>
@@ -577,6 +580,14 @@ class HomeActivity : public Activity {
     uint32_t m_wifi_enabled = 0;
     bool m_battery_available = false;
     bool m_battery_charging = false;
+#if CONFIG_IDF_TARGET_ESP32S31
+    // Hidden gesture: double-tap on a blank area of the home page enters standby.
+    static constexpr int64_t BLANK_DOUBLE_TAP_US = 500000;
+    static constexpr int BLANK_DOUBLE_TAP_SLOP = 48;
+    int64_t m_last_blank_tap_us = -1;
+    int m_last_blank_tap_x = 0;
+    int m_last_blank_tap_y = 0;
+#endif
 
 public:
     void on_create() override {
@@ -665,25 +676,46 @@ public:
         int tx = event.x;
         int ty = event.y;
         int idx = hit_menu(tx, ty);
-        if (idx >= 0 && idx != g_focus[g_page]) {
-            g_focus[g_page] = idx;
-            M5.Display.startWrite();
-            M5.Display.setEpdMode(epd_mode_t::epd_text);
-            // The current panel wiring scans the complete gate array even for
-            // a small dirty rectangle.  Refresh the complete home grid so
-            // repeated focus changes do not visually weaken neighbouring
-            // tiles while only two of them are redrawn.
-            draw_menu();
-            M5.Display.display();
-            M5.Display.endWrite();
-            return true;
-        }
         if (idx >= 0) {
+#if CONFIG_IDF_TARGET_ESP32S31
+            m_last_blank_tap_us = -1;
+#endif
+            if (idx != g_focus[g_page]) {
+                g_focus[g_page] = idx;
+                M5.Display.startWrite();
+                M5.Display.setEpdMode(epd_mode_t::epd_text);
+                // The current panel wiring scans the complete gate array even for
+                // a small dirty rectangle.  Refresh the complete home grid so
+                // repeated focus changes do not visually weaken neighbouring
+                // tiles while only two of them are redrawn.
+                draw_menu();
+                M5.Display.display();
+                M5.Display.endWrite();
+                return true;
+            }
             const MenuItem &item = g_menu[g_page][idx];
             ESP_LOGI(TAG, "page %d menu %d: %s", g_page, idx, ui_locale::text(item.text_id));
             if (item.action) item.action();
             return true;
         }
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (ty >= HEADER_H) {
+            const int64_t now = esp_timer_get_time();
+            if (m_last_blank_tap_us >= 0 && now - m_last_blank_tap_us <= BLANK_DOUBLE_TAP_US &&
+                std::abs(tx - m_last_blank_tap_x) <= BLANK_DOUBLE_TAP_SLOP &&
+                std::abs(ty - m_last_blank_tap_y) <= BLANK_DOUBLE_TAP_SLOP) {
+                m_last_blank_tap_us = -1;
+                ESP_LOGI(TAG, "blank double tap: entering standby");
+                mypaper::board::s31::standby::request();
+                return true;
+            }
+            m_last_blank_tap_us = now;
+            m_last_blank_tap_x = tx;
+            m_last_blank_tap_y = ty;
+        } else {
+            m_last_blank_tap_us = -1;
+        }
+#endif
         return false;
     }
 

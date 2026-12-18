@@ -3199,6 +3199,11 @@ private:
             if (slash != std::string::npos) wallpaper.erase(0, slash + 1);
             add(TextId::StandbyWallpaper, wallpaper.empty() ? text(TextId::StandbyKeepScreen) : wallpaper,
                 launch_standby_wallpaper_picker);
+            std::string shutdown = shutdown_wallpaper_path();
+            const auto pos = shutdown.find_last_of('/');
+            if (pos != std::string::npos) shutdown.erase(0, pos + 1);
+            add(TextId::ShutdownWallpaper, shutdown.empty() ? text(TextId::StandbyKeepScreen) : shutdown,
+                launch_shutdown_wallpaper_picker);
             group(TextId::StandbyStyle);
             add(TextId::AutoStandby, auto_standby_label(standby::auto_standby_minutes()), push<AutoStandbySettingsActivity>);
             break;

@@ -1,3 +1,6 @@
+#include "ui/BottomTabBar.h"
+#include "ui/UiIconData.h"
+#include "esp_timer.h"
 #include "activities/ReaderOverlay.h"
 #include "activities/SettingActivity.h"
 #include "deepseek/ReaderTranslation.h"
@@ -21,60 +24,25 @@
 
 namespace {
 
-constexpr int PANEL_PAD = 12;
-constexpr int STEP_BOX_W = 96;
+constexpr int refresh_modes[] = {4,3,2,5,1};
+void label(const std::string &value,int x,int cy,int width,int preferred,int align=0)
+{
+    if (value.empty() || width<=0) return;
+    int px=bottom_tab_bar::fit_label(value,preferred,width);
+    const std::string shown=system_font::ellipsize(value,width,px);
+    const int gap=width-system_font::measure(shown,px);
+    system_font::draw_left_sized(M5.Display,shown,x+gap*align/2,
+        system_font::centered_y(shown,cy,px),px,TFT_BLACK);
+}
+
+constexpr int PANEL_PAD = 28;
+constexpr int STEP_BOX_W = 76;
 constexpr int STEP_BOX_GAP = 10;
 constexpr int VALUE_W = 100;
 constexpr int CHAPTER_INDEX_H = 52;
-constexpr int PANEL_RADIUS = 10;
-constexpr int MARGIN_ROW = 6;
+constexpr int LEFT_MARGIN = 6, RIGHT_MARGIN = 9;
 constexpr const char *FONT_PREVIEW_CN = "同一个世界，同一个梦想";
 constexpr const char *FONT_PREVIEW_EN = "One world, One dream";
-
-// Drawing and hit testing share the exact half-row and step-button bounds.
-struct MarginCell {
-    int x, w, minus_x, value_x, plus_x, button_w, value_w;
-};
-
-MarginCell margin_cell(int x, int w, bool right)
-{
-    constexpr int divider_gap = 16;
-    constexpr int button_w = 44;
-    constexpr int gap = 4;
-    const int split = x + (w - divider_gap) / 2;
-    const int left = right ? split + divider_gap : x;
-    const int end = right ? x + w : split;
-    const int value_w = std::max(48, system_font::measure("120") + 8);
-    const int plus_x = end - button_w;
-    const int value_x = plus_x - gap - value_w;
-    return {left, end - left, value_x - gap - button_w, value_x,
-            plus_x, button_w, value_w};
-}
-
-void draw_margin_cell(const MarginCell &cell, int y, int h, int value,
-                      bool focused, ui_locale::TextId label_id)
-{
-    list_focus::draw(M5.Display, cell.x, y, h, focused);
-    const std::string label = ui_locale::text(label_id);
-    const int label_x = cell.x + list_focus::text_inset();
-    const int label_w = std::max(1, cell.minus_x - 8 - label_x);
-    const int size = system_font::pixel_size();
-    static bookshelf_font_fit::Cache label_sizes;
-    const int label_size = label_sizes.fit(label, size, label_w, system_font::generation(),
-        [](const std::string &text, int pixels) { return system_font::measure(text, pixels); });
-    system_font::draw_left_sized(M5.Display, label, label_x,
-        y + std::max(0, (h - system_font::line_height(label_size)) / 2), label_size, TFT_BLACK);
-
-    const int box_y = y + 6;
-    const int box_h = std::max(28, h - 12);
-    const int text_y = y + std::max(0, (h - system_font::line_height()) / 2);
-    M5.Display.drawRoundRect(cell.minus_x, box_y, cell.button_w, box_h, 4, TFT_BLACK);
-    M5.Display.drawRoundRect(cell.plus_x, box_y, cell.button_w, box_h, 4, TFT_BLACK);
-    system_font::draw_center(M5.Display, "-", cell.minus_x + cell.button_w / 2, text_y, TFT_BLACK);
-    system_font::draw_center(M5.Display, std::to_string(value),
-        cell.value_x + cell.value_w / 2, text_y, TFT_BLACK);
-    system_font::draw_center(M5.Display, "+", cell.plus_x + cell.button_w / 2, text_y, TFT_BLACK);
-}
 
 const char *base_name(const char *path)
 {
@@ -119,6 +87,11 @@ void setting_text(int index, script_conversion::Mode script_mode, bool script_fa
         snprintf(buf, sizeof(buf), "%.1f", style.paragraph_spacing * 0.1f);
         *value = buf;
         break;
+    case LEFT_MARGIN:
+    case RIGHT_MARGIN:
+        *name = ui_locale::text(index == LEFT_MARGIN ? ui_locale::TextId::LeftMargin : ui_locale::TextId::RightMargin);
+        *value = std::to_string(index == LEFT_MARGIN ? style.margin_left : style.margin_right);
+        break;
     case 7:
         *name = ui_locale::text(ui_locale::TextId::Script);
         *value = script_failed ? ui_locale::text(ui_locale::TextId::DictionaryMissing)
@@ -141,11 +114,30 @@ void setting_text(int index, script_conversion::Mode script_mode, bool script_fa
     }
 }
 
-constexpr int beauty_base_index(int index)
+// Stable style IDs shared by drawing, input, and physical keys.
+enum Option { Underline, Header, Background, Cover, Refresh, Images, FullRefresh, AutoPage, Animation, UnderlineColor, Translation, KeyRemap, UnderlineWidth };
+constexpr int appearance[] = {Background, Cover, Underline, UnderlineColor, UnderlineWidth, Header, Images, KeyRemap};
+constexpr int more_options[] = {Refresh, FullRefresh, AutoPage, Animation};
+
+ui_locale::TextId key_action_label(ReaderKeyAction action)
 {
-    constexpr int order[] = {4, 6, 5, 0, 1, 2, 3, 7, 8};
-    return index >= 0 && index < 9 ? order[index] : -1;
+    switch (action) {
+    case ReaderKeyAction::PreviousPage: return ui_locale::TextId::KeyPrevPage;
+    case ReaderKeyAction::NextPage: return ui_locale::TextId::KeyNextPage;
+    case ReaderKeyAction::PreviousChapter: return ui_locale::TextId::KeyPrevChapter;
+    case ReaderKeyAction::NextChapter: return ui_locale::TextId::KeyNextChapter;
+    default: return ui_locale::TextId::None;
+    }
 }
+
+constexpr ReaderKey remap_keys[] = {
+    ReaderKey::VirtualLeft, ReaderKey::VirtualRight, ReaderKey::VolumeUp, ReaderKey::VolumeDown};
+constexpr int REMAP_KEY_COUNT = sizeof(remap_keys) / sizeof(remap_keys[0]);
+constexpr int KEY_ACTION_COUNT = 5;
+constexpr ui_locale::TextId remap_key_names[] = {
+    ui_locale::TextId::VirtualLeftKey, ui_locale::TextId::VirtualRightKey,
+    ui_locale::TextId::KeyVolumeUp, ui_locale::TextId::KeyVolumeDown};
+constexpr int layout_options[] = {0, 1, 3, 2, 5, 4, LEFT_MARGIN, RIGHT_MARGIN, 8, 7};
 
 struct HeaderOption {
     ReaderHeaderPart part;
@@ -164,11 +156,25 @@ void beauty_text(int index, ReaderProfile profile, std::string *name, std::strin
 {
     ReaderStyle style = reader_style_get(profile);
     char buf[64] = {};
-    switch (beauty_base_index(index)) {
-    case 0:
+    switch (index) {
+    case KeyRemap:
+        *name = ui_locale::text(ui_locale::TextId::ReaderKeyRemap);
+        value->clear();
+        break;
+    case UnderlineColor:
+        *name = ui_locale::text(ui_locale::TextId::UnderlineColor);
+        *value = ui_locale::text(style.underline_color == 1 ? ui_locale::TextId::UnderlineGray
+                  : style.underline_color == 2 ? ui_locale::TextId::UnderlineLight : ui_locale::TextId::UnderlineDark);
+        break;
+    case Underline:
         *name = ui_locale::text(ui_locale::TextId::Underline);
         *value = ui_locale::text(style.underline_type == 1 ? ui_locale::TextId::Solid
                   : style.underline_type == 2 ? ui_locale::TextId::Dashed : ui_locale::TextId::None);
+        break;
+    case UnderlineWidth:
+        *name = ui_locale::text(ui_locale::TextId::UnderlineWidth);
+        snprintf(buf, sizeof(buf), "%dpx", style.underline_px());
+        *value = buf;
         break;
     case 1:
         if (profile == ReaderProfile::Rss) {
@@ -253,12 +259,39 @@ void ReaderOverlay::set_book_path(const char *path)
     if (m_script_load_failed) m_script_mode = script_conversion::Mode::Original;
 }
 
+int ReaderOverlay::option_id(int index) const
+{
+    if (m_tab == Tab::Settings) return layout_options[index];
+    if (m_tab == Tab::Beauty) return appearance[index];
+    return index < 4 ? more_options[index] : Translation + index - 4;
+}
+
 bool ReaderOverlay::is_navigation_setting(int index) const
 {
-    if (m_tab == Tab::Settings) return index == 0;
-    if (m_tab != Tab::Beauty) return false;
-    const int base = beauty_base_index(index);
-    return base == 2 || base == 3 || (base == 1 && m_profile != ReaderProfile::Rss);
+    const int id = option_id(index);
+    if (m_tab == Tab::Settings) return id == 0;
+    return id == Refresh || id >= Translation || id == Background || id == Cover ||
+           id == KeyRemap || (id == Header && m_profile != ReaderProfile::Rss);
+}
+
+bool ReaderOverlay::cycles_on_tap(int index) const
+{
+    const int id = option_id(index);
+    if (m_tab == Tab::Settings) return id == 7 || id == 8;
+    if (m_tab == Tab::Beauty) return id == Underline || id == UnderlineColor || id == UnderlineWidth;
+    return m_tab == Tab::More && id == Animation;
+}
+
+ReaderOverlay::Row ReaderOverlay::setting_row(const Geometry &g, int i) const
+{
+    const int n = active_setting_count();
+    const int unit = std::min(46, g.body_h / 18);
+    if (m_tab == Tab::More) {
+        const int h = (g.body_h - 3 * unit) / n;
+        return {g.body_y + i*h + (1 + (i>=2) + (i>=4))*unit, h};
+    }
+    const int top = i * g.body_h / n;
+    return {g.body_y + top, (i+1) * g.body_h / n - top};
 }
 
 ReaderOverlay::Geometry ReaderOverlay::geometry() const
@@ -266,13 +299,11 @@ ReaderOverlay::Geometry ReaderOverlay::geometry() const
     int screen_w = M5.Display.width();
     int screen_h = M5.Display.height();
     Geometry g;
-    g.x = screen_w / 100;
-    g.y = screen_h * 10 / 100;
-    if (m_profile==ReaderProfile::Rss) g.y=std::max(g.y,80);
-    g.w = screen_w * 98 / 100;
-    const int bottom_gap = std::max(8, screen_h * 2 / 100);
-    g.h = screen_h - g.y - bottom_gap;
-    g.tab_h = std::max(72, screen_h * 12 / 100);
+    g.x = 0;
+    g.w = screen_w;
+    g.y = screen_h * 18 / 100;
+    g.h = screen_h - g.y;
+    g.tab_h = bottom_tab_layout::height;
     g.body_y = g.y;
     g.tab_y = g.y + g.h - g.tab_h;
     g.body_h = g.tab_y - g.body_y;
@@ -356,7 +387,12 @@ void ReaderOverlay::clamp_chapter_scroll()
 
 ReaderOverlay::Tab ReaderOverlay::tab_at(int index) const
 {
-    return !m_chapters_enabled && index == 2 ? Tab::Ai : static_cast<Tab>(index);
+    return static_cast<Tab>(index + (m_chapters_enabled ? 0 : 1));
+}
+
+int ReaderOverlay::tab_index() const
+{
+    return static_cast<int>(m_tab) - (m_chapters_enabled ? 0 : 1);
 }
 
 void ReaderOverlay::activate_ai_setting()
@@ -385,10 +421,13 @@ void ReaderOverlay::activate_ai_setting()
 void ReaderOverlay::select_tab(Tab tab)
 {
     if (!m_chapters_enabled && tab == Tab::Chapters) tab = Tab::Settings;
+    m_refresh_focus = -1;
+    m_key_remap_visible = false;
+    m_key_action_picker = -1;
     m_tab = tab;
-    if (m_tab == Tab::Settings || m_tab == Tab::Beauty) {
-        m_setting_focus = std::max(0, std::min(active_setting_count() - 1, m_setting_focus));
-    }
+    m_setting_focus = 0;
+    m_repeat_dir = 0;
+    m_dragging = false;
     if (m_tab != Tab::Chapters) return;
     const int count = chapter_count();
     const int current = m_chapters.current ? m_chapters.current(m_chapters.context) : 0;
@@ -403,6 +442,8 @@ void ReaderOverlay::open(Tab tab)
     m_expanded.clear();
     m_visible_chapters.clear();
     m_header_style_visible = false;
+    m_key_remap_visible = false;
+    m_key_action_picker = -1;
     m_fonts_visible = false;
     if (!m_visible) m_pending_progress = -1;
     m_visible = true;
@@ -412,6 +453,8 @@ void ReaderOverlay::open(Tab tab)
 void ReaderOverlay::close()
 {
     m_header_style_visible = false;
+    m_key_remap_visible = false;
+    m_key_action_picker = -1;
     reset_font_preview();
     m_fonts_visible = false;
     m_fonts.clear();
@@ -430,9 +473,10 @@ bool ReaderOverlay::commit_pending_seek()
 void ReaderOverlay::adjust_setting(int delta)
 {
     ReaderStyle style = reader_style_get(m_profile);
+    const int id = option_id(m_setting_focus);
     if (m_tab == Tab::Settings) {
-        if (m_setting_focus == 0) return;
-        if (m_setting_focus == 7) {
+        if (id == 0) return;
+        if (id == 7) {
             if (m_book_path.empty()) return;
             int next = (static_cast<int>(m_script_mode) + (delta < 0 ? 2 : 1)) % 3;
             auto mode = static_cast<script_conversion::Mode>(next);
@@ -445,7 +489,7 @@ void ReaderOverlay::adjust_setting(int delta)
             }
             return;
         }
-        if (m_setting_focus == 8) {
+        if (id == 8) {
             if (m_book_path.empty()) return;
             const int next = (static_cast<int>(m_writing_mode) + (delta < 0 ? 2 : 1)) % 3;
             const auto mode = static_cast<reader_writing_mode::Mode>(next);
@@ -455,7 +499,7 @@ void ReaderOverlay::adjust_setting(int delta)
             }
             return;
         }
-        switch (m_setting_focus) {
+        switch (id) {
         case 1:
             style.font_size += delta * 2;
             break;
@@ -471,18 +515,28 @@ void ReaderOverlay::adjust_setting(int delta)
         case 5:
             style.paragraph_spacing += delta;
             break;
-        case MARGIN_ROW:
-            if (m_right_margin_focus) style.margin_right += delta * 2;
-            else style.margin_left += delta * 2;
+        case LEFT_MARGIN:
+            style.margin_left += delta * 2;
+            break;
+        case RIGHT_MARGIN:
+            style.margin_right += delta * 2;
             break;
         default:
             return;
         }
-    } else if (m_tab == Tab::Beauty) {
-        switch (beauty_base_index(m_setting_focus)) {
-        case 0:
+    } else if (m_tab == Tab::Beauty || m_tab == Tab::More) {
+        switch (id) {
+        case UnderlineColor:
+            style.underline_color = (style.underline_color + delta + 3) % 3;
+            break;
+        case Underline:
             style.underline_type = reader_style_next_underline_type(style.underline_type, delta);
             break;
+        case UnderlineWidth: {
+            const int current = style.underline_px() - 1;
+            style.underline_width = (current + delta + 3) % 3 + 1;
+            break;
+        }
         case 1:
             if (m_profile != ReaderProfile::Rss) return;
             style.hide_header = style.hide_header ? 0 : 1;
@@ -503,10 +557,14 @@ void ReaderOverlay::adjust_setting(int delta)
         case 7:
             reader_auto_page_set_seconds(reader_auto_page_seconds(m_profile) + delta * 5, m_profile);
             return; // Timing-only setting: no text repagination needed.
-        case 8:
-            reader_page_animation_set_mode(static_cast<ReaderAnimationMode>(
-                (static_cast<int>(reader_page_animation_mode(m_profile))+(delta<0 ? 2 : 1))%3),m_profile);
+        case Animation: {
+            const auto mode = reader_page_animation_mode(m_profile);
+            const auto next = mode == ReaderAnimationMode::Off ? ReaderAnimationMode::Slow
+                            : mode == ReaderAnimationMode::Slow ? ReaderAnimationMode::Fast
+                            : ReaderAnimationMode::Off;
+            reader_page_animation_set_mode(next, m_profile);
             return;
+        }
         default:
             return;
         }
@@ -520,21 +578,13 @@ void ReaderOverlay::adjust_setting(int delta)
 
 int ReaderOverlay::active_setting_count() const
 {
+    if (m_tab == Tab::More) return 4 + ai_setting_count();
     return m_tab == Tab::Beauty ? BEAUTY_COUNT
         : SETTING_COUNT - (m_book_path.empty() ? 2 : 0);
 }
 
 void ReaderOverlay::move_setting_focus(int delta)
 {
-    // Physical keys visit both controls without adding another visible row.
-    if (m_tab == Tab::Settings) {
-        if (m_setting_focus == MARGIN_ROW &&
-            ((delta > 0 && !m_right_margin_focus) || (delta < 0 && m_right_margin_focus))) {
-            m_right_margin_focus = delta > 0;
-            return;
-        }
-        if (m_setting_focus + delta == MARGIN_ROW) m_right_margin_focus = delta < 0;
-    }
     m_setting_focus = std::max(0, std::min(active_setting_count() - 1, m_setting_focus + delta));
 }
 
@@ -546,7 +596,7 @@ void ReaderOverlay::move_chapter_focus(int delta)
     clamp_chapter_scroll();
 }
 
-int ReaderOverlay::hit_setting(int x, int y, int *direction, bool *right_margin) const
+int ReaderOverlay::hit_setting(int x, int y, int *direction) const
 {
     if (direction) *direction = 0;
     Geometry g = geometry();
@@ -554,35 +604,22 @@ int ReaderOverlay::hit_setting(int x, int y, int *direction, bool *right_margin)
     int inner_w = g.w - PANEL_PAD * 2;
     if (y < g.body_y || y >= g.tab_y) return -1;
     int count = active_setting_count();
-    int index = ((y - g.body_y + 1) * count - 1) / g.body_h;
+    int index = 0;
+    for (; index < count; ++index) {
+        auto row = setting_row(g, index);
+        if (y >= row.y && y < row.y + row.h) break;
+    }
     int cell_x = inner_x;
     int cell_w = inner_w;
     if (index < 0 || index >= count || x < cell_x || x >= cell_x + cell_w) return -1;
-    if (m_tab == Tab::Settings && index == MARGIN_ROW) {
-        const auto left = margin_cell(cell_x, cell_w, false);
-        const auto right = margin_cell(cell_x, cell_w, true);
-        if (x >= left.x + left.w && x < right.x) return -1;
-        const bool is_right = x >= right.x;
-        if (right_margin) *right_margin = is_right;
-        const auto &cell = is_right ? right : left;
-        if (direction) {
-            if (x >= cell.minus_x && x < cell.minus_x + cell.button_w) *direction = -1;
-            else if (x >= cell.plus_x && x < cell.plus_x + cell.button_w) *direction = 1;
-        }
-        return index;
-    }
-    const int beauty_index = m_tab == Tab::Beauty ? beauty_base_index(index) : -1;
-    if (!is_navigation_setting(index) && direction) {
-        int plus_x = cell_x + cell_w - STEP_BOX_W;
-        int minus_x = plus_x - STEP_BOX_GAP - VALUE_W - STEP_BOX_GAP - STEP_BOX_W;
-        bool toggle = (m_tab == Tab::Settings && (index == 7 || index == 8)) ||
-                      (m_tab == Tab::Beauty &&
-                       (beauty_index <= 1 ||
-                        beauty_index == 4 || beauty_index == 5 || beauty_index == 8));
-        if (toggle && x >= minus_x && x < plus_x + STEP_BOX_W) {
+    const int id = option_id(index);
+    if (direction && !is_navigation_setting(index)) {
+        const int plus = cell_x + cell_w - STEP_BOX_W;
+        const int minus = plus - STEP_BOX_GAP * 2 - VALUE_W - STEP_BOX_W;
+        if (cycles_on_tap(index) || (m_tab == Tab::Beauty && (id == Images || id == Header)))
             *direction = 1;
-        } else if (x >= minus_x && x < minus_x + STEP_BOX_W) *direction = -1;
-        else if (x >= plus_x && x < plus_x + STEP_BOX_W) *direction = 1;
+        else if (x >= minus && x < minus + STEP_BOX_W) *direction = -1;
+        else if (x >= plus) *direction = 1;
     }
     return index;
 }
@@ -602,7 +639,7 @@ int ReaderOverlay::hit_progress(int x, int y) const
     if (!m_chapters.seek) return -1;
     Geometry g = geometry();
     const int area_y = g.tab_y - PROGRESS_AREA_H;
-    if (y < area_y || y >= g.tab_y) return -1;
+    if (y < area_y + PROGRESS_TRACK_TOP || y >= g.tab_y) return -1;
     const int bar_x = g.x + PANEL_PAD + 24;
     const int bar_w = std::max(1, g.w - (PANEL_PAD + 24) * 2);
     return std::clamp((x - bar_x) * 100 / bar_w, 0, 100);
@@ -614,16 +651,32 @@ ReaderOverlay::Action ReaderOverlay::activate_setting()
         open_fonts();
         return Action::None;
     }
-    if (m_tab == Tab::Beauty && beauty_base_index(m_setting_focus) == 1 &&
+    if (m_tab == Tab::Beauty && option_id(m_setting_focus) == Header &&
         m_profile != ReaderProfile::Rss) {
         open_header_style();
         return Action::None;
     }
-    if (m_tab == Tab::Beauty && beauty_base_index(m_setting_focus) == 2) {
+    if (m_tab == Tab::Beauty && option_id(m_setting_focus) == Background) {
         return Action::OpenBackground;
     }
-    if (m_tab == Tab::Beauty && beauty_base_index(m_setting_focus) == 3) {
+    if (m_tab == Tab::Beauty && option_id(m_setting_focus) == Cover) {
         return Action::OpenBookCover;
+    }
+    if (m_tab == Tab::Beauty && option_id(m_setting_focus) == KeyRemap) {
+        open_key_remap();
+        return Action::None;
+    }
+    if (m_tab == Tab::More && m_setting_focus == 0) {
+        const int mode = reader_style_get(m_profile).refresh_mode;
+        m_refresh_focus = 0;
+        for (int i=0;i<5;++i) if (refresh_modes[i]==mode) m_refresh_focus=i;
+        redraw();
+        return Action::None;
+    }
+    if (m_tab == Tab::More && m_setting_focus >= 4) {
+        m_ai_focus = m_setting_focus - 4;
+        activate_ai_setting();
+        return Action::None;
     }
     adjust_setting(1);
     redraw();
@@ -644,6 +697,15 @@ ReaderOverlay::Action ReaderOverlay::activate_chapter()
 ReaderOverlay::Action ReaderOverlay::on_key(int key)
 {
     if (!m_visible) return Action::None;
+    if (m_refresh_focus >= 0) {
+        if (key == APP_KEY_BACK || key == APP_KEY_EXTRA || key == APP_KEY_OK)
+            finish_refresh_picker(key == APP_KEY_OK);
+        else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
+            m_refresh_focus=std::clamp(m_refresh_focus+(key==APP_KEY_UP?-1:1),0,4);
+            redraw();
+        }
+        return Action::None;
+    }
     if (m_header_style_visible) {
         if (key == APP_KEY_BACK || key == APP_KEY_EXTRA) return_from_header_style();
         else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
@@ -661,21 +723,35 @@ ReaderOverlay::Action ReaderOverlay::on_key(int key)
         } else if (key == APP_KEY_OK) choose_font();
         return Action::None;
     }
+    if (m_key_action_picker >= 0) {
+        if (key == APP_KEY_BACK || key == APP_KEY_EXTRA) finish_key_action_picker(false);
+        else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
+            m_key_action_focus = std::clamp(m_key_action_focus + (key == APP_KEY_UP ? -1 : 1),
+                                            0, KEY_ACTION_COUNT - 1);
+            redraw();
+        } else if (key == APP_KEY_OK) {
+            finish_key_action_picker(true);
+        }
+        return Action::None;
+    }
+    if (m_key_remap_visible) {
+        if (key == APP_KEY_BACK || key == APP_KEY_EXTRA) return_from_key_remap();
+        else if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
+            m_key_remap_focus = std::clamp(m_key_remap_focus + (key == APP_KEY_UP ? -1 : 1),
+                                           0, REMAP_KEY_COUNT - 1);
+            redraw();
+        } else if (key == APP_KEY_OK) {
+            open_key_action_picker(m_key_remap_focus);
+        }
+        return Action::None;
+    }
     if (key == APP_KEY_BACK) return Action::Close;
     if (key == APP_KEY_EXTRA) {
-        const int index = !m_chapters_enabled && m_tab == Tab::Ai ? 2 : static_cast<int>(m_tab);
-        select_tab(tab_at((index + 1) % tab_count()));
+        select_tab(tab_at((tab_index() + 1) % tab_count()));
         redraw();
         return Action::None;
     }
-    if (m_tab == Tab::Ai) {
-        if (key == APP_KEY_OK) {
-            activate_ai_setting();
-            return Action::None;
-        }
-        if (key != APP_KEY_UP && key != APP_KEY_DOWN) return Action::None;
-        m_ai_focus = std::clamp(m_ai_focus + (key == APP_KEY_UP ? -1 : 1), 0, ai_setting_count() - 1);
-    } else if (m_tab == Tab::Settings || m_tab == Tab::Beauty) {
+    if (m_tab != Tab::Chapters) {
         if (key == APP_KEY_UP) move_setting_focus(-1);
         else if (key == APP_KEY_DOWN) move_setting_focus(1);
         else if (key == APP_KEY_OK) return activate_setting();
@@ -694,6 +770,18 @@ ReaderOverlay::Action ReaderOverlay::on_touch(const TouchEvent &event)
 {
     if (!m_visible) return Action::None;
     Geometry g = geometry();
+    if (m_refresh_focus >= 0) {
+        if (event.type == TouchEventType::Back) finish_refresh_picker(false);
+        else if (event.type == TouchEventType::Tap) {
+            int offset = event.y - g.body_y - CHAPTER_INDEX_H;
+            int h = (g.body_h - CHAPTER_INDEX_H) / 5;
+            if (offset >= 0 && offset < h*5) {
+                m_refresh_focus=offset/h;
+                finish_refresh_picker(true);
+            } else finish_refresh_picker(false);
+        }
+        return Action::None;
+    }
     if (m_header_style_visible) {
         if (event.type == TouchEventType::Back) return_from_header_style();
         else if (event.type == TouchEventType::Tap) {
@@ -735,23 +823,70 @@ ReaderOverlay::Action ReaderOverlay::on_touch(const TouchEvent &event)
         }
         return Action::None;
     }
+    if (m_key_action_picker >= 0) {
+        if (event.type == TouchEventType::Back) {
+            finish_key_action_picker(false);
+        } else if (event.type == TouchEventType::Tap) {
+            const int top = g.body_y + CHAPTER_INDEX_H;
+            const int h = remap_picker_row_height(g, KEY_ACTION_COUNT);
+            const int offset = event.y - top;
+            if (event.x >= g.x && event.x < g.x + g.w &&
+                offset >= 0 && offset < h * KEY_ACTION_COUNT) {
+                m_key_action_focus = offset / h;
+                finish_key_action_picker(true);
+            } else {
+                finish_key_action_picker(false);
+            }
+        }
+        return Action::None;
+    }
+    if (m_key_remap_visible) {
+        if (event.type == TouchEventType::Back) return_from_key_remap();
+        else if (event.type == TouchEventType::Tap) {
+            if (event.x < g.x || event.x >= g.x + g.w || event.y < g.y || event.y >= g.tab_y) {
+                return_from_key_remap();
+            } else {
+                const int top = g.body_y + CHAPTER_INDEX_H;
+                const int row_h = key_remap_row_height(g);
+                const int row = event.y >= top ? (event.y - top) / row_h : -1;
+                if (row >= 0 && row < REMAP_KEY_COUNT) {
+                    m_key_remap_focus = row;
+                    open_key_action_picker(row);
+                }
+            }
+        }
+        return Action::None;
+    }
     if (event.type == TouchEventType::Back) return Action::Close;
 
-    if (event.type == TouchEventType::SwipeLeft || event.type == TouchEventType::SwipeRight) {
-        if (m_tab == Tab::Settings || m_tab == Tab::Beauty) {
-            adjust_setting(event.type == TouchEventType::SwipeLeft ? -1 : 1);
-        } else if (m_tab == Tab::Ai) {
-            select_tab(tab_at(event.type == TouchEventType::SwipeLeft ? 0 : tab_count() - 2));
-        } else {
-            select_tab(event.type == TouchEventType::SwipeLeft ? Tab::Settings : Tab::Beauty);
+    if (m_tab == Tab::Chapters && m_chapters.seek &&
+        (event.type == TouchEventType::SwipeLeft || event.type == TouchEventType::SwipeRight) &&
+        hit_progress(event.start_x, event.start_y) >= 0) {
+        // A fast swipe can be dispatched before poll_contact claims the drag.
+        const auto c = touch_input_contact();
+        const bool same = c.start_x == event.start_x && c.start_y == event.start_y;
+        if (same && c.down) {
+            m_contact_id = c.sequence;
+            m_dragging = true;
+            touch_input_claim_contact();
+            return Action::None;
         }
+        m_pending_progress = hit_progress(same ? c.x : event.x, event.start_y);
+        select_tab(Tab::Chapters);
         redraw();
+        return Action::None;
+    }
+    if (event.type == TouchEventType::SwipeLeft || event.type == TouchEventType::SwipeRight) {
+        const int next = tab_index() + (event.type == TouchEventType::SwipeLeft ? 1 : -1);
+        if (next >= 0 && next < tab_count()) {
+            select_tab(tab_at(next));
+            redraw();
+        }
         return Action::None;
     }
     if (event.type == TouchEventType::SwipeUp || event.type == TouchEventType::SwipeDown) {
         int delta = event.type == TouchEventType::SwipeUp ? 1 : -1;
-        if (m_tab == Tab::Ai) m_ai_focus = std::clamp(m_ai_focus + delta, 0, ai_setting_count() - 1);
-        else if (m_tab == Tab::Settings || m_tab == Tab::Beauty) move_setting_focus(delta);
+        if (m_tab != Tab::Chapters) move_setting_focus(delta);
         else move_chapter_focus(delta * visible_chapter_rows());
         redraw();
         return Action::None;
@@ -762,36 +897,35 @@ ReaderOverlay::Action ReaderOverlay::on_touch(const TouchEvent &event)
         return Action::Close;
     }
     if (event.y >= g.tab_y) {
-        int tab = 0;
-        while (tab + 1 < tab_count() && event.x >= g.x + (tab + 1) * g.w / tab_count()) ++tab;
-        select_tab(tab_at(tab));
+        select_tab(tab_at(event.x * tab_count() / g.w));
         redraw();
         return Action::None;
     }
     if (event.y < g.body_y) return Action::None;
 
-    if (m_tab == Tab::Ai) {
-        const int row_height = 2 * system_font::line_height() + 26;
-        const int row = (event.y - g.body_y) / row_height;
-        if (row < ai_setting_count()) {
-            m_ai_focus = row;
-            activate_ai_setting();
-        }
-        return Action::None;
-    }
-    if (m_tab == Tab::Settings || m_tab == Tab::Beauty) {
+    if (m_tab != Tab::Chapters) {
         int direction = 0;
-        bool right_margin = false;
-        int index = hit_setting(event.x, event.y, &direction, &right_margin);
-        if (index < 0) return Action::None;
-        m_setting_focus = index;
-        if (m_tab == Tab::Settings && index == MARGIN_ROW) m_right_margin_focus = right_margin;
-        if (is_navigation_setting(index)) return activate_setting();
-        if (direction != 0) adjust_setting(direction);
-        redraw();
+        const int i = hit_setting(event.x,event.y,&direction);
+        if (i < 0) return Action::None;
+        const int old = m_setting_focus;
+        m_setting_focus = i;
+        if (is_navigation_setting(i)) return activate_setting();
+        else if (direction) adjust_setting(direction);
+        if (old == i) redraw_row(i);
+        else redraw();
         return Action::None;
     }
 
+    if (event.y >= g.tab_y - PROGRESS_AREA_H && event.y < g.tab_y - PROGRESS_AREA_H + PROGRESS_TRACK_TOP &&
+        chapter_count() && (event.x < g.w/3 || event.x > g.w*2/3)) {
+        const int current = m_chapters.current ? m_chapters.current(m_chapters.context) : 0;
+        const int next = current + (event.x < g.w/3 ? -1 : 1);
+        if (next >= 0 && next < chapter_count()) {
+            rebuild_chapters(next,true);
+            return activate_chapter();
+        }
+        return Action::None;
+    }
     const int percent = hit_progress(event.x, event.y);
     if (percent >= 0) {
         m_pending_progress = percent;
@@ -821,6 +955,107 @@ int ReaderOverlay::header_style_row_height(const Geometry &g) const
 {
     return std::clamp((g.body_h - CHAPTER_INDEX_H) / HEADER_OPTION_COUNT, 1,
                       std::max(72, system_font::line_height() + 24));
+}
+
+int ReaderOverlay::key_remap_row_height(const Geometry &g) const
+{
+    return remap_picker_row_height(g, REMAP_KEY_COUNT);
+}
+
+int ReaderOverlay::remap_picker_row_height(const Geometry &g, int count) const
+{
+    return std::clamp((g.body_h - CHAPTER_INDEX_H) / std::max(1, count), 56, 96);
+}
+
+void ReaderOverlay::open_key_remap()
+{
+    m_key_remap_visible = true;
+    m_key_remap_focus = 0;
+    redraw();
+}
+
+void ReaderOverlay::return_from_key_remap()
+{
+    m_key_remap_visible = false;
+    redraw();
+}
+
+void ReaderOverlay::open_key_action_picker(int index)
+{
+    if (index < 0 || index >= REMAP_KEY_COUNT) return;
+    const bool chapters = chapter_count() >= 2;
+    m_key_action_picker = index;
+    m_key_action_focus = static_cast<int>(reader_key_action(m_profile, remap_keys[index], chapters));
+    redraw();
+}
+
+void ReaderOverlay::finish_key_action_picker(bool apply)
+{
+    if (m_key_action_picker < 0) return;
+    if (apply)
+        reader_key_action_set(m_profile, remap_keys[m_key_action_picker],
+                              static_cast<ReaderKeyAction>(m_key_action_focus));
+    m_key_action_picker = -1;
+    redraw();
+}
+
+void ReaderOverlay::draw_key_action_picker(const Geometry &g)
+{
+    using ui_locale::TextId;
+    using ui_locale::text;
+    auto &display = M5.Display;
+    const int px = system_font::pixel_size();
+    const int left = g.x + PANEL_PAD;
+    const int width = g.w - 2 * PANEL_PAD;
+    const auto title = system_font::ellipsize(text(remap_key_names[m_key_action_picker]), width);
+    system_font::draw_center(display, title, g.x + g.w / 2,
+        system_font::centered_y(title, g.body_y + CHAPTER_INDEX_H / 2, px));
+
+    const bool chapters = chapter_count() >= 2;
+    const int current = static_cast<int>(reader_key_action(m_profile, remap_keys[m_key_action_picker], chapters));
+    const int h = remap_picker_row_height(g, KEY_ACTION_COUNT);
+    for (int i = 0; i < KEY_ACTION_COUNT; ++i) {
+        const int y = g.body_y + CHAPTER_INDEX_H + i * h;
+        display.drawFastHLine(left, y, width, 0xBDF7);
+        list_focus::draw(display, left, y, h, i == m_key_action_focus);
+        label(text(key_action_label(static_cast<ReaderKeyAction>(i))), left + 22, y + h / 2,
+              width - 120, px);
+        if (i == current) display.fillCircle(g.x + g.w - 54, y + h / 2, 7, TFT_BLACK);
+    }
+    label(text(TextId::ReaderFontReturn), g.x, g.tab_y + g.tab_h / 2, g.w, px, 1);
+}
+
+void ReaderOverlay::draw_key_remap(const Geometry &g)
+{
+    using ui_locale::TextId;
+    using ui_locale::text;
+    using namespace ui_icons;
+    auto &display = M5.Display;
+    const int left = g.x + PANEL_PAD;
+    const int width = g.w - 2 * PANEL_PAD;
+    const int cx = g.x + g.w / 2;
+    const int px = system_font::pixel_size();
+    const auto title = system_font::ellipsize(text(TextId::ReaderKeyRemap), width);
+    system_font::draw_center(display, title, cx,
+        system_font::centered_y(title, g.body_y + CHAPTER_INDEX_H / 2, px));
+
+    const int row_h = key_remap_row_height(g);
+    const int top = g.body_y + CHAPTER_INDEX_H;
+    const int text_x = left + list_focus::text_inset();
+    const int right = left + width - 36;
+    for (int i = 0; i < REMAP_KEY_COUNT; ++i) {
+        const int y = top + i * row_h;
+        const int cy = y + row_h / 2;
+        display.drawFastHLine(left, y, width, TFT_BLACK);
+        list_focus::draw(display, left, y + 1, row_h - 1, i == m_key_remap_focus);
+        label(text(remap_key_names[i]), text_x, cy, right - text_x, px);
+        draw_icon_1bpp(display, chevron_right, left + width - 12, cy);
+    }
+    display.drawFastHLine(left, top + REMAP_KEY_COUNT * row_h, width, TFT_BLACK);
+    display.drawFastHLine(left, g.tab_y, width, TFT_BLACK);
+    const std::string back = text(TextId::ReaderFontReturn);
+    system_font::draw_center(display, back, cx,
+        system_font::centered_y(back, g.tab_y + g.tab_h / 2, px));
 }
 
 void ReaderOverlay::open_header_style()
@@ -1059,82 +1294,85 @@ void ReaderOverlay::draw_font_preview(const Geometry &g)
     M5.Display.setClipRect(clip_x, clip_y, clip_w, clip_h);
 }
 
-void ReaderOverlay::draw_settings(const Geometry &g)
+void ReaderOverlay::poll_contact()
 {
-    int inner_x = g.x + PANEL_PAD;
-    int inner_w = g.w - PANEL_PAD * 2;
-    int count = active_setting_count();
-    for (int index = 0; index < count; ++index) {
-        int x = inner_x;
-        int w = inner_w;
-        int row_y0 = g.body_y + index * g.body_h / count;
-        int row_y1 = g.body_y + (index + 1) * g.body_h / count;
-        int row_h = row_y1 - row_y0;
-        constexpr uint16_t bg = TFT_WHITE;
-        constexpr uint16_t fg = TFT_BLACK;
-        M5.Display.fillRect(x, row_y0 + 1, w, row_h - 1, bg);
-        if (index + 1 < count) {
-            M5.Display.drawFastHLine(x, row_y1, w, TFT_BLACK);
+    if (!m_visible || m_refresh_focus>=0 || m_fonts_visible || m_header_style_visible ||
+        m_key_remap_visible) return;
+    const auto c = touch_input_contact();
+    const auto g = geometry();
+    if (!c.down) {
+        if (m_dragging && m_tab == Tab::Chapters) {
+            // The input queue may deliver the final move and release together.
+            if (c.sequence == m_contact_id)
+                m_pending_progress = hit_progress(c.x, c.start_y);
+            select_tab(Tab::Chapters);
+            redraw();
         }
-
-        if (m_tab == Tab::Settings && index == MARGIN_ROW) {
-            const auto style = reader_style_get(m_profile);
-            const bool focused = index == m_setting_focus;
-            draw_margin_cell(margin_cell(x, w, false), row_y0, row_h, style.margin_left,
-                focused && !m_right_margin_focus, ui_locale::TextId::LeftMargin);
-            draw_margin_cell(margin_cell(x, w, true), row_y0, row_h, style.margin_right,
-                focused && m_right_margin_focus, ui_locale::TextId::RightMargin);
-            continue;
+        m_repeat_dir = 0;
+        return;
+    }
+    const auto now = esp_timer_get_time();
+    if (m_contact_id != c.sequence) {
+        m_contact_id = c.sequence;
+        m_repeat_at = now + 420000;
+        m_repeat_dir = 0;
+        m_dragging = false;
+    }
+    if (m_tab == Tab::Chapters) {
+        if (hit_progress(c.start_x, c.start_y) < 0) return;
+        if (!m_dragging && !c.gesture_claimed && std::abs(c.x-c.start_x)>10) {
+            touch_input_claim_contact();
+            m_dragging = true;
         }
-        list_focus::draw(M5.Display, x, row_y0, row_h, index == m_setting_focus);
-
-        std::string name;
-        std::string value;
-        if (m_tab == Tab::Beauty) beauty_text(index, m_profile, &name, &value);
-        else setting_text(index, m_script_mode, m_script_load_failed,
-                          m_writing_mode, m_profile, &name, &value);
-        int text_y = row_y0 + std::max(1, (row_h - system_font::line_height()) / 2);
-        const int max_name_w = std::max(40, w - STEP_BOX_W * 2 - STEP_BOX_GAP * 2 - VALUE_W
-                                           - list_focus::text_inset() - 20);
-        system_font::draw_left(M5.Display, system_font::ellipsize(name, max_name_w),
-                               x + list_focus::text_inset(), text_y, fg);
-
-        const int beauty_index = m_tab == Tab::Beauty ? beauty_base_index(index) : -1;
-        if (is_navigation_setting(index)) {
-            int max_value_w = std::max(40, w - system_font::measure(name) - 70);
-            value = system_font::ellipsize(value, max_value_w);
-            system_font::draw_right(M5.Display, value.empty() ? ">" : value + "  >", x + w - 12, text_y, fg);
-        } else {
-            int plus_x = x + w - STEP_BOX_W;
-            int value_x = plus_x - STEP_BOX_GAP - VALUE_W;
-            int minus_x = value_x - STEP_BOX_GAP - STEP_BOX_W;
-            int box_y = row_y0 + 6;
-            int box_h = std::max(28, row_h - 12);
-            int control_text_y = box_y + std::max(0, (box_h - system_font::line_height()) / 2);
-            bool toggle = (m_tab == Tab::Settings && (index == 7 || index == 8)) ||
-                          (m_tab == Tab::Beauty &&
-                           (beauty_index <= 1 ||
-                            beauty_index == 4 || beauty_index == 5 || beauty_index == 8));
-            if (toggle) {
-                int toggle_w = plus_x + STEP_BOX_W - minus_x;
-                M5.Display.drawRoundRect(minus_x, box_y, toggle_w, box_h, 4, fg);
-                value = system_font::ellipsize(value, toggle_w - 16);
-                system_font::draw_center(M5.Display, value, minus_x + toggle_w / 2, control_text_y, fg);
-            } else {
-                M5.Display.drawRoundRect(minus_x, box_y, STEP_BOX_W, box_h, 4, fg);
-                M5.Display.drawRoundRect(plus_x, box_y, STEP_BOX_W, box_h, 4, fg);
-                system_font::draw_center(M5.Display, "-", minus_x + STEP_BOX_W / 2, control_text_y, fg);
-                value = system_font::ellipsize(value, VALUE_W - 8);
-                system_font::draw_center(M5.Display, value, value_x + VALUE_W / 2, text_y, fg);
-                system_font::draw_center(M5.Display, "+", plus_x + STEP_BOX_W / 2, control_text_y, fg);
+        if (m_dragging) {
+            const int p = hit_progress(c.x,c.start_y);
+            if (p != m_pending_progress) {
+                m_pending_progress = p;
+                if (!M5.Display.displayBusy()) redraw();
             }
         }
+        return;
     }
+    if (now < m_repeat_at || c.max_move > 22 || M5.Display.displayBusy() ||
+        (c.gesture_claimed && !m_repeat_dir)) return;
+    int dir = 0;
+    int i = hit_setting(c.start_x,c.start_y,&dir);
+    if (i < 0 || !dir || cycles_on_tap(i) || !(m_tab == Tab::Settings ||
+        (m_tab == Tab::More && (i == 1 || i == 2)))) return;
+    if (!m_repeat_dir) touch_input_claim_contact();
+    m_repeat_dir = dir;
+    m_repeat_at = now + 220000;
+    const int old = m_setting_focus;
+    m_setting_focus = i;
+    adjust_setting(dir);
+    if (old == i) redraw_row(i);
+    else redraw();
 }
 
-void ReaderOverlay::draw_beauty(const Geometry &g)
+void ReaderOverlay::redraw_row(int i)
 {
-    draw_settings(g);
+    auto &d = M5.Display;
+    const auto g = geometry();
+    const auto r = setting_row(g,i);
+    d.startWrite();
+    d.setEpdMode(epd_mode_t::epd_fast);
+    d.fillRect(0,r.y+2,g.w,r.h-2,TFT_WHITE);
+    std::string name,value;
+    if (m_tab == Tab::Settings)
+        setting_text(option_id(i),m_script_mode,m_script_load_failed,m_writing_mode,m_profile,&name,&value);
+    else beauty_text(option_id(i),m_profile,&name,&value);
+    draw_row(g,i,name,value);
+    d.display();
+    d.endWrite();
+}
+
+void ReaderOverlay::draw_settings(const Geometry &g)
+{
+    for (int i=0; i<active_setting_count(); ++i) {
+        std::string name,value;
+        setting_text(option_id(i),m_script_mode,m_script_load_failed,m_writing_mode,m_profile,&name,&value);
+        draw_row(g,i,name,value);
+    }
 }
 
 void ReaderOverlay::draw_chapters(const Geometry &g)
@@ -1198,7 +1436,11 @@ void ReaderOverlay::draw_chapters(const Geometry &g)
                              progress_y + 10, TFT_BLACK);
     const int bar_x = g.x + PANEL_PAD + 24;
     const int bar_w = std::max(1, g.w - (PANEL_PAD + 24) * 2);
-    const int bar_y = progress_y + 76;
+    if (count) {
+        label(ui_locale::text(ui_locale::TextId::ReaderTabPrev), PANEL_PAD, progress_y+30,g.w/4,28);
+        label(ui_locale::text(ui_locale::TextId::ReaderTabNext), g.w-PANEL_PAD-g.w/4,progress_y+30,g.w/4,28,2);
+    }
+    const int bar_y = progress_y + 84;
     M5.Display.drawFastHLine(bar_x, bar_y, bar_w, TFT_DARKGRAY);
     M5.Display.drawFastHLine(bar_x, bar_y + 1, bar_w, TFT_DARKGRAY);
     const int filled = bar_w * percent / 100;
@@ -1209,83 +1451,164 @@ void ReaderOverlay::draw_chapters(const Geometry &g)
     M5.Display.fillCircle(knob_x, bar_y, 7, TFT_BLACK);
 }
 
-void ReaderOverlay::draw_ai(const Geometry &g)
+void ReaderOverlay::finish_refresh_picker(bool apply)
+{
+    if (apply) {
+        auto style=reader_style_get(m_profile);
+        style.refresh_mode=refresh_modes[m_refresh_focus];
+        reader_style_set(style,m_profile);
+        reader_style_save(m_profile);
+        m_settings_dirty=true;
+    }
+    m_refresh_focus=-1;
+    redraw();
+}
+
+void ReaderOverlay::draw_refresh_picker(const Geometry &g)
+{
+    const int h=(g.body_h-CHAPTER_INDEX_H)/5;
+    const int px=system_font::pixel_size();
+    const int current=reader_style_get(m_profile).refresh_mode;
+    label(ui_locale::text(ui_locale::TextId::Refresh),0,g.y+CHAPTER_INDEX_H/2,g.w,px,1);
+    for (int i=0;i<5;++i) {
+        int y=g.body_y+CHAPTER_INDEX_H+i*h;
+        M5.Display.drawFastHLine(PANEL_PAD,y,g.w-2*PANEL_PAD,0xBDF7);
+        list_focus::draw(M5.Display,PANEL_PAD,y,h,i==m_refresh_focus);
+        label(reader_style_refresh_mode_name(refresh_modes[i]),PANEL_PAD+22,y+h/2,g.w-120,px);
+        if (refresh_modes[i]==current) M5.Display.fillCircle(g.w-54,y+h/2,7,TFT_BLACK);
+    }
+    label(ui_locale::text(ui_locale::TextId::ReaderFontReturn),0,g.tab_y+g.tab_h/2,g.w,px,1);
+}
+
+void ReaderOverlay::draw_more(const Geometry &g)
 {
     using ui_locale::TextId;
     using ui_locale::text;
+    const TextId groups[] = {TextId::ReaderTabScreen, TextId::ReaderTabTurning, TextId::ReaderTabTranslation};
+    for (int i=0; i<3; ++i) {
+        auto r = setting_row(g,i*2);
+        const int h = std::min(46,g.body_h/18);
+        if (i) M5.Display.drawFastHLine(PANEL_PAD,r.y-h,g.w-2*PANEL_PAD,0xBDF7);
+        label(text(groups[i]),PANEL_PAD,r.y-h/2,g.w-2*PANEL_PAD,26);
+    }
+    for (int i=0;i<4;++i) {
+        std::string name,value;
+        beauty_text(option_id(i),m_profile,&name,&value);
+        draw_row(g,i,name,value);
+    }
     DeepSeekConfig config;
     deepseek_config_load(&config);
-    const auto preferences = reader_translation::load_preferences();
-    const auto *model = reader_translation::selected_model(preferences, config);
-    const std::string model_name = model && ai_text_chat_available(config, *model)
-        ? ai_model_label(config, model->ref) : text(TextId::NotConfigured);
-    const char *labels[] = {text(TextId::AiTranslationModel), text(TextId::AiTranslationLanguage),
-                            text(TextId::AiTranslationDisplay)};
-    const std::string values[] = {model_name, text(reader_translation::language_label(preferences.language)),
-        text(reader_translation::display_mode_label(preferences.display_mode))};
-    const int row_height = 2 * system_font::line_height() + 26;
-    const int x = g.x + PANEL_PAD;
-    const int w = g.w - 2 * PANEL_PAD;
-    for (int row = 0; row < ai_setting_count(); ++row) {
-        const int y = g.body_y + row * row_height;
-        const int left = x + list_focus::text_inset();
-        list_focus::draw(M5.Display, x, y, row_height, row == m_ai_focus);
-        system_font::draw_left(M5.Display, labels[row], left, y + 6);
-        system_font::draw_left(M5.Display, system_font::ellipsize(values[row], w - 48),
-                               left, y + system_font::line_height() + 9);
-        system_font::draw_right(M5.Display, ">", x + w - 8, y + 6);
-        M5.Display.drawFastHLine(x, y + row_height - 1, w, TFT_BLACK);
-    }
-    if (m_ai_save_failed) {
-        system_font::draw_left(M5.Display, text(TextId::ModelSaveFailed),
-                               x, g.body_y + ai_setting_count() * row_height + 10);
+    const auto prefs = reader_translation::load_preferences();
+    const auto *model = reader_translation::selected_model(prefs,config);
+    const std::string model_name = model && ai_text_chat_available(config,*model)
+        ? ai_model_label(config,model->ref) : text(TextId::NotConfigured);
+    draw_row(g,4,text(TextId::AiTranslationModel),m_ai_save_failed ? text(TextId::ModelSaveFailed) : model_name);
+    draw_row(g,5,text(TextId::AiTranslationLanguage),text(reader_translation::language_label(prefs.language)));
+    if (ai_setting_count()==3)
+        draw_row(g,6,text(TextId::AiTranslationDisplay),text(reader_translation::display_mode_label(prefs.display_mode)));
+}
+
+void ReaderOverlay::draw_beauty(const Geometry &g)
+{
+    for (int i=0;i<BEAUTY_COUNT;++i) {
+        std::string name,value;
+        beauty_text(option_id(i),m_profile,&name,&value);
+        draw_row(g,i,name,value);
     }
 }
 
-void ReaderOverlay::draw_tabs(const Geometry &g)
+void ReaderOverlay::draw_row(const Geometry &g,int i,const std::string &name,const std::string &value)
 {
-    const int count = tab_count();
-    const ui_locale::TextId labels[] = {ui_locale::TextId::Settings,
-        ui_locale::TextId::Beauty, ui_locale::TextId::Chapters, ui_locale::TextId::AiReadingTab};
-    M5.Display.drawFastHLine(g.x, g.tab_y, g.w, TFT_BLACK);
-    const int text_y = g.tab_y + std::max(2, (g.tab_h - system_font::line_height()) / 2);
-    const int marker_h = std::min(g.tab_h - 8, std::max(48, system_font::line_height() + 16));
-    for (int i = 0; i < count; ++i) {
-        // Match the existing touch partitions, including their remainder pixels.
-        const int left = g.x + i * g.w / count;
-        const int right = g.x + (i + 1) * g.w / count;
-        if (i) M5.Display.drawFastVLine(left, g.tab_y, g.tab_h, TFT_BLACK);
-        list_focus::draw(M5.Display, left + 10,
-            g.tab_y + (g.tab_h - marker_h) / 2, marker_h, m_tab == tab_at(i));
-        const int text_left = left + 10 + list_focus::text_inset();
-        const int text_right = right - 10;
-        const auto label = system_font::ellipsize(ui_locale::text(labels[static_cast<int>(tab_at(i))]),
-            std::max(1, text_right - text_left));
-        system_font::draw_center(M5.Display, label, (text_left + text_right) / 2,
-            text_y, TFT_BLACK);
+    using namespace ui_icons;
+    auto &d=M5.Display;
+    const auto r=setting_row(g,i);
+    const int id=option_id(i), x=PANEL_PAD, w=g.w-2*x, end=x+w, cy=r.y+r.h/2;
+    const bool layout=m_tab==Tab::Settings;
+    const int px=std::min(system_font::pixel_size(),r.h-18);
+    if ((layout && (i==2 || i==8)) || (m_tab==Tab::Beauty && (i==2 || i==5)))
+        d.drawFastHLine(x,r.y,w,0xBDF7);
+    list_focus::draw(d,x-18,r.y+4,r.h-8,i==m_setting_focus);
+    static constexpr const IconBitmap1bpp *layout_icons[]={
+        &reader_letters,&reader_size,&reader_lines,&reader_letters,&reader_paragraph,
+        &reader_indent,&reader_paragraph,&reader_right,&reader_header,&reader_language};
+    static_assert(sizeof(layout_icons)/sizeof(*layout_icons) == SETTING_COUNT);
+    static constexpr const IconBitmap1bpp *more_icons[]={
+        &sms_refresh,&reader_layers,&reader_clock,&reader_turn,&reader_model,&reader_language,&reader_header};
+    const auto *symbol = layout ? layout_icons[i] : m_tab == Tab::More ? more_icons[i]
+                       : id == Header ? &reader_header : id == Underline ? &reader_underline
+                       : id == UnderlineColor ? &reader_ink : id == UnderlineWidth ? &reader_underline_width
+                       : id == Cover ? &reader_turn
+                       : id == KeyRemap ? &reader_keymap : &reader_picture;
+    draw_icon_1bpp(d,*symbol,x+18,cy);
+    const int left=x+55;
+    if (cycles_on_tap(i)) {
+        const int available = end - left - 20;
+        const int name_w = system_font::measure(name,px);
+        const int value_w = system_font::measure(value,px);
+        const int split = name_w + value_w <= available ? name_w
+            : available * name_w / (name_w + value_w);
+        label(name,left,cy,split,px);
+        label(value,left+split+20,cy,available-split,px,2);
+    } else if (is_navigation_setting(i)) {
+        int space=std::min(w/2,system_font::measure(name,px)+6);
+        label(name,left,cy,space,px);
+        const int value_width = end-36-left-space-8;
+        const bool filename = m_tab == Tab::Beauty && (id == Cover || id == Background);
+        label(filename ? system_font::ellipsize(value,value_width,px) : value,
+              left+space+8,cy,value_width,px,2);
+        draw_icon_1bpp(d,chevron_right,end-12,cy);
+    } else if (!layout && (id==Header || id==Images)) {
+        const auto style=reader_style_get(m_profile);
+        const bool checked=id==Images?style.show_images:style.hide_header;
+        label(name,left,cy,w-150,px);
+        if(checked) d.fillRoundRect(end-72,cy-20,72,40,20,TFT_BLACK);
+        else d.drawRoundRect(end-72,cy-20,72,40,20,TFT_BLACK);
+        d.fillCircle(end-(checked?20:52),cy,14,checked?TFT_WHITE:TFT_BLACK);
+    } else {
+        const int minus=end-2*STEP_BOX_W-2*STEP_BOX_GAP-VALUE_W;
+        label(name,left,cy,minus-left,px);
+        label("-",minus,cy,STEP_BOX_W,40,1);
+        label(value,minus+STEP_BOX_W+STEP_BOX_GAP,cy,VALUE_W,px,1);
+        label("+",end-STEP_BOX_W,cy,STEP_BOX_W,40,1);
     }
+}
+
+void ReaderOverlay::draw_tabs(const Geometry &)
+{
+    using namespace ui_icons;
+    using ui_locale::TextId;
+    using TabItem = bottom_tab_bar::Tab<IconBitmap1bpp>;
+    static constexpr TabItem books[] = {
+        {TextId::ReaderTabContents,&reader_contents},{TextId::ReaderTabLayout,&reader_type},
+        {TextId::ReaderTabAppearance,&reader_appearance},{TextId::ReaderTabMore,&reader_more}};
+    static constexpr TabItem rss[] = {books[1],books[2],books[3]};
+    if (m_chapters_enabled) bottom_tab_bar::draw(books,tab_index());
+    else bottom_tab_bar::draw(rss,tab_index());
 }
 
 void ReaderOverlay::draw()
 {
     if (!m_visible) return;
     Geometry g = geometry();
-    M5.Display.fillRoundRect(g.x, g.y, g.w, g.h, PANEL_RADIUS, TFT_WHITE);
-    if (m_header_style_visible) draw_header_style(g);
+    M5.Display.fillRect(g.x, g.y, g.w, g.h, TFT_WHITE);
+    if (m_refresh_focus >= 0) draw_refresh_picker(g);
+    else if (m_header_style_visible) draw_header_style(g);
     else if (m_fonts_visible) draw_fonts(g);
+    else if (m_key_action_picker >= 0) draw_key_action_picker(g);
+    else if (m_key_remap_visible) draw_key_remap(g);
     else if (m_tab == Tab::Settings) draw_settings(g);
     else if (m_tab == Tab::Beauty) draw_beauty(g);
-    else if (m_tab == Tab::Ai) draw_ai(g);
+    else if (m_tab == Tab::More) draw_more(g);
     else draw_chapters(g);
-    if (!m_header_style_visible && !m_fonts_visible) draw_tabs(g);
-    M5.Display.drawRoundRect(g.x, g.y, g.w, g.h, PANEL_RADIUS, TFT_BLACK);
+    if (m_refresh_focus<0 && !m_header_style_visible && !m_fonts_visible && !m_key_remap_visible) draw_tabs(g);
+    M5.Display.drawFastHLine(g.x, g.y, g.w, TFT_BLACK);
 }
 
 void ReaderOverlay::redraw()
 {
     if (!m_visible) return;
     M5.Display.startWrite();
-    M5.Display.setEpdMode(epd_mode_t::epd_fast);
+    M5.Display.setEpdMode(epd_mode_t::epd_text);
     draw();
     M5.Display.display();
     M5.Display.endWrite();

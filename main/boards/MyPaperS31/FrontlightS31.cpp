@@ -16,11 +16,12 @@ constexpr char NVS_NS[] = "frontlight_s31";
 constexpr auto MODE = LEDC_LOW_SPEED_MODE;
 bool initialized = false;
 bool suspended = false;
+bool enabled = true;
 int level = 0, temperature = 500;
 frontlight_mix::Duty active{};
 
 bool apply(int next_level, int next_temperature) {
-    const auto next = frontlight_mix::mix_continuous(suspended ? 0 : next_level, next_temperature);
+    const auto next = frontlight_mix::mix_continuous(suspended || !enabled ? 0 : next_level, next_temperature);
     auto write = [](ledc_channel_t ch, uint32_t duty) {
         // Immediate PWM only. The combined set_duty_and_update API uses the
         // fade service's per-channel locks in IDF 6.1, even without a fade.
@@ -51,6 +52,7 @@ void save() {
     if (err == ESP_OK) {
         err = nvs_set_u16(h, "brightness", level);
         if (err == ESP_OK) err = nvs_set_u16(h, "cct_fine", temperature);
+        if (err == ESP_OK) err = nvs_set_u8(h, "enabled", enabled ? 1 : 0);
         if (err == ESP_OK) err = nvs_commit(h);
         nvs_close(h);
     }
@@ -108,12 +110,14 @@ void frontlight_init(void) {
         if (nvs_get_u16(h, "brightness", &fine) == ESP_OK && fine <= 1000) restored_level = fine;
         fine = temperature;
         if (nvs_get_u16(h, "cct_fine", &fine) == ESP_OK && fine <= 1000) temperature = fine;
+        uint8_t stored_enabled = 1;
+        if (nvs_get_u8(h, "enabled", &stored_enabled) == ESP_OK) enabled = stored_enabled != 0;
         nvs_close(h);
     }
     initialized = true;
     if (apply(restored_level, temperature)) level = restored_level;
-    ESP_LOGI(TAG, "ready cool=GPIO%d warm=GPIO%d active_high=1 PWM=20000Hz level=%d cct=%d",
-             frontlight_cool, frontlight_warm, level, temperature);
+    ESP_LOGI(TAG, "ready cool=GPIO%d warm=GPIO%d active_high=1 PWM=20000Hz level=%d cct=%d enabled=%d",
+             frontlight_cool, frontlight_warm, level, temperature, enabled ? 1 : 0);
 }
 int frontlight_get_level(void) { return (level + 50) / 100; }
 int frontlight_get_brightness(void) { return level; }
@@ -127,6 +131,16 @@ void frontlight_set_suspended(bool value) {
     suspended = value;
     if (initialized) apply(level, temperature);
     level = saved_level; // A temporary sleep override must never change the setting.
+}
+bool frontlight_get_enabled(void) { return enabled; }
+void frontlight_set_enabled(bool value) {
+    if (enabled == value) return;
+    enabled = value;
+    if (initialized && !apply(level, temperature)) {
+        enabled = !value;
+        return;
+    }
+    save();
 }
 void frontlight_set_level(int value) {
     frontlight_preview_brightness(frontlight_mix::clamp(value) * 100);

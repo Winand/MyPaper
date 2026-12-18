@@ -55,6 +55,27 @@ ICONS = (
     ("cpu", "cpu", 32, 32),
     ("settings", "settings", 32, 32),
     ("tool", "tool", 32, 32),
+    ("reader_contents", "list", 44, 44),
+    ("reader_type", "type", 42, 42),
+    ("reader_appearance", "feather", 42, 42),
+    ("reader_more", "more-horizontal", 42, 42),
+    ("reader_lines", "align-justify", 31, 31),
+    ("reader_letters", "type", 30, 30),
+    ("reader_paragraph", "align-left", 31, 31),
+    ("reader_size", "move", 31, 31),
+    ("reader_right", "align-right", 31, 31),
+    ("reader_turn", "book-open", 31, 31),
+    ("reader_indent", "arrow-right", 31, 31),
+    ("reader_ink", "droplet", 27, 32),
+    ("reader_underline", "underline", 30, 30),
+    ("reader_underline_width", "bold", 30, 30),
+    ("reader_picture", "image", 32, 32),
+    ("reader_clock", "clock", 31, 31),
+    ("reader_language", "globe", 32, 32),
+    ("reader_layers", "layers", 32, 32),
+    ("reader_model", "cpu", 32, 32),
+    ("reader_header", "layout", 32, 32),
+    ("reader_keymap", "command", 32, 32),
     ("tab_keypad", "grid", 42, 42),
     ("tab_contacts", "users", 44, 38),
     ("tab_clock", "clock", 42, 42),
@@ -215,7 +236,11 @@ def build():
             image = rasterize(source_path.with_suffix(".svg"),
                               filled=name in ("charging", "map_marker_background"),
                               preserve_viewbox=source == "wifi")
-        image = image.resize((width, height), Image.Resampling.LANCZOS)
+        if source == "more-horizontal":
+            # Keep the three dots round and centered in the square tab slot.
+            image = ImageOps.pad(image, (width, height), Image.Resampling.LANCZOS, color=255)
+        else:
+            image = image.resize((width, height), Image.Resampling.LANCZOS)
         stride = (width + 7) // 8
         data = bytearray(stride * height)
         for y in range(height):

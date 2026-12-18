@@ -21,6 +21,7 @@
 static const char *TAG = "FRONTLIGHT";
 static int s_brightness = 500;
 static bool s_suspended = false;
+static bool s_power_on = true;
 static int s_enabled = -1;
 static bool s_initialized = false;
 
@@ -116,6 +117,8 @@ void frontlight_init(void)
         s_brightness = clamp_level(stored) * 100;
         uint16_t fine = s_brightness;
         if (nvs_get_u16(handle, "brightness", &fine) == ESP_OK && fine <= 1000) s_brightness = fine;
+        uint8_t power_on = 1;
+        if (nvs_get_u8(handle, "enabled", &power_on) == ESP_OK) s_power_on = power_on != 0;
         nvs_close(handle);
     }
     s_initialized = true;
@@ -135,10 +138,22 @@ void frontlight_save_settings(void) { frontlight_save_brightness(); }
 void frontlight_set_suspended(bool suspended) {
     s_suspended = suspended;
     if (!s_initialized) return;
-    const uint32_t duty = suspended ? 0 : (uint32_t)((s_brightness * 1023 + 1000) / 2000);
+    const uint32_t duty = (suspended || !s_power_on)
+        ? 0 : (uint32_t)((s_brightness * 1023 + 1000) / 2000);
     ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
-    set_enable(!suspended && s_brightness > 0);
+    set_enable(!suspended && s_power_on && s_brightness > 0);
+}
+bool frontlight_get_enabled(void) { return s_power_on; }
+void frontlight_set_enabled(bool enabled) {
+    if (s_power_on == enabled) return;
+    s_power_on = enabled;
+    frontlight_set_suspended(s_suspended);
+    nvs_handle_t handle = 0;
+    if (nvs_open(FRONTLIGHT_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
+        if (nvs_set_u8(handle, "enabled", enabled ? 1 : 0) == ESP_OK) nvs_commit(handle);
+        nvs_close(handle);
+    }
 }
 void frontlight_set_color_temperature(int) {}
 

@@ -168,6 +168,10 @@ struct Builder {
 
         int declared_width = block.image_width;
         int declared_height = block.image_height;
+        if (options.vertical) {
+            std::swap(source.width, source.height);
+            std::swap(declared_width, declared_height);
+        }
         if (options.ignore_tiny_declared_image_size) {
             const bool large_page_image =
                 source.width >= std::max(300, options.content_width / 2) &&
@@ -197,8 +201,8 @@ struct Builder {
         item.content_position = block.content_position;
         item.source_width = source.width;
         item.source_height = source.height;
-        item.declared_width = block.image_width;
-        item.declared_height = block.image_height;
+        item.declared_width = options.vertical ? block.image_height : block.image_width;
+        item.declared_height = options.vertical ? block.image_width : block.image_height;
         fit_image_box(source.width, source.height,
                       preferred_width, preferred_height,
                       options.allow_image_upscale,
@@ -224,34 +228,6 @@ struct Builder {
 };
 
 } // namespace
-
-static void relax_decorative_heading_breaks(std::vector<Block> *blocks)
-{
-    if (!blocks) return;
-
-    bool text_seen_since_boundary = false;
-    for (auto &block : *blocks) {
-        if (block.type == BlockType::PageBreak) {
-            text_seen_since_boundary = false;
-            continue;
-        }
-
-        if (block.type == BlockType::Paragraph) {
-            if (block.heading && block.page_break_before &&
-                !text_seen_since_boundary) {
-                block.page_break_before = false;
-            }
-            if (!block.text.empty()) {
-                text_seen_since_boundary = true;
-            }
-            continue;
-        }
-
-        // Images and horizontal rules before the first text block are treated
-        // as chapter ornaments.  They should not force the following heading
-        // to start on a fresh page by themselves.
-    }
-}
 
 void fit_image_box(int source_width, int source_height,
                    int max_width, int max_height,
@@ -279,77 +255,38 @@ void fit_image_box(int source_width, int source_height,
     if (draw_height) *draw_height = std::max(1, (int)(source_height * fitted_scale));
 }
 
-Pages paginate(const std::vector<Block> &blocks, const Options &options)
+static Pages paginate_impl(const std::vector<Block> &blocks, Options options,
+                           std::vector<Block> *consumed)
 {
-    if (options.vertical) {
-        // The existing builder's width is the line-breaking axis and its
-        // height is the page-advance axis. Transpose those axes for columns;
-        // convert image boxes back to physical screen coordinates afterward.
-        struct ImageResolver {
-            ResolveImageFn callback;
-            void *context;
-        } resolver{options.resolve_image, options.image_context};
-        Options rotated = options;
-        std::swap(rotated.content_width, rotated.content_height);
-        rotated.vertical = false;
-        rotated.image_context = &resolver;
-        rotated.resolve_image = [](void *context, const std::string &resource,
-                                    ImageInfo *info) -> bool {
-            auto *r = static_cast<ImageResolver *>(context);
-            if (!r->callback || !r->callback(r->context, resource, info)) return false;
-            std::swap(info->width, info->height);
-            return true;
-        };
-        std::vector<Block> rotated_blocks;
-        rotated_blocks.reserve(blocks.size() + 8);
-        for (auto block : blocks) {
-            if (block.type == BlockType::Image) {
-                // Keep a picture on one physical page rather than squeezing
-                // it into the narrow strip left by preceding columns.
-                std::swap(block.image_width, block.image_height);
-                block.page_break_before = true;
-                rotated_blocks.push_back(std::move(block));
-                Block break_after;
-                break_after.type = BlockType::PageBreak;
-                rotated_blocks.push_back(std::move(break_after));
-            } else {
-                rotated_blocks.push_back(std::move(block));
-            }
-        }
-        Pages result = paginate(rotated_blocks, rotated);
-        for (auto &page : result) {
-            for (auto &item : page) {
-                item.vertical = true;
-                if (item.type == PageItemType::Image) {
-                    std::swap(item.width, item.height);
-                    std::swap(item.source_width, item.source_height);
-                    std::swap(item.declared_width, item.declared_height);
-                }
-            }
-        }
-        return result;
-    }
-    std::vector<Block> normalized_blocks = blocks;
-    relax_decorative_heading_breaks(&normalized_blocks);
-
+    // For vertical text the wrapping axis is screen height. Transpose only
+    // dimensions, never the chapter text, inline styles or source mappings.
+    if (options.vertical) std::swap(options.content_width, options.content_height);
     Builder builder(options);
     if (options.content_width <= 0 || options.content_height <= 0 ||
         options.line_height <= 0 || !options.layout_paragraph) {
         builder.pages.push_back(Page());
-        return builder.pages;
+        return std::move(builder.pages);
     }
 
+    bool text_seen_since_boundary = false;
     int pending_blank_lines = 0;
     int pending_paragraph_spacing = 0;
-    for (size_t block_index = 0; block_index < normalized_blocks.size(); ++block_index) {
-        const Block &block = normalized_blocks[block_index];
+    for (size_t block_index = 0; block_index < blocks.size(); ++block_index) {
+        const Block &block = blocks[block_index];
         int gap_lines = std::max(pending_blank_lines, block.blank_before);
         int gap_height = std::max(gap_lines * options.line_height,
                                   pending_paragraph_spacing);
 
-        if (block.page_break_before && !builder.page.empty()) builder.finish_page();
+        // Chapter ornaments alone must not force a heading onto a new page.
+        const bool paragraph = block.type == BlockType::Paragraph;
+        const bool decorative_heading = paragraph && block.heading && !text_seen_since_boundary;
+        const bool isolated_image = options.vertical && block.type == BlockType::Image;
+        if ((isolated_image || (block.page_break_before && !decorative_heading)) &&
+            !builder.page.empty()) builder.finish_page();
+        if (paragraph && !block.text.empty()) text_seen_since_boundary = true;
         if (block.type == BlockType::PageBreak) {
             builder.finish_page();
+            text_seen_since_boundary = false;
             pending_blank_lines = block.blank_after;
             pending_paragraph_spacing = 0;
             continue;
@@ -359,6 +296,14 @@ Pages paginate(const std::vector<Block> &blocks, const Options &options)
         } else if (block.type == BlockType::Image) {
             builder.add_space(block.content_position, gap_height);
             builder.add_image(block);
+            if (isolated_image) {
+                // Equivalent to a synthetic page break following the picture.
+                builder.finish_page();
+                text_seen_since_boundary = false;
+                pending_blank_lines = pending_paragraph_spacing = 0;
+                if (consumed) (*consumed)[block_index] = Block{};
+                continue;
+            }
         } else {
             auto alignment = block.alignment;
             if (alignment == ParagraphAlignment::Automatic && (block.heading || block.heading_level > 0))
@@ -380,10 +325,10 @@ Pages paginate(const std::vector<Block> &blocks, const Options &options)
             if (block.heading) {
                 int following_gap = block.blank_after;
                 bool followed_by_text = false;
-                if (block_index + 1 < normalized_blocks.size()) {
+                if (block_index + 1 < blocks.size()) {
                     following_gap = std::max(following_gap,
-                                             normalized_blocks[block_index + 1].blank_before);
-                    followed_by_text = normalized_blocks[block_index + 1].type == BlockType::Paragraph;
+                                             blocks[block_index + 1].blank_before);
+                    followed_by_text = blocks[block_index + 1].type == BlockType::Paragraph;
                 }
                 protected_lines = (int)wrapped.size();
                 if (followed_by_text) {
@@ -432,11 +377,34 @@ Pages paginate(const std::vector<Block> &blocks, const Options &options)
                                   ? options.line_height *
                                         std::max(0, options.paragraph_spacing_percent) / 100
                                   : 0;
+        if (consumed) (*consumed)[block_index] = Block{};
     }
 
     builder.finish_page();
+    if (options.vertical) {
+        for (auto &page : builder.pages) {
+            for (auto &item : page) {
+                item.vertical = true;
+                if (item.type == PageItemType::Image) {
+                    std::swap(item.width, item.height);
+                    std::swap(item.source_width, item.source_height);
+                    std::swap(item.declared_width, item.declared_height);
+                }
+            }
+        }
+    }
     if (builder.pages.empty()) builder.pages.push_back(Page());
-    return builder.pages;
+    return std::move(builder.pages);
+}
+
+Pages paginate(const std::vector<Block> &blocks, const Options &options)
+{
+    return paginate_impl(blocks, options, nullptr);
+}
+
+Pages paginate_owned(std::vector<Block> blocks, const Options &options)
+{
+    return paginate_impl(blocks, options, &blocks);
 }
 
 } // namespace document_layout

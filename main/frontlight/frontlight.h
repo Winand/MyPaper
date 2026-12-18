@@ -19,6 +19,10 @@ void frontlight_preview_brightness(int value);
 void frontlight_save_brightness(void);
 // Temporary power override; preserves user level/CCT and never writes NVS.
 void frontlight_set_suspended(bool suspended);
+// User power switch. Turning it off keeps the brightness level intact, lights
+// off immediately, and restores that level when enabled again. Persisted.
+bool frontlight_get_enabled(void);
+void frontlight_set_enabled(bool enabled);
 
 // Relative CCT blend: 0=warm, 5=neutral, 10=cool. Not calibrated Kelvin.
 // Returns -1 on single-channel boards; setting it there is a no-op.

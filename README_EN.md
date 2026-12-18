@@ -42,10 +42,20 @@ Open a book in Files to start reading. Use the bookshelf or recent books to resu
 - Horizontal text supports automatic hyphenation in English, Russian, German, French, Spanish, Italian, Portuguese, Ukrainian, Polish, Swedish and Finnish. All 11 dictionaries reside in flash. No separate download is needed.
 - EPUB, FB2, MOBI/AZW and DOCX can supply a language tag. Without a supported tag, Latin text defaults to English patterns. Cyrillic text uses Russian or Ukrainian patterns based on the paragraph. Mixed or untagged text can produce incorrect breaks.
 - Select text to copy or translate. The news reader also supports full-article translation with translated-only and stacked bilingual views.
+- The book menu includes Contents, Layout, Appearance and More. Under Appearance, choose a background or cover, customize the header and underline style, shade and width, or use Key remapping to assign page and chapter actions to the touch and volume keys.
+- Drag the progress bar under Contents and release it to select a position. Close the menu to jump there. Vertical pagination releases processed paragraphs as it goes, and Chinese script conversion stores only changes in byte offsets to reduce peak memory use in long chapters.
 - Auto page turning supports intervals of 5–300 seconds. The reader preloads layout, glyphs and images for the next page. Progress and reading time are saved when leaving a book.
 - The bookshelf uses cached 4-bit grayscale covers. It uses `epd_hd` for display, `epd_quality` for the first page opened from the shelf and `epd_text` by default for reading.
 
+## File browser
+
+The card root shows used and total space above a usage bar. Long paths fit on one line by shortening the middle folders. The switch to the left of the sort button reveals hidden files and resets to off each time you open the file browser.
+
+Long-press a regular file to rename or delete it, or choose an image as a reading background or standby wallpaper. System folders such as `.reader` and their contents are browse-only and have no action menu.
+
 ## Standby and controls
+
+Double-tap an empty area of the home screen grid to enter standby. The front light switch in Control Center preserves your brightness setting when you turn the light off. Choose separate standby and shutdown wallpapers under **Settings → Display & brightness**.
 
 Press the power key briefly to sleep or wake the reader. Hold it to shut down. The front light turns off during standby. Swiping down from the top opens [Control Center](docs/CONTROL_CENTER.md) with WLAN and Bluetooth connections, airplane mode, mobile data, screen lock, shutdown, brightness, color temperature, volume, charging status and free PSRAM/SRAM.
 

@@ -35,7 +35,10 @@
 #include <M5Unified.h>
 #include <string>
 #include <vector>
-#include <dirent.h>
+#include "storage/storage_sdcard.h"
+#include "storage/app_paths.h"
+#include "ff.h"
+#include "diskio_sdmmc.h"
 #include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -53,6 +56,7 @@ static bool g_storage_ready = false;
 static bool g_sort_ascending = true;
 static uint16_t gray(int v) { return ((v >> 3) << 11) | ((v >> 2) << 5) | (v >> 3); }
 static int ui_px(int px) { return bookshelf_layout::ui_font_pixels(px,system_font::pixel_size()); }
+static int storage_title_px() { return std::min(38,ui_px(27)); }
 static fl::Content content_layout() {
     static bool valid=false;
     static uint32_t generation=0;
@@ -61,17 +65,16 @@ static fl::Content content_layout() {
     const auto current=system_font::generation();
     const auto locale=ui_locale::generation();
     if(!valid || generation!=current || locale_generation!=locale) {
-        const int title=system_font::line_height(ui_px(34));
         const int path=system_font::line_height(ui_px(20));
         const int name=system_font::line_height(ui_px(23));
         const int detail=system_font::line_height(ui_px(19));
         const int root=system_font::line_height(ui_px(21));
-        const int storage_title=system_font::line_height(ui_px(27));
         int sort_width=std::max(system_font::measure(ui_locale::text(ui_locale::TextId::FileSortAscending),ui_px(19)),
             system_font::measure(ui_locale::text(ui_locale::TextId::FileSortDescending),ui_px(19)));
         sort_width=std::max(111,std::min(260,sort_width+32));
-        cached[0]=fl::content(false,title,path,name,detail,root,storage_title,sort_width);
-        cached[1]=fl::content(true,title,path,name,detail,root,storage_title,sort_width);
+        const int storage_h=system_font::line_height(storage_title_px());
+        cached[0]=fl::content(false,path,name,detail,root,sort_width,storage_h);
+        cached[1]=fl::content(true,path,name,detail,root,sort_width,storage_h);
         generation=current; locale_generation=locale; valid=true;
     }
     return cached[home_view()?1:0];
@@ -119,7 +122,7 @@ static void icon(const uint8_t *mask, int cx, int cy, int size, int ink = 0, int
     }
 }
 
-struct FsEntry { std::string name; bool is_dir; uint64_t size = 0; };
+struct FsEntry { std::string name; bool is_dir; bool system; uint64_t size = 0; };
 static std::string file_detail(const FsEntry &entry) {
     if (entry.is_dir) return ui_locale::text(ui_locale::TextId::FileFolder);
     char value[48];
@@ -142,13 +145,48 @@ static int  g_saved_scroll = 0;
 
 // ─── Filters ──────────────────────────────────────────────────────
 
-static bool skip_name(const char *n) {
-    if (strcmp(n, ".") == 0 || strcmp(n, "..") == 0) return true;
-    if (n[0] == '.') return true;
-    if (strcasecmp(n, "System Volume Information") == 0) return true;
-    return false;
+static bool g_show_hidden = false;
+
+static bool system_root_name(const char *name) {
+    return !strcasecmp(name,"System Volume Information") || !strcasecmp(name,"$RECYCLE.BIN")
+        || !strcasecmp(name,".Spotlight-V100") || !strcasecmp(name,".Trashes")
+        || !strcasecmp(name,".fseventsd");
 }
 
+static bool protected_path(const std::string &path) {
+    const char *data=app_paths::data_dir();
+    const size_t n=strlen(data);
+    if (!strncasecmp(path.c_str(),data,n) && (path.size()==n || path[n]=='/')) return true;
+    const size_t first=path.find('/',1);
+    if (first==std::string::npos) return false;
+    const auto end=path.find('/',first+1);
+    return system_root_name(path.substr(first+1,end-first-1).c_str());
+}
+
+// Query FatFs directly: POSIX dirent/stat lose the hidden and system bits.
+static std::string fat_path(const std::string &path) {
+    const auto *card=storage_sdcard_get_card();
+    if (!card) return {};
+    const auto drive=ff_diskio_get_pdrv_card(card);
+    const std::string mount=storage_sdcard_get_mount_point();
+    if (drive>=FF_VOLUMES || path.compare(0,mount.size(),mount)!=0 ||
+        (path.size()>mount.size() && path[mount.size()]!='/')) return {};
+    return std::to_string(drive)+":"+(path.size()==mount.size()?"/":path.substr(mount.size()));
+}
+
+static bool system_directory(const std::string &path,const std::string &fat) {
+    if (fat.empty() || protected_path(path)) return true;
+    const auto root=fat.find('/');
+    if (root==std::string::npos) return true;
+    FILINFO info{};
+    for (size_t pos=root+1; pos<fat.size();) {
+        const auto end=fat.find('/',pos);
+        if (f_stat(fat.substr(0,end).c_str(),&info)!=FR_OK || (info.fattrib&AM_SYS)) return true;
+        if (end==std::string::npos) break;
+        pos=end+1;
+    }
+    return false;
+}
 
 static bool is_font_file(const char *n) {
     const char *ext = strrchr(n, '.');
@@ -199,8 +237,35 @@ static void draw_status() {
 static void draw_nav() {
     reading_navigation::draw(reading_navigation::Tab::Files);
 }
-static void draw_back() {
-    icon(pico_shelf_icons::chevron_left,58,114,38);
+static void refresh_storage() {
+    g_storage_ready = esp_vfs_fat_info("/sdcard",&g_total_bytes,&g_free_bytes)==ESP_OK && g_total_bytes>0;
+    g_free_bytes=std::min(g_free_bytes,g_total_bytes);
+}
+static void draw_storage(const fl::Content &layout) {
+    const auto bar=layout.usage_bar;
+    const int cy=layout.usage_center;
+    const int title_px=storage_title_px();
+    const std::string title=ui_locale::text(ui_locale::TextId::FileStorage);
+    text(title,bar.x,system_font::centered_y(title,cy,title_px),title_px);
+
+    const uint64_t used=g_storage_ready ? g_total_bytes-g_free_bytes : 0;
+    char capacity[64];
+    if (g_storage_ready)
+        snprintf(capacity,sizeof(capacity),"%.1fGB | %.1fGB",used/1073741824.0,g_total_bytes/1073741824.0);
+    else
+        snprintf(capacity,sizeof(capacity),"%s",ui_locale::text(ui_locale::TextId::FileStorageUnavailable));
+    const int available=bar.w-system_font::measure(title,title_px)-20;
+    static bookshelf_font_fit::Cache cache;
+    const int px=cache.fit(capacity,ui_px(19),available,system_font::generation(),
+        [](const std::string &v,int size){return system_font::measure(v,size);});
+    text(capacity,bar.x+bar.w-system_font::measure(capacity,px),
+         system_font::centered_y(capacity,cy,px),px);
+    if (!g_storage_ready) return;
+
+    // Match the control center sliders, with a white inset around the fill.
+    M5.Display.drawRoundRect(bar.x,bar.y,bar.w,bar.h,8,TFT_BLACK);
+    const int fill=static_cast<int>(double(used)/g_total_bytes*(bar.w-6)+0.5);
+    if (fill>0) M5.Display.fillRoundRect(bar.x+3,bar.y+3,fill,bar.h-6,std::min(fill/2,4),TFT_BLACK);
 }
 static void draw_topbar() {
     draw_status();
@@ -208,31 +273,14 @@ static void draw_topbar() {
         text(ui_locale::text(ui_locale::TextId::Files),36,91,52);
         auto add=fl::transfer_add;
         draw_icon_1bpp(M5.Display, ui_icons::plus, add.x+add.w/2, add.y+add.h/2);
-        const auto layout=content_layout();
-        auto r=layout.storage_card;
-        M5.Display.drawRoundRect(r.x,r.y,r.w,r.h,24,gray(80));
-        M5.Display.drawRoundRect(r.x+1,r.y+1,r.w-2,r.h-2,23,gray(80));
-        char total[32],usage[128];
-        if(g_storage_ready) {
-            snprintf(total,sizeof(total),"%.1f GB",g_total_bytes/1073741824.0);
-            snprintf(usage,sizeof(usage),ui_locale::text(ui_locale::TextId::FileStorageUsage),
-                (g_total_bytes-g_free_bytes)/1073741824.0,g_free_bytes/1073741824.0);
-        } else {
-            snprintf(total,sizeof(total),"%s",ui_locale::text(ui_locale::TextId::FileStorageUnavailable));
-            usage[0]=0;
-        }
-        int px=ui_px(19);
-        int total_width=std::min(240,system_font::measure(total,px));
-        text(fit_text(ui_locale::text(ui_locale::TextId::FileStorage),566-total_width-16,ui_px(27)),58,r.y+16,ui_px(27));
-        std::string total_label=fit_text(total,total_width,px);
-        text(total_label,624-system_font::measure(total_label,px),r.y+16,px);
-        text(fit_text(usage,566,px),58,layout.storage_usage_y,px);
+        draw_storage(content_layout());
     } else {
-        draw_back();
-        std::string name=g_path.substr(g_path.find_last_of('/')+1);
-        center(name,342,107,ui_px(34),470);
         const auto layout=content_layout();
-        text(fit_text(g_path,612,ui_px(20)),36,layout.path_y,ui_px(20));
+        icon(pico_shelf_icons::chevron_left,58,layout.path_center,38);
+        const int px=ui_px(20);
+        auto path=fl::compact_path(g_path,fl::path_width,
+            [px](const std::string &s){ return system_font::measure(s,px); });
+        text(path,fl::path_x,system_font::centered_y(path,layout.path_center,px),px);
         M5.Display.drawFastHLine(36,layout.separator_y,612,gray(96));
         M5.Display.drawFastHLine(36,layout.separator_y+1,612,gray(96));
     }
@@ -248,7 +296,12 @@ static void draw_list() {
         char count[64];
         snprintf(count,sizeof(count),ui_locale::text(ui_locale::TextId::FileRootCount),(unsigned)g_entries.size());
         auto r=layout.sort_button;
-        text(fit_text(count,r.x-36-16,ui_px(21)),36,
+        const auto toggle=layout.hidden_switch();
+        const int x=toggle.x+4, cy=toggle.y+toggle.h/2;
+        if (g_show_hidden) M5.Display.fillRoundRect(x,cy-20,72,40,20,TFT_BLACK);
+        else M5.Display.drawRoundRect(x,cy-20,72,40,20,TFT_BLACK);
+        M5.Display.fillCircle(x+(g_show_hidden?52:20),cy,14,g_show_hidden?TFT_WHITE:TFT_BLACK);
+        text(fit_text(count,toggle.x-36-12,ui_px(21)),36,
             layout.root_y+(layout.root_h-system_font::line_height(ui_px(21)))/2,ui_px(21));
         M5.Display.drawRoundRect(r.x,r.y,r.w,r.h,23,gray(112));
         center(ui_locale::text(g_sort_ascending?ui_locale::TextId::FileSortAscending:ui_locale::TextId::FileSortDescending),
@@ -270,8 +323,10 @@ static void draw_list() {
         std::string label=fit_text(entry.name,home?430:450,ui_px(23));
         if(home && entry.is_dir) text(label,101,system_font::centered_y(label,y+layout.row_h/2,ui_px(23)),ui_px(23));
         else {
-            text(label,101,y+12,ui_px(23));
-            text(file_detail(entry),101,y+18+system_font::line_height(ui_px(23)),ui_px(19));
+            const int name_h=system_font::line_height(ui_px(23));
+            const int first_y=y+(layout.row_h-name_h-system_font::line_height(ui_px(19))-4)/2;
+            text(label,101,first_y,ui_px(23));
+            text(file_detail(entry),101,first_y+name_h+4,ui_px(19));
         }
         icon(pico_shelf_icons::chevron_right,home?624:636,y+layout.row_h/2,22);
         if(!home) {
@@ -288,27 +343,26 @@ static void draw_list() {
 static void load_dir(const std::string &path) {
     g_keyboard_focus = false;
     g_path = path;
+    if (home_view()) refresh_storage();
     g_entries.clear();
     g_focus = 0;
     g_scroll = 0;
 
-    DIR *d = opendir(path.c_str());
-    if (!d) return;
-
-    struct dirent *ent;
-    while ((ent = readdir(d))) {
-        if (skip_name(ent->d_name)) continue;
-        FsEntry e;
-        e.name = ent->d_name;
-        std::string full = path + "/" + ent->d_name;
-        struct stat st;
-        bool stat_ok = stat(full.c_str(), &st) == 0;
-        e.is_dir = stat_ok && S_ISDIR(st.st_mode);
-        e.size = stat_ok && st.st_size > 0 ? (uint64_t)st.st_size : 0;
-        if (!stat_ok || (!e.is_dir && !S_ISREG(st.st_mode))) continue;
-        g_entries.push_back(e);
+    const auto fat=fat_path(path);
+    FF_DIR dir{};
+    if (fat.empty() || f_opendir(&dir,fat.c_str())!=FR_OK) return;
+    const bool protected_parent=system_directory(path,fat);
+    FILINFO item{};
+    while (f_readdir(&dir,&item)==FR_OK && item.fname[0]) {
+        const char *name=item.fname;
+        if (!strcmp(name,".") || !strcmp(name,"..")) continue;
+        const bool system=(item.fattrib&AM_SYS) || (home_view() && system_root_name(name));
+        if (!g_show_hidden && (name[0]=='.' || (item.fattrib&AM_HID) || system)) continue;
+        const bool folder=(item.fattrib&AM_DIR)!=0;
+        g_entries.push_back({name,folder,protected_parent || system ||
+            (home_view() && protected_path(path+"/"+name)),folder?0:uint64_t(item.fsize)});
     }
-    closedir(d);
+    f_closedir(&dir);
 
     // Sort: dirs first, then alphabetically
     std::sort(g_entries.begin(), g_entries.end(), [](auto &a, auto &b) {
@@ -348,7 +402,7 @@ static int hit_row(int ty) {
 }
 
 static bool hit_back(int tx, int ty) {
-    return tx >= 26 && tx < 110 && ty >= 79 && ty < 157;
+    return !home_view() && tx >= 26 && tx < fl::path_x && ty >= 76 && ty < content_layout().separator_y;
 }
 
 // ─── Activity ──────────────────────────────────────────────────────
@@ -394,8 +448,6 @@ public:
     }
     void on_create() override {
         ESP_LOGI(TAG, "create: %s", g_path.c_str());
-        g_storage_ready = esp_vfs_fat_info("/sdcard",&g_total_bytes,&g_free_bytes)==ESP_OK;
-        g_free_bytes=std::min(g_free_bytes,g_total_bytes);
         M5.Display.startWrite();
         M5.Display.setEpdMode(m_initial_hd ? epd_mode_t::epd_hd : epd_mode_t::epd_text);
         M5.Display.fillScreen(TFT_WHITE);
@@ -408,6 +460,7 @@ public:
     void on_show() override {
         // push() invokes on_create() followed by on_show(); do not submit twice.
         if(m_initial_show) { m_initial_show=false; return; }
+        if (home_view()) refresh_storage();
         M5.Display.startWrite();
         M5.Display.setEpdMode(epd_mode_t::epd_text);
         M5.Display.fillScreen(TFT_WHITE);
@@ -499,7 +552,7 @@ public:
         } else if (is_image_file(full.c_str())) {
             extern void launch_image_viewer(const char*);
             launch_image_viewer(full.c_str());
-        } else if (is_font_file(full.c_str())) {
+        } else if (!e.system && is_font_file(full.c_str())) {
             reader_font_set(full.c_str());
             redraw_all();
         } else if (audio_file_formats::is_supported(full.c_str())) {
@@ -529,7 +582,24 @@ public:
         return false;
 #endif
     }
-    int action_count() const { return action_has_background() ? (action_has_standby() ? 5 : 4) : 3; }
+    bool can_modify() const {
+        return g_focus>=0 && g_focus<int(g_entries.size()) && !g_entries[g_focus].system;
+    }
+    bool can_delete() const {
+        return can_modify() && !g_entries[g_focus].is_dir;
+    }
+    // Recheck after the keyboard or confirmation dialog has been open.
+    bool writable_selection(const std::string &path) const {
+        if (!can_modify() || path!=selected_path() || protected_path(path) ||
+            system_directory(g_path,fat_path(g_path))) return false;
+        FILINFO info{};
+        const auto fat=fat_path(path);
+        return !fat.empty() && f_stat(fat.c_str(),&info)==FR_OK &&
+               !(info.fattrib & AM_SYS) && bool(info.fattrib & AM_DIR)==g_entries[g_focus].is_dir;
+    }
+    int action_count() const {
+        return 2 + int(action_has_background()) + int(action_has_standby()) + int(can_delete());
+    }
 
     using SheetRect = fl::Rect;
     SheetRect action_sheet() const { return fl::sheet; }
@@ -571,16 +641,13 @@ public:
             }
             return;
         }
-        const char *normal[]={ui_locale::text(ui_locale::TextId::Rename),
-            ui_locale::text(ui_locale::TextId::Delete),ui_locale::text(ui_locale::TextId::Cancel)};
-        const char *image[]={ui_locale::text(ui_locale::TextId::Rename),
-            ui_locale::text(ui_locale::TextId::Background),
-#if CONFIG_IDF_TARGET_ESP32S31
-            ui_locale::text(ui_locale::TextId::StandbyWallpaper),
-#endif
-            ui_locale::text(ui_locale::TextId::Delete),
-            ui_locale::text(ui_locale::TextId::Cancel)};
-        auto labels=action_has_background()?image:normal;
+        using ui_locale::TextId;
+        TextId labels[5]={TextId::Rename};
+        int next=1;
+        if (action_has_background()) labels[next++]=TextId::Background;
+        if (action_has_standby()) labels[next++]=TextId::StandbyWallpaper;
+        if (can_delete()) labels[next++]=TextId::Delete;
+        labels[next]=TextId::Cancel;
         for(int i=0;i<action_count();++i) {
             auto button=action_button(i);
             bool cancel=i==action_count()-1;
@@ -591,7 +658,7 @@ public:
             }
             if(g_keyboard_focus && i==m_action_choice)
                 M5.Display.drawRoundRect(button.x+3,button.y+3,button.w-6,button.h-6,cancel?23:17,TFT_BLACK);
-            center(labels[i],button.x+button.w/2,button.y+button.h/2,ui_px(cancel?23:25),button.w-40,cancel?224:232);
+            center(ui_locale::text(labels[i]),button.x+button.w/2,button.y+button.h/2,ui_px(cancel?23:25),button.w-40,cancel?224:232);
         }
         center(ui_locale::text(ui_locale::TextId::FileActionsHint),342,900,ui_px(20),590);
     }
@@ -601,7 +668,7 @@ public:
     }
 
     void begin_action_menu() {
-        if (g_focus < 0 || g_focus >= (int)g_entries.size()) return;
+        if (!can_modify()) return;
         m_action_menu = true;
         m_action_choice = 0;
         m_notice.clear();
@@ -626,6 +693,10 @@ public:
         }
         std::string new_path = g_path + "/" + new_name;
         if (new_path == old_path) return;
+        if (!writable_selection(old_path) || protected_path(new_path)) {
+            m_notice = ui_locale::text(ui_locale::TextId::RenameFailed);
+            return;
+        }
         struct stat st = {};
         bool case_only = strcasecmp(old_path.c_str(), new_path.c_str()) == 0;
         if (!case_only && stat(new_path.c_str(), &st) == 0) {
@@ -665,7 +736,7 @@ public:
     }
 
     void begin_rename() {
-        if (g_focus < 0 || g_focus >= (int)g_entries.size()) return;
+        if (!can_modify()) return;
         const std::string old_path = selected_path();
         TextInputOptions options;
         options.title = ui_locale::text(ui_locale::TextId::Rename);
@@ -684,6 +755,7 @@ public:
         bool background_action = action_has_background();
         m_action_menu = false;
         m_action_choice = 0;
+        if (!can_modify()) { redraw_all(); return; }
         if (choice == 0) begin_rename();
         else if (background_action && choice == 1) {
             std::string message;
@@ -698,12 +770,7 @@ public:
             standby_wallpaper_set(selected_path().c_str(), M5.Display.width(), M5.Display.height(), &m_notice);
             redraw_all();
         }
-        else if (choice == (background_action ? (action_has_standby() ? 3 : 2) : 1)) {
-            if (g_focus >= 0 && g_focus < (int)g_entries.size() && g_entries[g_focus].is_dir) {
-                m_notice = ui_locale::text(ui_locale::TextId::FolderDeleteUnsupported);
-                redraw_all();
-            } else begin_delete_confirm();
-        }
+        else if (can_delete() && choice==action_count()-2) begin_delete_confirm();
         else redraw_all();
     }
 
@@ -728,8 +795,7 @@ public:
     }
 
     void begin_delete_confirm() {
-        if (g_focus < 0 || g_focus >= (int)g_entries.size()) return;
-        if (g_entries[g_focus].is_dir) return;
+        if (!can_delete()) return;
         m_confirm_delete = true;
         m_delete_choice = 0;
         redraw_all();
@@ -742,12 +808,11 @@ public:
     }
 
     void confirm_delete() {
-        if (g_focus < 0 || g_focus >= (int)g_entries.size() || g_entries[g_focus].is_dir) {
+        const std::string path=selected_path();
+        if (!can_delete() || !writable_selection(path)) {
             cancel_delete_confirm();
             return;
         }
-
-        std::string path = selected_path();
         int old_focus = g_focus;
         if (unlink(path.c_str()) == 0) {
             reader_background_file_deleted(path.c_str());
@@ -843,6 +908,10 @@ public:
             if(home_view()) {
                 if(fl::transfer_add.contains(event.x,event.y)) {
                     m_transfer_menu=true; m_transfer_choice=0; redraw_all(); return true;
+                }
+                if(content_layout().hidden_switch().contains(event.x,event.y)) {
+                    g_show_hidden=!g_show_hidden;
+                    load_dir(g_path); redraw_all(); return true;
                 }
                 if(content_layout().sort_button.contains(event.x,event.y)) {
                     g_sort_ascending=!g_sort_ascending;
@@ -979,6 +1048,7 @@ void launch_file_browser(const char *start_path) {
 
 void launch_file_browser(const char *start_path, bool initial_hd) {
     g_root = (start_path && start_path[0]) ? start_path : "/sdcard";
+    g_show_hidden = false;
     g_path = g_root;
     load_dir(g_path);
     ActivityManager::instance().push(new FileBrowserActivity(initial_hd));
@@ -986,6 +1056,7 @@ void launch_file_browser(const char *start_path, bool initial_hd) {
 
 void switch_to_reading_files() {
     g_root = "/sdcard";
+    g_show_hidden = false;
     g_path = g_root;
     load_dir(g_path);
     ActivityManager::instance().show_above_root(new FileBrowserActivity(true));

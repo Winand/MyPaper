@@ -1412,6 +1412,7 @@ public:
 
     void loop() override
     {
+        if (_reader_overlay.visible()) _reader_overlay.poll_contact();
         if (_pending_feed_url) {
             _pending_feed_url=false;
             edit_feed(FeedEdit::AddUrl);
@@ -1481,7 +1482,32 @@ public:
 #endif
     }
     void on_standby_resume() override { _auto_page.reset(); }
-    bool on_navigation_key(int direction) override { return on_key(direction < 0 ? APP_KEY_UP : APP_KEY_DOWN); }
+    bool perform_key_action(ReaderKeyAction action) {
+        const bool prev = action == ReaderKeyAction::PreviousPage ||
+                          action == ReaderKeyAction::PreviousChapter;
+        return on_key(prev ? APP_KEY_UP : APP_KEY_DOWN);
+    }
+
+    bool on_navigation_key(int direction) override {
+        const int key = direction < 0 ? APP_KEY_UP : APP_KEY_DOWN;
+        if (_view != View::Article || _reader_overlay.visible() || _confirm_wallpaper_save ||
+            bing_wallpaper_mode() || _selection.active())
+            return on_key(key);
+        const auto action = reader_key_action(ReaderProfile::Rss,
+            direction < 0 ? ReaderKey::VirtualLeft : ReaderKey::VirtualRight, false);
+        if (action == ReaderKeyAction::None) return true;
+        return perform_key_action(action);
+    }
+
+    bool on_volume_key(int delta) override {
+        if (!delta || _view != View::Article || _reader_overlay.visible() ||
+            _confirm_wallpaper_save || bing_wallpaper_mode() || _selection.active())
+            return false;
+        const auto action = reader_key_action(ReaderProfile::Rss,
+            delta > 0 ? ReaderKey::VolumeUp : ReaderKey::VolumeDown, false);
+        if (action == ReaderKeyAction::None) return false;
+        return perform_key_action(action);
+    }
     bool on_cover_home_key() override { return _view == View::Article && on_key(APP_KEY_BACK); }
     bool on_reader_menu_key() override {
         if (_view != View::Article || bing_wallpaper_mode()) return false;
@@ -4138,16 +4164,20 @@ private:
         auto draw_underline = [&](int ux, int uy, int uw, int line_height) {
             ReaderStyle style = reader_style_get(ReaderProfile::Rss);
             if (style.underline_type <= 0 || uw <= 0) return;
-            int underline_y = uy + std::max(1, line_height - 5);
+            const int underline_y = uy + std::max(1, line_height - 5);
+            const int thickness = style.underline_px();
+            const uint16_t color = style.underline_rgb565();
+            auto hline = [&](int hx, int hw) {
+                for (int t = 0; t < thickness; ++t)
+                    gfx.drawFastHLine(hx, underline_y + t, hw, color);
+            };
             if (style.underline_type == 1) {
-                gfx.drawFastHLine(ux, underline_y, uw, TFT_BLACK);
+                hline(ux, uw);
             } else {
                 constexpr int dash = 12;
                 constexpr int gap = 8;
-                for (int dx = 0; dx < uw; dx += dash + gap) {
-                    gfx.drawFastHLine(ux + dx, underline_y,
-                                             std::min(dash, uw - dx), TFT_BLACK);
-                }
+                for (int dx = 0; dx < uw; dx += dash + gap)
+                    hline(ux + dx, std::min(dash, uw - dx));
             }
         };
         const document_layout::Page *page = nullptr;

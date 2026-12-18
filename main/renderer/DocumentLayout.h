@@ -25,6 +25,19 @@ struct Block {
     BlockType type = BlockType::Paragraph;
     std::string text;
     std::vector<script_conversion::Point> source_points;
+    // The paginator interpolates byte positions linearly between offset changes.
+    // Preserve the initial identity range implicitly, including its zero origin
+    // when the first change occurs later in the paragraph.
+    void append_source_offset(size_t display, size_t source) {
+        if (source_points.empty()) {
+            if (display == source) return;
+            if (display) source_points.push_back({0, 0});
+        } else {
+            const auto &last = source_points.back();
+            if (last.source + (display - last.display) == source) return;
+        }
+        source_points.push_back({display, source});
+    }
     std::string resource;
     uint64_t content_position = 0;
     int image_width = 0;
@@ -153,5 +166,8 @@ void fit_image_box(int source_width, int source_height,
                    int *draw_width, int *draw_height, float *scale);
 
 Pages paginate(const std::vector<Block> &blocks, const Options &options);
+
+// Call with std::move when the input can be released paragraph by paragraph.
+Pages paginate_owned(std::vector<Block> blocks, const Options &options);
 
 } // namespace document_layout

@@ -72,7 +72,7 @@ bool pending = false;
 bool shutdown_requested = false;
 uint32_t requested_at = 0, generation = 0;
 constexpr int held_pins[] = {sd_clk, sd_cmd, 20, 21, 22, 23, frontlight_cool, frontlight_warm};
-enum class StandbyImage { None, SystemWallpaper, BookCover, EmbeddedCover };
+enum class StandbyImage { None, SystemWallpaper, ShutdownWallpaper, BookCover, EmbeddedCover };
 
 // Complete the white waveform before drawing or restoring the page. Otherwise
 // the asynchronous panel can merge the two submissions into a single frame.
@@ -282,6 +282,8 @@ StandbyImage prepare_standby_image(const Activity &activity, bool shutting_down,
             return StandbyImage::BookCover;
     }
     reader_book_cover_release();
+    if (shutting_down)
+        return shutdown_wallpaper_prepare(width, height) ? StandbyImage::ShutdownWallpaper : StandbyImage::None;
     return standby_wallpaper_enabled() && standby_wallpaper_prepare(width, height)
         ? StandbyImage::SystemWallpaper : StandbyImage::None;
 }
@@ -978,6 +980,8 @@ bool service() {
             M5.Display.setDither(false);
             if (is_cover)
                 wallpaper_shown = reader_book_cover_draw(M5.Display, M5.Display.width(), M5.Display.height());
+            else if (image == StandbyImage::ShutdownWallpaper)
+                wallpaper_shown = shutdown_wallpaper_draw(M5.Display, M5.Display.width(), M5.Display.height());
             else if (image == StandbyImage::SystemWallpaper)
                 wallpaper_shown = standby_wallpaper_draw(M5.Display, M5.Display.width(), M5.Display.height());
 #if CONFIG_MYPAPER_S31_CELLULAR
@@ -996,6 +1000,7 @@ bool service() {
     }
     reader_book_cover_release();
     standby_wallpaper_release();
+    shutdown_wallpaper_release();
     if (ret == ESP_OK && shutting_down) {
         countdown::reset();
         frontlight_set_suspended(true);

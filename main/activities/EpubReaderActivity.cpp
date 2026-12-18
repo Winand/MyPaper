@@ -388,11 +388,7 @@ public:
             _seen_show = true;
             return;
         }
-        if (_ok) {
-            refresh_text_renderer();
-            repaginate_current_spine();
-        }
-        _overlay.clear_settings_dirty();
+        if (_ok) refresh_reader_layout();
         redraw_all(epd_mode_t::epd_quality);
     }
 
@@ -416,6 +412,7 @@ public:
 
     void loop() override
     {
+        if (_overlay.visible()) _overlay.poll_contact();
         if (_selection.active()) { _selection.poll(); return; }
         const bool allowed = _ok && !_overlay.visible() && !_footnote_popup_visible &&
             !M5.Display.displayBusy() && !_prefetch.pending &&
@@ -434,26 +431,51 @@ public:
             reader_header::refresh(_header_state, [this] { draw_topbar(M5.Display.width()); });
     }
 
-    bool on_navigation_key(int direction) override
+    bool perform_key_action(ReaderKeyAction action)
     {
-        const int key = direction < 0 ? APP_KEY_UP : APP_KEY_DOWN;
-        if (!_ok || _selection.active() || _footnote_popup_visible || _overlay.visible() ||
-            g_epub.toc_count() < 2) {
-            return on_key(key);
+        if (action == ReaderKeyAction::PreviousPage || action == ReaderKeyAction::NextPage) {
+            return on_key(action == ReaderKeyAction::PreviousPage ? APP_KEY_UP : APP_KEY_DOWN);
         }
-
+        _auto_page.reset();
+        if (g_epub.toc_count() < 2)
+            return on_key(action == ReaderKeyAction::PreviousChapter ? APP_KEY_UP : APP_KEY_DOWN);
+        const int step = action == ReaderKeyAction::PreviousChapter ? -1 : 1;
         int current = current_toc();
-        int target = current + (direction < 0 ? -1 : 1);
+        int target = current + step;
         // Parent headings and their first children often share one anchor.
         while (target >= 0 && target < g_epub.toc_count() && current >= 0 &&
                g_epub.toc_item(target).href == g_epub.toc_item(current).href)
-            target += direction < 0 ? -1 : 1;
-        _auto_page.reset();
+            target += step;
         if (target >= 0 && target < g_epub.toc_count() && jump_to_toc(target)) {
             redraw(M5.Display.width(), M5.Display.height());
         }
         // Consume boundary presses so Previous never falls through to Back.
         return true;
+    }
+
+    bool on_navigation_key(int direction) override
+    {
+        const int key = direction < 0 ? APP_KEY_UP : APP_KEY_DOWN;
+        if (!_ok || _selection.active() || _footnote_popup_visible || _overlay.visible()) {
+            return on_key(key);
+        }
+
+        const bool chapters_available = g_epub.toc_count() >= 2;
+        const auto action = reader_key_action(ReaderProfile::Shared,
+            direction < 0 ? ReaderKey::VirtualLeft : ReaderKey::VirtualRight, chapters_available);
+        if (action == ReaderKeyAction::None) return true;
+        return perform_key_action(action);
+    }
+
+    bool on_volume_key(int delta) override
+    {
+        if (!delta || !_ok || _selection.active() || _footnote_popup_visible || _overlay.visible())
+            return false;
+        const bool chapters_available = g_epub.toc_count() >= 2;
+        const auto action = reader_key_action(ReaderProfile::Shared,
+            delta > 0 ? ReaderKey::VolumeUp : ReaderKey::VolumeDown, chapters_available);
+        if (action == ReaderKeyAction::None) return false;
+        return perform_key_action(action);
     }
     bool on_cover_home_key() override { return on_key(APP_KEY_BACK); }
     bool on_reader_menu_key() override {
@@ -709,9 +731,15 @@ private:
         }
 
         if (action == ReaderOverlay::Action::Close) _overlay.commit_pending_seek();
-        bool apply_layout = _overlay.settings_dirty();
         _overlay.close();
-        if (apply_layout && _ok) {
+        if (_ok && _overlay.settings_dirty()) refresh_reader_layout();
+        redraw_all(epd_mode_t::epd_quality);
+    }
+
+    // Returning from a picker and closing the overlay must apply the same modes.
+    void refresh_reader_layout()
+    {
+        if (_overlay.settings_dirty()) {
             if (_script_mode != _overlay.script_mode()) {
                 _footnote_cache.clear();
                 _missing_footnotes.clear();
@@ -719,12 +747,11 @@ private:
             }
             _script_mode = _overlay.script_mode();
             _writing_override = _overlay.writing_mode();
-            refresh_text_renderer();
-            _layout_sig = layout_signature();
-            repaginate_current_spine();
-            _overlay.clear_settings_dirty();
         }
-        redraw_all(epd_mode_t::epd_quality);
+        refresh_text_renderer();
+        _layout_sig = layout_signature();
+        repaginate_current_spine();
+        _overlay.clear_settings_dirty();
     }
 
     using PageItemType = document_layout::PageItemType;
@@ -1218,6 +1245,8 @@ private:
             ESP_LOGW(TAG, "parse spine failed index=%d href=%s", index, spine.href.c_str());
             return false;
         }
+        std::string().swap(xhtml); // Parsed blocks own their text and references.
+        const size_t block_count = blocks.size();
         size_t footnote_ref_count = 0;
         size_t ruby_count = 0;
         size_t inline_sup_count = 0;
@@ -1242,7 +1271,7 @@ private:
                  _spine_index + 1,
                  g_epub.spine_count(),
                  spine.href.c_str(),
-                 (unsigned)blocks.size(),
+                 (unsigned)block_count,
                  _page_count,
                  vertical ? "vertical-rl" : "horizontal-tb",
                  declared_vertical ? 1 : 0,
@@ -1890,6 +1919,9 @@ private:
         if (line_h <= 0) line_h = 48;
 
         std::vector<document_layout::Block> document_blocks;
+        // The source was parsed successfully and the old page position saved.
+        // Do not retain the preceding chapter's page tree through pagination.
+        document_layout::Pages().swap(*out_pages);
         document_blocks.reserve(blocks.size());
         const int64_t prepare_start_us = esp_timer_get_time();
         int64_t convert_us = 0;
@@ -1940,15 +1972,14 @@ private:
                 display_bytes += converted.text.size();
                 ++converted_blocks;
                 output.text = std::move(converted.text);
-                output.source_points = std::move(converted.points);
-                if (!block.source_points.empty()) {
-                    for (auto &point : output.source_points)
-                        point.source = original_offset(point.source);
-                }
+                // The dense per-token map is needed only for the ranges above.
+                // Compose with the parser map before dropping redundant offsets.
+                for (const auto &point : converted.points)
+                    output.append_source_offset(point.display, original_offset(point.source));
             } else {
                 output.text = std::move(block.text);
                 for (const auto &point : block.source_points)
-                    output.source_points.push_back({point.display, point.source});
+                    output.append_source_offset(point.display, point.source);
             }
             output.resource = std::move(block.href);
             output.content_position = content_position;
@@ -1990,6 +2021,7 @@ private:
                              });
             size_t text_bytes = source_text_bytes;
             document_blocks.push_back(std::move(output));
+            block = EpubContentBlock{};
 
             if (is_image) {
                 content_position += 1;
@@ -1998,6 +2030,7 @@ private:
             }
         }
 
+        std::vector<EpubContentBlock>().swap(blocks);
         bool has_vertical_ruby = false;
         if (vertical) {
             for (const auto &block : document_blocks) {
@@ -2059,7 +2092,7 @@ private:
         };
         options.image_context = this;
         const int64_t layout_start_us = esp_timer_get_time();
-        *out_pages = document_layout::paginate(document_blocks, options);
+        *out_pages = document_layout::paginate_owned(std::move(document_blocks), options);
         if (has_vertical_ruby) {
             for (auto &page : *out_pages) {
                 for (auto &item : page) item.vertical_ruby_lane = true;
@@ -2119,6 +2152,8 @@ private:
             ESP_LOGW(TAG, "prefetch parse spine failed index=%d href=%s", index, spine.href.c_str());
             return false;
         }
+        std::string().swap(xhtml); // Parsed blocks own their text and references.
+        const size_t block_count = blocks.size();
         int64_t t_parse = esp_timer_get_time();
 
         if (!paginate_blocks(blocks, out_pages, vertical)) return false;
@@ -2130,7 +2165,7 @@ private:
                  index + 1,
                  g_epub.spine_count(),
                  spine.href.c_str(),
-                 (unsigned)blocks.size(),
+                 (unsigned)block_count,
                  (unsigned)out_pages->size(),
                  (t_read - t0) / 1000,
                  (t_parse - t_read) / 1000,
@@ -2422,7 +2457,7 @@ private:
             prefetch->framebuffer_y = !page.empty() && page.front().vertical
                 ? content_x() + content_width() : content_y();
             prefetch->framebuffer_rotation = M5.Display.getRotation();
-            prefetch->framebuffer_underline = reader_style_get().underline_type;
+            prefetch->framebuffer_underline = reader_style_get().underline_cache_key();
             if (reader_background_enabled()) reader_background_draw(*sprite, w, h);
             prefetch->framebuffer_render_us += esp_timer_get_time() - t0;
             return true;
@@ -2470,7 +2505,7 @@ private:
             !_prefetch.framebuffer_ready || _prefetch.framebuffer == nullptr) return false;
         if (M5.Display.displayBusy() || M5.Display.getPanel()->getDither() ||
             _prefetch.framebuffer_rotation != M5.Display.getRotation() ||
-            _prefetch.framebuffer_underline != reader_style_get().underline_type) return false;
+            _prefetch.framebuffer_underline != reader_style_get().underline_cache_key()) return false;
         const void *buffer = _prefetch.framebuffer->getBuffer();
         if (buffer == nullptr) return false;
         auto *panel = M5.Display.getPanel();
@@ -3075,18 +3110,24 @@ private:
         auto &renderer = reader_text_renderer();
         int line_h = renderer.lineHeight();
         if (line_h <= 0) line_h = 48;
-        const int underline_type = reader_style_get().underline_type;
+        const auto underline_style = reader_style_get();
+        const int underline_type = underline_style.underline_type;
+        const int underline_width = underline_style.underline_px();
+        const uint16_t underline_color = underline_style.underline_rgb565();
         auto draw_underline = [&](int ux, int uy, int uw) {
             if (underline_type <= 0 || uw <= 0) return;
-            int underline_y = uy + std::max(1, line_h - 5);
+            const int underline_y = uy + std::max(1, line_h - 5);
+            auto hline = [&](int hx, int hw) {
+                for (int t = 0; t < underline_width; ++t)
+                    gfx.drawFastHLine(hx, underline_y + t, hw, underline_color);
+            };
             if (underline_type == 1) {
-                gfx.drawFastHLine(ux, underline_y, uw, TFT_BLACK);
+                hline(ux, uw);
             } else {
                 constexpr int dash = 12;
                 constexpr int gap = 8;
-                for (int dx = 0; dx < uw; dx += dash + gap) {
-                    gfx.drawFastHLine(ux + dx, underline_y, std::min(dash, uw - dx), TFT_BLACK);
-                }
+                for (int dx = 0; dx < uw; dx += dash + gap)
+                    hline(ux + dx, std::min(dash, uw - dx));
             }
         };
 

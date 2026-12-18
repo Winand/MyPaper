@@ -24,10 +24,10 @@ struct ReaderOverlayChapters {
 class ReaderOverlay {
 public:
     enum class Tab {
+        Chapters,
         Settings,
         Beauty,
-        Chapters,
-        Ai,
+        More,
     };
 
     enum class Action {
@@ -62,11 +62,13 @@ public:
     void draw();
     // Repaints just the floating panel using the fast waveform.
     void redraw();
+    void poll_contact();
 
 private:
-    static constexpr int SETTING_COUNT = 9;
-    static constexpr int BEAUTY_COUNT = 9;
+    static constexpr int SETTING_COUNT = 10;
+    static constexpr int BEAUTY_COUNT = 8;
     static constexpr int PROGRESS_AREA_H = 118;
+    static constexpr int PROGRESS_TRACK_TOP = 56; // Reserve the label and chapter buttons above.
 
     struct Geometry {
         int x = 0;
@@ -86,6 +88,21 @@ private:
     void activate_ai_setting();
     int ai_setting_count() const { return m_profile == ReaderProfile::Rss ? 3 : 2; }
     void adjust_setting(int delta);
+    int tab_index() const;
+    struct Row { int y, h; };
+    Row setting_row(const Geometry &g, int index) const;
+    int option_id(int index) const;
+    bool cycles_on_tap(int index) const;
+    int m_refresh_focus = -1;
+    void draw_refresh_picker(const Geometry &g);
+    void finish_refresh_picker(bool apply);
+    void draw_more(const Geometry &g);
+    void draw_row(const Geometry &g, int index, const std::string &name, const std::string &value);
+    void redraw_row(int index);
+    uint32_t m_contact_id = 0;
+    int64_t m_repeat_at = 0;
+    int m_repeat_dir = 0;
+    bool m_dragging = false;
     bool is_navigation_setting(int index) const;
     void move_setting_focus(int delta);
     int active_setting_count() const;
@@ -97,7 +114,7 @@ private:
     void rebuild_chapters(int focus, bool reveal);
     int visible_chapter_rows() const;
     void clamp_chapter_scroll();
-    int hit_setting(int x, int y, int *direction, bool *right_margin) const;
+    int hit_setting(int x, int y, int *direction) const;
     int hit_chapter(int y) const;
     int hit_progress(int x, int y) const;
     Action activate_setting();
@@ -106,7 +123,20 @@ private:
     void draw_beauty(const Geometry &g);
     void draw_chapters(const Geometry &g);
     void draw_tabs(const Geometry &g);
-    void draw_ai(const Geometry &g);
+
+    int key_remap_row_height(const Geometry &g) const;
+    int remap_picker_row_height(const Geometry &g, int count) const;
+    void open_key_remap();
+    void return_from_key_remap();
+    void open_key_action_picker(int index);
+    void finish_key_action_picker(bool apply);
+    void draw_key_remap(const Geometry &g);
+    void draw_key_action_picker(const Geometry &g);
+    bool m_key_remap_visible = false;
+    int m_key_remap_focus = 0;
+    int m_key_action_picker = -1;
+    int m_key_action_focus = 0;
+
     int header_style_row_height(const Geometry &g) const;
     void open_header_style();
     void return_from_header_style();
@@ -136,7 +166,6 @@ private:
     int m_setting_focus = 0;
     int m_ai_focus = 0;
     bool m_ai_save_failed = false;
-    bool m_right_margin_focus = false;
     bool m_tree_gutter = false;
     metadata_memory::Vector<int> m_visible_chapters;
     metadata_memory::Vector<uint8_t> m_expanded;

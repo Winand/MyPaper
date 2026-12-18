@@ -573,6 +573,13 @@ bool reader_background_draw(lgfx::LGFXBase &gfx, int width, int height)
     return true;
 }
 
+explicit Settings(const char *shutdown_namespace) {
+    NVS_NAMESPACE = shutdown_namespace;
+    CACHE_PATH = "/sdcard/.reader/shutdown_wallpaper.g4";
+    CACHE_TEMP_PATH = "/sdcard/.reader/shutdown_wallpaper.g4.tmp";
+    require_full_resolution = false;
+}
+
 Settings(bool rss = false, bool standby = false, bool book_cover = false) {
     if (standby) {
         NVS_NAMESPACE = "standby_bg";
@@ -598,6 +605,7 @@ Settings(bool rss = false, bool standby = false, bool book_cover = false) {
 Settings shared_settings;
 Settings rss_settings(true);
 Settings standby_settings(false, true);
+Settings shutdown_settings("shutdown_bg");
 Settings book_cover_settings(false, false, true);
 bool rss_seeded = false;
 void seed_rss_settings()
@@ -636,11 +644,13 @@ void reader_background_file_renamed(const char *old_path, const char *new_path) 
     shared_settings.reader_background_file_renamed(old_path, new_path);
     rss_settings.reader_background_file_renamed(old_path, new_path);
     standby_settings.reader_background_file_renamed(old_path, new_path);
+    shutdown_settings.reader_background_file_renamed(old_path, new_path);
 }
 void reader_background_file_deleted(const char *path) {
     shared_settings.reader_background_file_deleted(path);
     rss_settings.reader_background_file_deleted(path);
     standby_settings.reader_background_file_deleted(path);
+    shutdown_settings.reader_background_file_deleted(path);
 }
 ReaderBackgroundResult reader_background_set(const char *path, int width, int height, std::string *message, ReaderProfile profile) {
     return settings(profile).reader_background_set(path, width, height, message);
@@ -648,6 +658,23 @@ ReaderBackgroundResult reader_background_set(const char *path, int width, int he
 bool reader_background_draw(lgfx::LGFXBase &gfx, int width, int height, ReaderProfile profile) {
     return settings(profile).reader_background_draw(gfx, width, height);
 }
+
+const char* shutdown_wallpaper_path() { return shutdown_settings.reader_background_path(); }
+bool shutdown_wallpaper_clear() { return shutdown_settings.reader_background_clear(); }
+ReaderBackgroundResult shutdown_wallpaper_set(const char* path, int width, int height, std::string* message) {
+    auto result = shutdown_settings.reader_background_set(path, width, height, message);
+    shutdown_settings.release_cache();
+    if (result == ReaderBackgroundResult::Ok && message)
+        *message = ui_locale::text(ui_locale::TextId::ShutdownWallpaperSet);
+    return result;
+}
+bool shutdown_wallpaper_prepare(int width, int height) {
+    return shutdown_settings.reader_background_enabled() && shutdown_settings.ensure_cache(width, height);
+}
+bool shutdown_wallpaper_draw(lgfx::LGFXBase& gfx, int width, int height) {
+    return shutdown_settings.reader_background_draw(gfx, width, height);
+}
+void shutdown_wallpaper_release() { shutdown_settings.release_cache(); }
 
 bool standby_wallpaper_enabled() { return standby_settings.reader_background_enabled(); }
 const char* standby_wallpaper_path() { return standby_settings.reader_background_path(); }

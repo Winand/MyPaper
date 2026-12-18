@@ -1,3 +1,4 @@
+#include <cstddef>
 #include "reader_style.h"
 #include "storage/app_paths.h"
 
@@ -10,7 +11,7 @@
 
 static const char *TAG = "READER_STYLE";
 static const char *NVS_NS = "reader_style";
-static const char *NVS_KEY = "style_v7";
+static const char *NVS_KEY = "style_v9";
 static const char *HEADER_STYLE_KEY = "header_parts";
 static const char *NVS_KEY_V6 = "style_v6";
 static const char *NVS_KEY_V5 = "style_v5";
@@ -96,6 +97,71 @@ static int s_auto_page_seconds[2] = {};
 static bool s_auto_page_loaded[2] = {};
 static ReaderAnimationMode s_page_animation[2] = {};
 static bool s_page_animation_loaded[2] = {};
+static uint8_t s_key_action[2][4] = {
+    {0xFF, 0xFF, 0xFF, 0xFF}, {0xFF, 0xFF, 0xFF, 0xFF}};
+static bool s_key_action_loaded[2] = {};
+
+static const char *key_action_nvs_name(ReaderKey key)
+{
+    switch (key) {
+    case ReaderKey::VirtualLeft: return "turn_left";
+    case ReaderKey::VirtualRight: return "turn_right";
+    case ReaderKey::VolumeUp: return "vol_up";
+    case ReaderKey::VolumeDown: return "vol_down";
+    default: return nullptr;
+    }
+}
+
+static bool is_volume_key(ReaderKey key)
+{
+    return key == ReaderKey::VolumeUp || key == ReaderKey::VolumeDown;
+}
+
+static void ensure_key_actions(int index)
+{
+    if (s_key_action_loaded[index]) return;
+    s_key_action_loaded[index] = true;
+    nvs_handle_t h;
+    if (nvs_open(index ? "rss_reader" : NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        for (uint8_t i = 0; i < static_cast<uint8_t>(ReaderKey::VolumeDown) + 1; ++i) {
+            const char *name = key_action_nvs_name(static_cast<ReaderKey>(i));
+            uint8_t value = 0xFF;
+            if (!name || nvs_get_u8(h, name, &value) != ESP_OK || value > 4) value = 0xFF;
+            s_key_action[index][i] = value;
+        }
+        nvs_close(h);
+    }
+}
+
+ReaderKeyAction reader_key_action(ReaderProfile profile, ReaderKey key, bool chapters_available)
+{
+    const int index = profile == ReaderProfile::Rss ? 1 : 0;
+    ensure_key_actions(index);
+    const uint8_t saved = s_key_action[index][static_cast<uint8_t>(key)];
+    if (saved <= 4) return static_cast<ReaderKeyAction>(saved);
+    if (is_volume_key(key)) return ReaderKeyAction::None;
+    const bool right = key == ReaderKey::VirtualRight;
+    if (chapters_available)
+        return right ? ReaderKeyAction::NextChapter : ReaderKeyAction::PreviousChapter;
+    return right ? ReaderKeyAction::NextPage : ReaderKeyAction::PreviousPage;
+}
+
+bool reader_key_action_set(ReaderProfile profile, ReaderKey key, ReaderKeyAction action)
+{
+    if (static_cast<uint8_t>(action) > 4) return false;
+    if (static_cast<uint8_t>(key) > static_cast<uint8_t>(ReaderKey::VolumeDown)) return false;
+    const int index = profile == ReaderProfile::Rss ? 1 : 0;
+    ensure_key_actions(index);
+    nvs_handle_t h;
+    if (nvs_open(index ? "rss_reader" : NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    const char *name = key_action_nvs_name(key);
+    esp_err_t err = nvs_set_u8(h, name, static_cast<uint8_t>(action));
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK) return false;
+    s_key_action[index][static_cast<uint8_t>(key)] = static_cast<uint8_t>(action);
+    return true;
+}
 
 ReaderAnimationMode reader_page_animation_mode(ReaderProfile profile)
 {
@@ -168,6 +234,30 @@ bool reader_auto_page_set_seconds(int seconds, ReaderProfile profile)
     return true;
 }
 
+// v8 ends immediately before the appended underline width field, and v7 ends
+// before the color field. Never overwrite an older preference until its
+// complete prefix has been loaded and checked.
+static bool load_recent_style(nvs_handle_t h, ReaderStyle &out, bool *migrated = nullptr)
+{
+    size_t len = sizeof(out);
+    if (nvs_get_blob(h, NVS_KEY, &out, &len) == ESP_OK && len == sizeof(out)) return true;
+    constexpr size_t v8_size = offsetof(ReaderStyle, underline_width);
+    static_assert(v8_size == 15 * sizeof(int));
+    out = ReaderStyle{};
+    len = v8_size;
+    if (nvs_get_blob(h, "style_v8", &out, &len) == ESP_OK && len == v8_size) {
+        if (migrated) *migrated = true;
+        return true;
+    }
+    constexpr size_t old_size = offsetof(ReaderStyle, underline_color);
+    static_assert(old_size == 14 * sizeof(int));
+    out = ReaderStyle{};
+    len = old_size;
+    if (nvs_get_blob(h, "style_v7", &out, &len) != ESP_OK || len != old_size) return false;
+    if (migrated) *migrated = true;
+    return true;
+}
+
 static void ensure_rss_style()
 {
     if (s_rss_initialized) return;
@@ -176,8 +266,7 @@ static void ensure_rss_style()
     nvs_handle_t h;
     if (nvs_open("rss_reader", NVS_READONLY, &h) == ESP_OK) {
         ReaderStyle saved;
-        size_t len = sizeof(saved);
-        if (nvs_get_blob(h, "style_v7", &saved, &len) == ESP_OK && len == sizeof(saved)) {
+        if (load_recent_style(h, saved)) {
             s_rss_style = reader_style_clamp(saved);
             nvs_close(h);
             return;
@@ -217,6 +306,8 @@ static bool load_style_from_sd(ReaderStyle *out)
             has_legacy_paragraph_spacing = true;
         }
         else if (strcmp(key, "full_refresh_pages") == 0) style.full_refresh_pages = val;
+        else if (strcmp(key, "underline_color") == 0) style.underline_color = val;
+        else if (strcmp(key, "underline_width") == 0) style.underline_width = val;
         else if (strcmp(key, "underline_type") == 0) style.underline_type = val;
         else if (strcmp(key, "hide_header") == 0) style.hide_header = val;
     }
@@ -238,9 +329,7 @@ static bool load_style_from_nvs(ReaderStyle *out, bool *migrated)
 
     ReaderStyle style = {};
     size_t len = sizeof(style);
-    bool loaded = false;
-    err = nvs_get_blob(h, NVS_KEY, &style, &len);
-    loaded = err == ESP_OK && len == sizeof(style);
+    bool loaded = load_recent_style(h, style, migrated);
     if (!loaded) {
         ReaderStyleV6 legacy_v6 = {};
         len = sizeof(legacy_v6);
@@ -387,6 +476,8 @@ ReaderStyle reader_style_clamp(ReaderStyle style)
     style.first_line_indent = std::min(4, std::max(0, style.first_line_indent));
     style.paragraph_spacing = std::min(20, std::max(0, style.paragraph_spacing));
     style.full_refresh_pages = std::min(60, std::max(1, style.full_refresh_pages));
+    style.underline_color = std::clamp(style.underline_color, 0, 2);
+    style.underline_width = std::clamp(style.underline_width, 1, 3);
     style.underline_type = std::min(2, std::max(0, style.underline_type));
     style.hide_header = style.hide_header ? 1 : 0;
     return style;
@@ -470,7 +561,7 @@ void reader_style_init()
                  s_style.margin_bottom,
                  reader_style_refresh_mode_name(s_style.refresh_mode));
         if (migrated) {
-            ESP_LOGI(TAG, "migrating reader style to v7");
+            ESP_LOGI(TAG, "migrating reader style to v9");
             reader_style_save();
         }
     } else if (load_style_from_sd(&s_style)) {

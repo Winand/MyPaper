@@ -19,6 +19,15 @@ struct ReaderStyle {
     int underline_type = 0;         // 0=None, 1=Solid, 2=Dashed.
     int hide_header = 0;            // RSS header and compatibility with older local reader profiles.
     int letter_spacing = 0;         // Extra pixels between adjacent characters.
+    int underline_color = 0;        // 0=black, 1=dark gray, 2=light gray (DU4 levels 0, 5, 10).
+    int underline_width = 1;        // 1..3 pixels.
+    uint16_t underline_rgb565() const {
+        return underline_color == 2 ? 0xAD55 : underline_color == 1 ? 0x52AA : 0;
+    }
+    int underline_px() const { return underline_width < 1 ? 1 : underline_width > 3 ? 3 : underline_width; }
+    int underline_cache_key() const {
+        return underline_type ? underline_type + 3 * underline_color + 9 * (underline_px() - 1) : 0;
+    }
 };
 
 void reader_style_init();
@@ -41,11 +50,11 @@ struct ReaderHeaderStyle {
     constexpr void toggle(ReaderHeaderPart part) { mask ^= static_cast<uint8_t>(part); }
 };
 
-// Local books share this preference. RSS keeps its own style_v7 setting.
+// Local books share this preference. RSS keeps its own style_v9 setting.
 ReaderHeaderStyle reader_header_style_get();
 bool reader_header_style_save(ReaderHeaderStyle style);
 
-// Separate NVS key preserves the existing style_v7 blob and RSS profile.
+// Separate NVS key preserves the existing style_v9 blob and RSS profile.
 constexpr int READER_AUTO_PAGE_MAX_SECONDS = 300;
 constexpr int reader_auto_page_clamp_seconds(int seconds)
 {
@@ -56,6 +65,26 @@ int reader_auto_page_seconds(ReaderProfile profile = ReaderProfile::Shared);
 bool reader_auto_page_set_seconds(int seconds, ReaderProfile profile = ReaderProfile::Shared);
 bool reader_page_animation_enabled(ReaderProfile profile = ReaderProfile::Shared);
 bool reader_page_animation_set_enabled(bool enabled, ReaderProfile profile = ReaderProfile::Shared);
+
+// Remappable keys and actions in the reading page.
+enum class ReaderKey : uint8_t {
+    VirtualLeft = 0,
+    VirtualRight = 1,
+    VolumeUp = 2,
+    VolumeDown = 3,
+};
+enum class ReaderKeyAction : uint8_t {
+    PreviousPage = 0,
+    NextPage = 1,
+    PreviousChapter = 2,
+    NextChapter = 3,
+    None = 4, // Virtual keys: disabled in the reading page. Volume keys: global volume.
+};
+// Returns the user's override, or the historical default: previous/next
+// chapter when chapters are available, otherwise previous/next page. Volume
+// keys default to None (global volume control).
+ReaderKeyAction reader_key_action(ReaderProfile profile, ReaderKey key, bool chapters_available);
+bool reader_key_action_set(ReaderProfile profile, ReaderKey key, ReaderKeyAction action);
 // NVS-compatible values: old boolean 1 becomes Fast.
 enum class ReaderAnimationMode : unsigned char { Off=0, Fast=1, Slow=2 };
 ReaderAnimationMode reader_page_animation_mode(ReaderProfile profile = ReaderProfile::Shared);
