@@ -8,7 +8,7 @@ out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)
 
 def function(signature):
     s = (root/'main/audio/audio_radio_s31.cpp').read_text(encoding='utf-8')
-    start = s.index(signature); end = s.index('{', start)+1; depth=1
+    start = s.index(signature); end = s.index('{', start + len(signature.rstrip('{')))+1; depth=1
     while depth:
         depth += (s[end]=='{')-(s[end]=='}'); end+=1
     return s[start:end]
@@ -17,6 +17,9 @@ port = (root/'main/boards/MyPaperS31/UsbAudioPort.cpp').read_text(encoding='utf-
 port = re.sub(r'^#include ["<].*[">]\n', '', port, flags=re.M)
 program = r'''
 #include <atomic>
+#include <algorithm>
+#include <string>
+#include <iterator>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -54,7 +57,7 @@ namespace routing {
 constexpr int AUDIO_OUTPUT_SPEAKER=0,AUDIO_OUTPUT_USB=1,AUDIO_OUTPUT_AUTO=2;
 constexpr int AUDIO_PLAYBACK_PLAYING=1;
 std::atomic<bool> s_force_speaker{false},s_active_usb{false},s_bt_ready{true},s_pause{false};
-constexpr int BLUETOOTH_AUDIO_RECEIVE=1,BLUETOOTH_AUDIO_TRANSMIT=2;
+constexpr int BLUETOOTH_AUDIO_RECEIVE=1,BLUETOOTH_AUDIO_TRANSMIT=2,BLUETOOTH_KEYBOARD_MIC=5;
 std::atomic<int> s_bt_mode{0};
 std::atomic<bool> s_bt_connected{false},s_tx_pending{false};
 bool force_speaker_output(){return s_force_speaker.load();}
@@ -297,7 +300,149 @@ void test(){
     puts("BT TX passive clock, reconnect, speaker handoff, retry and pause preservation PASS");
 }
 }
+namespace inquiry {
+constexpr int ESP_ERR_TIMEOUT=-8, ESP_ERR_NOT_FINISHED=-9, UART_NUM_1=1;
+struct bluetooth_audio_probe_t { char version[64]; };
+struct BtScanReply { size_t bytes=0; bool started=false; };
+enum class BtLinkEvent { None, Connected, Disconnected };
+constexpr std::string_view reconnect_name_prefix="RECONNECT DEVICE NAME";
+constexpr std::string_view connected_name_prefix="CONNECTED DEVICE NAME";
+std::atomic<bool> s_bt_connected{false},s_call_audio_requested{false};
+std::mutex s_bt_devices_mutex;
+char s_bt_line[160]{},s_bt_pending_name[64]{},s_bt_peer_name[64]{},s_bt_name[64]{};
+size_t s_bt_line_size=0;
+bool s_bt_line_overflow=false;
+int64_t now=0;
+std::string incoming;
+int64_t esp_timer_get_time(){return now;}
+int uart_read_bytes(int,uint8_t *dst,size_t capacity,int){
+    now+=20000;
+    const auto n=std::min(capacity,incoming.size());
+    memcpy(dst,incoming.data(),n);incoming.erase(0,n);return int(n);
+}
+constexpr int BLUETOOTH_AUDIO_TRANSMIT=2;
+std::atomic<int> s_bt_mode{2},s_bt_link_revision{0};
+struct bluetooth_audio_device_t{char address[13];char name[64];};
+bluetooth_audio_device_t s_bt_devices[1]={{"001122334455","Scan Headset"}};
+size_t s_bt_device_count=1;
+size_t bluetooth_audio_recent(bluetooth_audio_device_t *out,size_t){
+    out[0]={"ABCDEF123456","Known Headset"};return 1;
+}
+'''+function('bool valid_bt_address(')+'\n'+function('std::string_view peer_address(')+'\n'+function('void publish_bt_link(bool connected, std::string_view reported_name = {})')+r'''
+'''+function('std::string_view reported_peer_name(')+'\n'+function('BtLinkEvent bt_link_event(')+r'''
+bool observe_bt_line(std::string_view line){
+    const auto link=bt_link_event(line);
+    if(link!=BtLinkEvent::None)publish_bt_link(link==BtLinkEvent::Connected,reported_peer_name(line));
+    return line.starts_with("AT+BT:");
+}
+'''+function('esp_err_t read_bt_events(const char *expected, uint32_t timeout_ms, bool interrupt_for_call = false,')+r'''
+void test(){
+    auto run=[](const char* suffix){
+        now=0;s_bt_connected=false;
+        incoming=std::string("INQUIRING START\r\n")+suffix;
+        BtScanReply scan;
+        auto result=read_bt_events("INQ COMPLETE",20000,true,&scan);
+        assert(scan.started);return result;
+    };
+    assert(run("INQ COMPLETE\r\n")==ESP_OK && !s_bt_connected);
+    assert(run("RECONNECT DEVICE NAME: Pods\r\n")==ESP_ERR_TIMEOUT && !s_bt_connected);
+    assert(run("CONNECT SUCCESS\r\n")==ESP_OK && s_bt_connected && now<100000);
+    assert(run("CONNECT SUCCESS\r\nDISCONNECT\r\n")==ESP_ERR_TIMEOUT && !s_bt_connected);
+    assert(run("CONNECTED: ab:cd:ef:12:34:56\r\n")==ESP_OK && !strcmp(s_bt_peer_name,"Known Headset"));
+    assert(run("A2DP CONNECTED: 001122334455\r\n")==ESP_OK && !strcmp(s_bt_peer_name,"Scan Headset"));
+    assert(run("RECONNECT DEVICE NAME: Pods\r\nCONNECT SUCCESS\r\n")==ESP_OK && !strcmp(s_bt_peer_name,"Pods"));
+    assert(run("CONNECT SUCCESS: New Headset\r\n")==ESP_OK && !strcmp(s_bt_peer_name,"New Headset"));
+    assert(run("CONNECT SUCCESS\r\n")==ESP_OK && !s_bt_peer_name[0]);
+    puts("BT peer names from scan, address, reconnect and unnamed link PASS");
+    puts("BH1098G scan completion, pending reconnect and link during scan PASS");
+}
+}
+namespace bt_rename {
+constexpr int BLUETOOTH_AUDIO_LOCAL=1,BLUETOOTH_AUDIO_RECEIVE=3,UART_NUM_1=1,BT_BOOT_SETTLE_MS=1200;
+constexpr int ESP_ERR_TIMEOUT=-8,ESP_ERR_NOT_FINISHED=-9,ESP_ERR_INVALID_RESPONSE=-10;
+using inquiry::s_bt_name;
+using inquiry::bluetooth_audio_probe_t;
+std::mutex s_backend_mutex,s_bt_devices_mutex,s_pa_mutex;
+std::atomic<int> s_bt_mode{2},s_bt_alert_restore{1};
+std::atomic<bool> s_initialized{false},s_bt_running{false},s_call_audio{false},s_call_audio_requested{false},s_bt_switching{false};
+bool s_uart_installed=true,s_bt_line_overflow=false,mismatch=false,fail_restore=false,pa=false;
+int s_bt_line_size=0,writes=0,restored=0;
+std::string version="V1.09",device="Old";
+bool wifi_setting_airplane_mode(){return false;}
+bool restore_speaker_locked(){pa=false;return true;}
+bool pa_set(bool on){pa=on;return true;}
+void publish_bt_link(bool){}
+void uart_flush_input(int){}
+void sink_deinit(){}
+int request_bt_mode(int mode,bool){restored=mode;return fail_restore?ESP_FAIL:ESP_OK;}
+bool uart_send(const char* cmd){
+    std::string line(cmd);
+    if(line.starts_with("AT+SLBN=")){
+        assert(!pa && line.ends_with("\r\n"));++writes;
+        if(!mismatch)device=line.substr(8,line.size()-10);
+    }
+    return true;
+}
+int read_bt_events(const char*,int,bool,void* =nullptr,bluetooth_audio_probe_t *report=nullptr){
+    if(report)strcpy(report->version,version.c_str());
+    else strcpy(s_bt_name,device.c_str());
+    return ESP_OK;
+}
+'''+function('void bluetooth_audio_get_name(')+'\n'+function('bool bluetooth_audio_valid_name(')+'\n'+function('static bool bt_can_rename(')+'\n'+function('esp_err_t bluetooth_audio_set_name(')+r'''
+void test(){
+    assert(!bluetooth_audio_valid_name("") && !bluetooth_audio_valid_name("a\r\nAT"));
+    assert(!bluetooth_audio_valid_name(std::string(64,'b').c_str()));
+    assert(!bt_can_rename("V1.03") && !bt_can_rename("V1.09test") && bt_can_rename("V1.09"));
+    version="V1.03";
+    assert(bluetooth_audio_set_name("New")==ESP_ERR_NOT_SUPPORTED && !writes && !s_bt_switching);
+    version="V1.09";
+    for(int mode : {2,3,5}){
+        s_bt_mode=mode;pa=mode==3;device="Old";writes=restored=0;
+        assert(bluetooth_audio_set_name("Old")==ESP_OK && !writes && !restored);
+        assert(bluetooth_audio_set_name("New")==ESP_OK && writes==1 && restored==mode && pa==(mode==3));
+        assert(!s_bt_switching && !strcmp(s_bt_name,"New"));
+    }
+    mismatch=true;restored=0;
+    assert(bluetooth_audio_set_name("Test")==ESP_ERR_INVALID_RESPONSE && restored==5);
+    fail_restore=true;
+    assert(bluetooth_audio_set_name("Test")==ESP_ERR_NOT_FINISHED && s_bt_mode==1 && !s_bt_switching);
+    puts("BH1098G rename, version gate, readback and mode restore PASS");
+}
+}
+namespace bt_device {
+using bluetooth_audio_mode_t=int;
+constexpr int BLUETOOTH_AUDIO_LOCAL=1,BLUETOOTH_AUDIO_TRANSMIT=2,BLUETOOTH_AUDIO_RECEIVE=3,BLUETOOTH_KEYBOARD_MIC=5;
+std::atomic<int> s_bt_mode{1};
+std::mutex s_backend_mutex;
+std::atomic<bool> s_call_audio{false},s_call_audio_requested{false},s_bt_connected{false};
+bool s_uart_installed=true;
+bool wifi_setting_airplane_mode(){return false;}
+int64_t esp_timer_get_time(){return 0;}
+std::string tx,expected;
+bool uart_send(const char *cmd){tx+=cmd;return true;}
+bool uart_log_reply(int){return true;}
+int read_bt_events(const char* reply,int,bool=false){expected=reply?reply:"";return ESP_OK;}
+void publish_bt_link(bool on){s_bt_connected=on;}
+'''+function('esp_err_t request_bt_mode(bluetooth_audio_mode_t mode, bool interrupt_for_call = false)')+'\n'+function('esp_err_t bluetooth_send_shortcut(')+r'''
+void test(){
+    assert(request_bt_mode(4)==ESP_ERR_INVALID_ARG && tx.empty());
+    assert(request_bt_mode(5)==ESP_OK && tx=="AT+MODE=5\r\n" && expected=="SET MODE 5");
+    tx.clear();
+    assert(bluetooth_send_shortcut("LEFT")==ESP_ERR_INVALID_STATE && tx.empty());
+    s_bt_mode=5;
+    assert(bluetooth_send_shortcut("LEFT\r")==ESP_ERR_INVALID_ARG && tx.empty());
+    assert(bluetooth_send_shortcut("LEFT")==ESP_OK && tx=="AT+SHORTCUT=LEFT\r" && expected=="AT+SHORTCUT=OK");
+    tx.clear();
+    assert(request_bt_mode(2)==ESP_OK && tx=="AT+TX=1\r\nAT+MODE=2\r\n");
+    tx.clear();
+    assert(request_bt_mode(3)==ESP_OK && tx=="AT+RX=1\r\nAT+MODE=3\r\n");
+    puts("BH1098G keyboard/mic, shortcut validation and audio mode commands PASS");
+}
+}
 int main(){
+    bt_rename::test();
+    inquiry::test();
+    bt_device::test();
     speaker_return::test();
     tx::test();
     // Real boot entry must recover retained OTG before any Host owner starts.

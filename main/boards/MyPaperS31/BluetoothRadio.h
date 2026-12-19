@@ -15,6 +15,7 @@ typedef enum {
     BLUETOOTH_AUDIO_LOCAL = 1,
     BLUETOOTH_AUDIO_TRANSMIT,
     BLUETOOTH_AUDIO_RECEIVE,
+    BLUETOOTH_KEYBOARD_MIC = 5,
 } bluetooth_audio_mode_t;
 
 typedef struct {
@@ -27,15 +28,19 @@ bool bluetooth_radio_is_enabled(void);
 esp_err_t bluetooth_radio_set_enabled(bool enabled);
 bluetooth_audio_mode_t bluetooth_audio_mode(void);
 esp_err_t bluetooth_audio_set_mode(bluetooth_audio_mode_t mode);
-esp_err_t bluetooth_audio_scan(void);
+esp_err_t bluetooth_audio_scan(bool disconnect_first);
 uint32_t bluetooth_audio_scan_revision(void);
 esp_err_t bluetooth_audio_connect(const char *address);
+size_t bluetooth_audio_recent(bluetooth_audio_device_t *devices, size_t capacity);
+esp_err_t bluetooth_send_shortcut(const char *key);
 size_t bluetooth_audio_devices(bluetooth_audio_device_t *devices, size_t capacity);
 bool bluetooth_audio_connected(void);
 bool bluetooth_audio_headphones_connected(void);
 uint32_t bluetooth_audio_link_revision(void);
 bool bluetooth_audio_get_peer_name(char *name, size_t capacity);
 void bluetooth_audio_get_name(char *name, size_t capacity);
+bool bluetooth_audio_valid_name(const char *name);
+esp_err_t bluetooth_audio_set_name(const char *name);
 void bluetooth_audio_service(void);
 
 typedef struct {
