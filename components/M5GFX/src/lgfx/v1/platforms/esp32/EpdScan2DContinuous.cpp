@@ -314,16 +314,16 @@ namespace lgfx
         return false;
       }
 
-      size_t internal_alignment = 0;
-      size_t external_alignment = 0;
-      if ((err = gdma_get_alignment_constraints(state->dma_channel,
-                                                 &internal_alignment,
-                                                 &external_alignment)) != ESP_OK) {
+      gdma_channel_alignment_info_t align_info = {};
+      if ((err = gdma_get_channel_alignment_constraints(state->dma_channel,
+                                                        &align_info)) != ESP_OK) {
         ESP_LOGE(TAG, "gdma alignment query failed: %s", esp_err_to_name(err));
         return false;
       }
       state->dma_alignment = std::max<size_t>(64,
-          std::max(internal_alignment, external_alignment));
+          std::max({align_info.int_mem_alignment,
+                    align_info.ext_enc_mem_alignment,
+                    align_info.ext_no_enc_mem_alignment}));
       const size_t node_count = esp_dma_calculate_node_count(
           state->frame_bytes, state->dma_alignment, DMA_NODE_MAX_BYTES);
       state->dma_node_count = node_count;
@@ -513,7 +513,7 @@ namespace lgfx
               ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED, &source_hz) != ESP_OK) return false;
       PERIPH_RCC_ATOMIC() {
         lcd_ll_enable_clock(state->lcd_hal.dev, true);
-        lcd_ll_select_clk_src(state->lcd_hal.dev, LCD_CLK_SRC_PLL160M);
+        lcd_ll_select_clk_src(0, LCD_CLK_SRC_PLL160M);
       }
       hal_utils_clk_div_t divider = {};
       state->pixel_clock_hz = lcd_hal_cal_pclk_freq(&state->lcd_hal,
@@ -526,8 +526,8 @@ namespace lgfx
       }
       PERIPH_RCC_ATOMIC() {
         lcd_ll_enable_clock(state->lcd_hal.dev, true);
-        lcd_ll_select_clk_src(state->lcd_hal.dev, LCD_CLK_SRC_PLL160M);
-        lcd_ll_set_group_clock_coeff(state->lcd_hal.dev,
+        lcd_ll_select_clk_src(0, LCD_CLK_SRC_PLL160M);
+        lcd_ll_set_group_clock_coeff(0,
             divider.integer, divider.denominator, divider.numerator);
       }
 #else
