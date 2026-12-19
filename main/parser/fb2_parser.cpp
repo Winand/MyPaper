@@ -21,6 +21,9 @@ namespace {
 
 constexpr const char *TAG = "FB2";
 constexpr uint64_t MAX_FB2_BYTES = 128ULL * 1024ULL * 1024ULL;
+// Spine split policy, in bytes of source XML (tags included; Cyrillic is ~2 B/char).
+constexpr size_t SPLIT_AT_SECTION_MIN_BYTES = 4 * 1024;   // cut at nested <section> once this much is accumulated
+constexpr size_t SPLIT_HARD_MAX_BYTES       = 24 * 1024;  // cut at any complete block beyond this
 
 std::string lower_ascii(std::string value)
 {
@@ -558,11 +561,18 @@ bool Fb2Book::open_file(const char *path)
         }
         // Cut only between complete blocks. A continuation remains in the
         // same TOC chapter and reopens the enclosing section wrappers.
-        if (!notes && !part.href.empty() && !containers && start - part.start >= 96 * 1024 &&
-            (section || name == "p" || name == "subtitle" || name == "image" ||
-             name == "poem" || name == "cite" || name == "table")) {
-            if (!finish(start)) return false;
-            begin(start, true);
+        // Nested <section> starts are preferred (chapter start == part start);
+        // the hard limit bounds parts that contain no nested sections.
+        if (!notes && !part.href.empty() && !containers) {
+            const size_t part_bytes = start - part.start;
+            const bool nested_section = section && depth > 0;
+            const bool block = name == "p" || name == "subtitle" || name == "image" ||
+                               name == "poem" || name == "cite" || name == "table";
+            if ((nested_section && part_bytes >= SPLIT_AT_SECTION_MIN_BYTES) ||
+                ((section || block) && part_bytes >= SPLIT_HARD_MAX_BYTES)) {
+                if (!finish(start)) return false;
+                begin(start, true);
+            }
         }
         if (section) ++depth;
         else if (!empty) ++containers;
