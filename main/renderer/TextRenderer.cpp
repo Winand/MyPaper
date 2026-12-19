@@ -646,6 +646,7 @@ bool TextRenderer::begin(const ReaderTextStyle &style)
         return false;
     }
 
+    _kern_cache.clear();
     _baseline = (int)(face->size->metrics.ascender >> 6);
     int height = (int)(face->size->metrics.height >> 6);
     _line_height = std::max(_style.font_size, height) + _style.line_spacing;
@@ -840,6 +841,7 @@ void TextRenderer::resetFont()
     _ft_initialized = false;
     // A font reset/bank eviction returns metadata capacity as well as pixels.
     decltype(_advance_cache)().swap(_advance_cache);
+    decltype(_kern_cache)().swap(_kern_cache);
     decltype(_glyph_cache)().swap(_glyph_cache);
     decltype(_missing_codepoints)().swap(_missing_codepoints);
     decltype(_page_missing_codepoints)().swap(_page_missing_codepoints);
@@ -1693,13 +1695,27 @@ int TextRenderer::measureKerningForLayout(uint32_t left, uint32_t right)
 
     FT_Face face = static_cast<FT_Face>(_face);
     if (!FT_HAS_KERNING(face)) return 0;
-    FT_UInt left_index = FT_Get_Char_Index(face, static_cast<FT_ULong>(left));
-    FT_UInt right_index = FT_Get_Char_Index(face, static_cast<FT_ULong>(right));
-    if (left_index == 0 || right_index == 0) return 0;
 
-    FT_Vector delta = {};
-    if (FT_Get_Kerning(face, left_index, right_index, FT_KERNING_DEFAULT, &delta) != 0) return 0;
-    return static_cast<int>(delta.x >> 6);
+    if (_kern_cache.empty()) _kern_cache.assign(KERN_SLOTS, KernSlot());
+    const size_t slot =
+        (((left * 2654435761u) ^ (right * 2246822519u)) >> 7) & (KERN_SLOTS - 1);
+    KernSlot &entry = _kern_cache[slot];
+    if (entry.used && entry.left == left && entry.right == right) return entry.value;
+
+    int kerning = 0;
+    const FT_UInt left_index = FT_Get_Char_Index(face, static_cast<FT_ULong>(left));
+    const FT_UInt right_index = FT_Get_Char_Index(face, static_cast<FT_ULong>(right));
+    if (left_index != 0 && right_index != 0) {
+        FT_Vector delta = {};
+        if (FT_Get_Kerning(face, left_index, right_index, FT_KERNING_DEFAULT, &delta) == 0)
+            kerning = static_cast<int>(delta.x >> 6);
+    }
+
+    entry.left = left;
+    entry.right = right;
+    entry.value = static_cast<int16_t>(kerning);
+    entry.used = true;
+    return kerning;
 }
 
 int TextRenderer::measureFullwidthCellForLayout()

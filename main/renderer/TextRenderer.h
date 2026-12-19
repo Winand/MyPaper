@@ -222,6 +222,9 @@ private:
     size_t _bin_entry_table_bytes = 0;
     app_memory::Vector<BinFontEntry> _bin_entry_cache;
     app_memory::Vector<Advance> _advance_cache;
+    struct KernSlot { uint32_t left = 0, right = 0; int16_t value = 0; bool used = false; };
+    static constexpr size_t KERN_SLOTS = 4096; // power of two
+    app_memory::Vector<KernSlot> _kern_cache;
     app_memory::Vector<Glyph> _glyph_cache;
     app_memory::Vector<uint32_t> _missing_codepoints;
     app_memory::Vector<uint32_t> _page_missing_codepoints;
