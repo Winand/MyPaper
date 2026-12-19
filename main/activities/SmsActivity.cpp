@@ -839,6 +839,9 @@ private:
         job->queue = _queue;
         std::snprintf(job->address, sizeof(job->address), "%s", address.c_str());
         std::snprintf(job->text, sizeof(job->text), "%s", text.c_str());
+        // Starting a full modem refresh already covers any pending new-message
+        // hint; otherwise entering the page would run a second List right after.
+        if (kind == WorkKind::List) ml307_sms_take_new_message_hint();
         _work = kind;
         _busy = true;
         if (kind == WorkKind::List || kind == WorkKind::CachedList) _mailbox_current = false;

@@ -15,10 +15,10 @@ constexpr int bluetooth_center(int width, bool cellular, bool transport) {
     return transport ? transport_center(width, cellular) - 28 : width - (cellular ? 155 : 102);
 }
 inline Rect title(int width, int clock_right, bool cellular = false, bool bluetooth = false,
-                  int notices_width = 0) {
+                  int notices_width = 0, int battery_extra = 0) {
     const int center=width/2;
     const int left=clock_right+notices_width+16;
-    const int right=network_left(width,cellular,bluetooth);
+    const int right=network_left(width-battery_extra,cellular,bluetooth);
     const int half=std::max(0,std::min(center-left,right-center));
     return {center-half,0,2*half,height};
 }

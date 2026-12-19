@@ -3,6 +3,8 @@
 #include "ui/AppStatusBarLayout.h"
 #include "ui/StatusClock.h"
 #include "ui/BatteryStatus.h"
+#include "ui/DisplayPreferences.h"
+#include <cmath>
 #include "ui/NotificationIcons.h"
 #include "ui/pico_shelf_icons.h"
 #include "time/time_basis.h"
@@ -44,8 +46,32 @@ constexpr uint32_t signal_mask = 7u;
 constexpr unsigned notices_shift = 9;
 inline uint8_t notices(uint32_t state) { return uint8_t(state >> notices_shift); }
 
+inline int battery_level() {
+#if CONFIG_IDF_TARGET_ESP32S31
+    return std::clamp<int>(M5.Power.getBatteryLevel(), -1, 100);
+#else
+    return -1;
+#endif
+}
+constexpr int ring_radius = 14;
+constexpr int ring_width = 2 * ring_radius + 1;
+
+// Reserve a stable width even when the number changes from 99 to 100.
+inline int battery_extra() {
+    int delta = display_preferences::enabled(display_preferences::percentage) ?
+        system_font::measure("100%", status_clock::pixels) + 6 : 0;
+    switch (display_preferences::style()) {
+        case display_preferences::BatteryStyle::Vertical: return delta - 27;
+        case display_preferences::BatteryStyle::Ring: return delta + ring_width - 47;
+        default: return delta;
+    }
+}
+
 inline uint32_t indicator_state() {
     uint32_t state = uint32_t(notification_icons::visible()) << notices_shift;
+    // Bits 9..16 belong to notifications. Include gauge changes in partial redraw checks.
+    state |= uint32_t(battery_level() + 1) << 17;
+    state |= uint32_t(display_preferences::flags() & 0x13) << 24;
 #if CONFIG_IDF_TARGET_ESP32S31
     if (has_cellular_indicator()) {
         state |= cell_visible;
@@ -68,7 +94,7 @@ inline uint32_t indicator_state() {
 }
 
 inline void draw_cellular(uint32_t state) {
-    const int width = M5.Display.width();
+    const int width = M5.Display.width() - battery_extra();
     const int label_center = width - 124;
     const int bars_x = width - 104;
     constexpr int px = 22;
@@ -122,7 +148,7 @@ inline void draw_wifi(int cx) {
     }
 }
 inline void draw_network(uint32_t state) {
-    const int width = M5.Display.width();
+    const int width = M5.Display.width() - battery_extra();
     const bool cellular = state & cell_visible;
     const bool bluetooth = state & bluetooth_visible;
     // Include the Bluetooth slot when clearing a disconnected icon on a partial redraw.
@@ -145,13 +171,52 @@ inline void draw_network(uint32_t state) {
 }
 
 inline void draw_battery() {
-    const int x = M5.Display.width() - 78;
-    M5.Display.drawRect(x, 29, 40, 22, TFT_BLACK);
-    M5.Display.fillRect(x+42, 36, 5, 8, TFT_BLACK);
-    battery_status::draw_fill(x+4, 33, 32, 14);
-    // The right margin leaves room beside the cap without covering the fill.
-    M5.Display.fillRect(x+51, 28, 17, 24, TFT_WHITE);
-    if (battery_status::charging()) battery_status::draw_charging_mark(x+52, 30);
+    const int x = M5.Display.width() - 78 - battery_extra();
+    const int level = battery_level();
+    int end = x;
+    auto& display = M5.Display;
+    display.fillRect(x, 22, display.width() - x, 36, TFT_WHITE);
+    switch (display_preferences::style()) {
+    case display_preferences::BatteryStyle::Vertical: {
+        display.drawRect(x, 26, 20, 30, TFT_BLACK);
+        display.fillRect(x+6, 22, 8, 3, TFT_BLACK);
+        const int fill = (24 * level + 99) / 100;
+        if (level < 0) display.drawFastHLine(x+6, 40, 8, TFT_BLACK);
+        else if (fill) display.fillRect(x+3, 53-fill, 14, fill, TFT_BLACK);
+        end += 20;
+        break;
+    }
+    case display_preferences::BatteryStyle::Ring: {
+        const int cx = x + ring_radius, cy = status_clock::center_y;
+        constexpr int track = ring_radius - 2;
+        display.fillCircle(cx, cy, ring_radius, gray(187));
+        display.fillCircle(cx, cy, ring_radius - 5, TFT_WHITE);
+        if (level < 0) display.drawFastHLine(cx-4, cy, 9, TFT_BLACK);
+        // Clockwise from twelve o'clock, two samples per percent.
+        for (int i = 0; i < 2 * level; ++i) {
+            const float a = i * 0.0314159265f;
+            display.fillCircle(cx+lroundf(track*sinf(a)), cy-lroundf(track*cosf(a)), 2, TFT_BLACK);
+        }
+        end += ring_width;
+        break;
+    }
+    default:
+        display.drawRect(x, 29, 40, 22, TFT_BLACK);
+        display.fillRect(x+42, 36, 5, 8, TFT_BLACK);
+        battery_status::draw_fill(x+4, 33, 32, 14);
+        end += 47;
+        break;
+    }
+    if (battery_status::charging()) {
+        battery_status::draw_charging_mark(end+5, 30);
+        end += 17;
+    }
+    if (display_preferences::enabled(display_preferences::percentage)) {
+        const auto label = level < 0 ? std::string("--%") : std::to_string(level) + "%";
+        system_font::draw_on_background(display, label, end+6,
+            system_font::centered_y(label, status_clock::center_y, status_clock::pixels),
+            status_clock::pixels, TFT_BLACK, TFT_WHITE);
+    }
 }
 inline std::string draw(uint32_t state = indicator_state()) {
     const auto clock = clock_text();

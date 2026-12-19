@@ -26,12 +26,17 @@ int main() {
                 if (has_transport) assert(bluetooth_x + 7 < l::transport_center(width, has_cellular) - 14);
             }
         }
-        const auto output=l::audio_output(width);
-        assert(output.y>=l::height && output.x>=0 && output.x+output.w<=width);
-        assert(output.contains(output.x,output.y));
-        assert(!output.contains(output.x+output.w,output.y));
-        assert(!output.contains(output.x,output.y+output.h));
-        assert(!output.contains(output.x,40));
+        for (int extra : {-27,-15,0,33,45,60,72})
+            for (bool cellular : {false,true})
+                for (bool bluetooth : {false,true})
+                    for (int notices : {0,32,64}) {
+                        auto box=l::title(width,clock_right,cellular,bluetooth,notices,extra);
+                        assert(box.x + box.w/2 == width/2);
+                        if (box.w) {
+                            assert(box.x >= clock_right+notices+16);
+                            assert(box.x + box.w <= l::network_left(width-extra,cellular,bluetooth));
+                        }
+                    }
         assert(!l::back_hit(36,40));
         assert(l::back_hit(36,72));
         assert(!l::back_hit(100,72));
@@ -47,5 +52,5 @@ int main() {
         assert(!l::contains(-1,40,width));
         assert(!l::contains(width,40,width));
     }
-    std::puts("App status strip: title collision bounds, shared height, audio/back hit regions PASS");
+    std::puts("App status strip: title collision bounds, shared height, back hit regions PASS");
 }

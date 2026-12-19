@@ -37,6 +37,15 @@ uint32_t bluetooth_audio_link_revision(void);
 bool bluetooth_audio_get_peer_name(char *name, size_t capacity);
 void bluetooth_audio_get_name(char *name, size_t capacity);
 void bluetooth_audio_service(void);
+
+typedef struct {
+    char version[64];
+    uint32_t baseline_hz, measured_hz, restored_hz;
+    bool restore_required;
+} bluetooth_audio_probe_t;
+
+// Zero requests the firmware version only. Other requests test local I2S with PA muted.
+esp_err_t bluetooth_audio_probe(uint32_t rate, bluetooth_audio_probe_t *report);
 #else
 static inline bool bluetooth_radio_available(void) { return false; }
 static inline bool bluetooth_radio_is_enabled(void) { return false; }

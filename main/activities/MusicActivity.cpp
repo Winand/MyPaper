@@ -56,7 +56,8 @@ constexpr int PROGRESS_Y = 903;
 constexpr int PROGRESS_TEXT_Y = 914;
 constexpr int64_t PROGRESS_UPDATE_US = 1000000;
 constexpr int MAIN_CONTROL_Y = 996;
-constexpr int BOTTOM_CONTROL_Y = 1135;
+using player_output_control::bottom_x;
+using player_output_control::bottom_y;
 constexpr int LIST_ROW_H = 62;
 constexpr int LIST_INSET = 8;
 constexpr int LIST_FOOTER_H = 62;
@@ -67,10 +68,10 @@ constexpr int ALBUM_ART_X = COVER_X + (COVER_W - ALBUM_ART_SIZE) / 2;
 constexpr int ALBUM_ART_Y = COVER_Y + 48;
 constexpr int VIEW_INDICATOR_Y = COVER_Y + COVER_H - 14;
 constexpr int VOLUME_TOAST_H = 58;
-// Put the transient volume value to the right of the bottom controls.
-constexpr int VOLUME_TOAST_X = DESIGN_W - 72;
-constexpr int VOLUME_TOAST_Y = BOTTOM_CONTROL_Y - VOLUME_TOAST_H / 2;
-constexpr int VOLUME_TOAST_W = DESIGN_W - VOLUME_TOAST_X;
+// Keep the hardware-key volume toast clear of the output icon.
+constexpr int VOLUME_TOAST_W = 72;
+constexpr int VOLUME_TOAST_X = (bottom_x(2) + bottom_x(3) - VOLUME_TOAST_W) / 2;
+constexpr int VOLUME_TOAST_Y = bottom_y - VOLUME_TOAST_H / 2;
 constexpr int64_t VOLUME_TOAST_US = 1000000;
 
 struct Track {
@@ -199,9 +200,34 @@ public:
 #if CONFIG_IDF_TARGET_ESP32S31
     bool prepare_standby() override
     {
-        if (audio_radio_stop()!=ESP_OK) return false;
+        // Normal standby stops and releases the audio backend. Remember the
+        // playback position so the next Play resumes here instead of at 0.
+        const auto state = audio_radio_get_state();
+        const bool remember = _current >= 0 &&
+            (state == AUDIO_PLAYBACK_PLAYING || state == AUDIO_PLAYBACK_PAUSED);
+        uint32_t elapsed = _elapsed_ms, duration = _duration_ms;
+        if (remember) {
+            uint32_t current_elapsed = 0, current_duration = 0;
+            if (audio_radio_get_file_timing(&current_elapsed, &current_duration) == ESP_OK) {
+                elapsed = current_elapsed;
+                if (current_duration > 0) duration = current_duration;
+            }
+        }
+        if (audio_radio_stop() != ESP_OK) return false;
         audio_radio_deinit();
-        return usb_audio_output_is_quiescent();
+        const bool quiescent = usb_audio_output_is_quiescent();
+        if (remember) {
+            _elapsed_ms = elapsed;
+            if (duration > 0) {
+                _duration_ms = duration;
+                _progress_permille = std::min<uint32_t>(
+                    1000, uint64_t(elapsed) * 1000 / duration);
+            }
+            _resume_ms = elapsed;
+            _resume_pending = true;
+            _status.clear();
+        }
+        return quiescent;
     }
 #endif
 
@@ -313,23 +339,19 @@ public:
             play_next();
             return true;
         }
-        if (hit_center(event.x, event.y, 91, BOTTOM_CONTROL_Y, 52, 46)) {
+        if (hit_center(event.x, event.y, bottom_x(0), bottom_y, 52, 46)) {
             cycle_mode();
             return true;
         }
-        if (hit_center(event.x, event.y, 207, BOTTOM_CONTROL_Y, 52, 46)) {
+        if (hit_center(event.x, event.y, bottom_x(1), bottom_y, 52, 46)) {
             toggle_refresh_freeze();
             return true;
         }
-        if (hit_center(event.x, event.y, 342, BOTTOM_CONTROL_Y, 52, 46)) {
+        if (hit_center(event.x, event.y, bottom_x(2), bottom_y, 52, 46)) {
             if (_view == ContentView::List && _current < 0) return true;
             _view = _view == ContentView::List ? ContentView::Cover : ContentView::List;
             ensure_focus_visible();
             draw_all();
-            return true;
-        }
-        if (hit_center(event.x, event.y, 474, BOTTOM_CONTROL_Y, 52, 46)) {
-            adjust_volume(-10);
             return true;
         }
         if (_audio_output.hit(event.x, event.y)) {
@@ -423,6 +445,8 @@ private:
     uint32_t _progress_permille = 0;
     uint32_t _elapsed_ms = 0;
     uint32_t _duration_ms = 0;
+    uint32_t _resume_ms = 0;
+    bool _resume_pending = false;
     int64_t _last_progress_update_us = 0;
     int _last_lyric_index = -2;
     int _last_lyric_window = -1;
@@ -575,14 +599,29 @@ private:
         prepare_cover(_tracks[index].path);
     }
 
-    void play_index(int index, bool keep_shuffle_order = false)
+    void play_index(int index, bool keep_shuffle_order = false, uint32_t start_ms = 0)
     {
         if (index < 0 || index >= (int)_tracks.size()) return;
         _focus = index;
         ensure_focus_visible();
+        _resume_pending = false;
+        _resume_ms = 0;
+        const uint32_t saved_duration = _duration_ms;
         _progress_permille = 0;
-        _elapsed_ms = 0;
-        _duration_ms = 0;
+        _elapsed_ms = start_ms;
+        if (!start_ms) {
+            _duration_ms = 0;
+        } else if (saved_duration > 0) {
+            // Avoid resuming into the final fraction of a second, which would
+            // immediately report FINISHED and auto-advance.
+            const uint32_t limit = saved_duration > 500 ? saved_duration - 500 : saved_duration;
+            _elapsed_ms = std::min(start_ms, limit);
+            _progress_permille = std::min<uint32_t>(
+                1000, uint64_t(_elapsed_ms) * 1000 / saved_duration);
+        } else {
+            _duration_ms = 0;
+        }
+        const uint32_t start = _elapsed_ms;
         _last_progress_update_us = 0;
         _last_lyric_index = -2;
         _status = ui_locale::text(ui_locale::TextId::OpeningAudio);
@@ -601,7 +640,9 @@ private:
         // thumbnail is generated for the first time.
         prepare_track_metadata(index);
 
-        esp_err_t ret = audio_radio_play_file(_tracks[index].path.c_str());
+        esp_err_t ret = start
+            ? audio_radio_play_file_at(_tracks[index].path.c_str(), start)
+            : audio_radio_play_file(_tracks[index].path.c_str());
         ++media_revision;
         start_failed = ret != ESP_OK;
         if (ret == ESP_OK) {
@@ -667,6 +708,8 @@ private:
         _progress_permille = 0;
         _elapsed_ms = 0;
         _duration_ms = 0;
+        _resume_pending = false;
+        _resume_ms = 0;
         _last_progress_update_us = 0;
         _last_lyric_index = -2;
         esp_err_t ret = audio_radio_play_file(_tracks[_current].path.c_str());
@@ -738,6 +781,11 @@ private:
             ret = audio_radio_pause();
         } else if (state == AUDIO_PLAYBACK_PAUSED) {
             ret = audio_radio_resume();
+        } else if (_resume_pending && _current >= 0) {
+            // Audio was stopped for normal standby; continue from the saved
+            // position instead of restarting the track.
+            play_index(_current, false, _resume_ms);
+            return;
         } else {
             play_index(_current);
             return;
@@ -1248,11 +1296,10 @@ private:
         MusicIconId mode_icon = MusicIconId::Sequence;
         if (_play_mode == PlayMode::Shuffle) mode_icon = MusicIconId::Shuffle;
         else if (_play_mode == PlayMode::RepeatOne) mode_icon = MusicIconId::RepeatOne;
-        draw_icon(mode_icon, 91, BOTTOM_CONTROL_Y);
-        draw_icon(MusicIconId::Snowflake, 207, BOTTOM_CONTROL_Y, _refresh_frozen);
-        draw_icon(MusicIconId::Playlist, 342, BOTTOM_CONTROL_Y,
+        draw_icon(mode_icon, bottom_x(0), bottom_y);
+        draw_icon(MusicIconId::Snowflake, bottom_x(1), bottom_y, _refresh_frozen);
+        draw_icon(MusicIconId::Playlist, bottom_x(2), bottom_y,
                   _view == ContentView::List);
-        draw_icon(MusicIconId::VolumeDown, 474, BOTTOM_CONTROL_Y);
         _audio_output.draw();
     }
 
@@ -1313,13 +1360,13 @@ private:
 
     void draw_refresh_freeze_control()
     {
-        int center_x = design_x(207);
-        int center_y = design_y(BOTTOM_CONTROL_Y);
+        int center_x = design_x(bottom_x(1));
+        int center_y = design_y(bottom_y);
         int width = design_x(64);
         int height = design_y(60);
         M5.Display.fillRect(center_x - width / 2, center_y - height / 2,
                             width, height, TFT_WHITE);
-        draw_icon(MusicIconId::Snowflake, 207, BOTTOM_CONTROL_Y, _refresh_frozen);
+        draw_icon(MusicIconId::Snowflake, bottom_x(1), bottom_y, _refresh_frozen);
     }
 
     void toggle_refresh_freeze()

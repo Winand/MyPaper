@@ -1177,7 +1177,6 @@ esp_err_t audio_radio_play_file(const char *path)
 {
     ESP_RETURN_ON_FALSE(path != NULL && path[0] == '/', ESP_ERR_INVALID_ARG,
                         TAG, "Audio file path must be absolute");
-
     if (s_player != NULL) {
         ESP_RETURN_ON_ERROR(audio_radio_stop(), TAG,
                             "Failed to stop current audio before reading metadata");
@@ -1209,6 +1208,12 @@ esp_err_t audio_radio_play_file(const char *path)
         }
     }
     return ret;
+}
+
+esp_err_t audio_radio_play_file_at(const char *path, uint32_t position_ms)
+{
+    (void)position_ms;
+    return audio_radio_play_file(path);
 }
 
 esp_err_t audio_radio_play_default(void)

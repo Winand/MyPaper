@@ -24,6 +24,7 @@
 #include "ui/FrontlightControls.h"
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "ui/ControlCenter.h"
+#include "ui/DisplayPreferences.h"
 #include "ui/UiIconData.h"
 #include "boards/MyPaperS31/BluetoothRadio.h"
 #include "boards/MyPaperS31/ChargerState.h"
@@ -2830,8 +2831,29 @@ public:
         if (_network_job && _network_job->done.load(std::memory_order_acquire)) {
             const auto result = _network_job->result;
             const bool scan = _network_job->bluetooth_scan;
-            _network_job.reset();
             show_result(result);
+#if CONFIG_IDF_TARGET_ESP32S31
+            if (_network_job->probe) {
+                const auto &report = *_network_job->probe;
+                const auto rate = _network_job->probe_rate;
+                _bt_version = report.version;
+                if (rate) {
+                    auto hz = [](uint32_t value) {
+                        return value ? std::to_string(value) + " Hz" : std::string("--");
+                    };
+                    _probe_clocks = hz(report.baseline_hz) + " / " + hz(report.restored_hz);
+                    auto &detail = rate == 44100 ? _probe_441 : _probe_48;
+                    detail = hz(report.measured_hz);
+                    if (result == ESP_OK) _notice = text(TextId::BtProbePass);
+                    else if (report.restore_required) _notice = text(TextId::BtProbeRestore);
+                    else if (result == ESP_ERR_NOT_SUPPORTED) _notice = "AT ERROR";
+                    else if (result == ESP_ERR_INVALID_RESPONSE)
+                        _notice = text(TextId::BtProbeMismatch);
+                }
+                if (result == ESP_ERR_INVALID_STATE) _notice = text(TextId::BtProbeBusy);
+            }
+#endif
+            _network_job.reset();
             if (scan) {
                 if (result == ESP_ERR_NOT_FOUND) _notice = text(TextId::BluetoothNoDevices);
                 else if (result == ESP_ERR_TIMEOUT) _notice = text(TextId::BluetoothScanNoReply);
@@ -2916,6 +2938,10 @@ private:
         esp_err_t result = ESP_OK;
         std::atomic_bool done{false};
         bool bluetooth_scan = false;
+#if CONFIG_IDF_TARGET_ESP32S31
+        std::shared_ptr<bluetooth_audio_probe_t> probe;
+        uint32_t probe_rate = 0;
+#endif
     };
 
     TextId _page;
@@ -2926,6 +2952,15 @@ private:
     uint32_t _locale_generation = 0, _font_generation = 0;
     bool _shown = false;
 #if CONFIG_IDF_TARGET_ESP32S31
+    std::string _bt_version, _probe_441, _probe_48, _probe_clocks;
+    void run_audio_probe(uint32_t rate) {
+        auto report = std::make_shared<bluetooth_audio_probe_t>();
+        change_network([report, rate] { return bluetooth_audio_probe(rate, report.get()); }, TextId::PleaseWait);
+        if (_network_job) {
+            _network_job->probe = report;
+            _network_job->probe_rate = rate;
+        }
+    }
     bluetooth_audio_mode_t _shown_bt_mode = BLUETOOTH_AUDIO_LOCAL;
     uint32_t _shown_bt_link_revision = 0;
     uint32_t _shown_bt_scan_revision = 0, _last_bt_scan_draw = 0;
@@ -2971,6 +3006,12 @@ private:
         _rows.back().inline_detail = inline_detail;
     }
 
+    void add_display_toggle(TextId label, uint8_t bit) {
+        add(label, {}, [this, bit] {
+            show_result(display_preferences::toggle(bit));
+            draw(false);
+        }, false, display_preferences::enabled(bit));
+    }
     void show_result(esp_err_t result) {
         _notice = result == ESP_OK ? "" : esp_err_to_name(result);
     }
@@ -3205,6 +3246,7 @@ private:
             add(TextId::ShutdownWallpaper, shutdown.empty() ? text(TextId::StandbyKeepScreen) : shutdown,
                 launch_shutdown_wallpaper_picker);
             group(TextId::StandbyStyle);
+            group(TextId::ShutdownStyle);
             add(TextId::AutoStandby, auto_standby_label(standby::auto_standby_minutes()), push<AutoStandbySettingsActivity>);
             break;
         }
@@ -3262,8 +3304,35 @@ private:
             add_output(AUDIO_OUTPUT_AUTO);
             add_output(AUDIO_OUTPUT_SPEAKER);
             add_output(AUDIO_OUTPUT_USB);
+#if CONFIG_IDF_TARGET_ESP32S31
+            group(TextId::BtDiagnostic);
+            break;
+        case TextId::BtDiagnostic:
+            add(TextId::BtVersionQuery, _bt_version, [this] { run_audio_probe(0); }, false);
+            add(TextId::BtTest441, _probe_441, [this] { run_audio_probe(44100); }, false);
+            add(TextId::BtTest48, _probe_48, [this] { run_audio_probe(48000); }, false);
+            if (!_probe_clocks.empty()) add(TextId::BtProbeBaseline, _probe_clocks, {}, false);
+#endif
+            break;
+        case TextId::ShutdownStyle:
+            add_display_toggle(TextId::StandbyImageLabel, display_preferences::wallpaper);
+            add_display_toggle(TextId::ShutdownLogo, display_preferences::logo);
             break;
         case TextId::NotificationsAndControlCenter:
+            group(TextId::StatusBar);
+            group(TextId::ControlCenter);
+            break;
+        case TextId::StatusBar: {
+            constexpr TextId labels[] = {TextId::BatteryHorizontal, TextId::BatteryVertical, TextId::BatteryRing};
+            add(TextId::BatteryStyle, text(labels[int(display_preferences::style())]), [this] {
+                show_result(display_preferences::next_style());
+                draw(false);
+            }, false);
+            _rows.back().inline_detail = true;
+            add_display_toggle(TextId::BatteryPercentage, display_preferences::percentage);
+            break;
+        }
+        case TextId::ControlCenter:
             add(TextId::SwipeControlCenter, state(control_center_swipe_enabled()), [this] {
                 show_result(control_center_set_swipe_enabled(!control_center_swipe_enabled())); draw(false);
             }, false, control_center_swipe_enabled());

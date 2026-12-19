@@ -51,6 +51,7 @@ struct RssReader : Activity {
     bool bing_wallpaper_mode() const {return bing;}
     void on_create() override {}
 '''
+program += function('main/activities/RssReaderActivity.cpp', 'bool uses_reading_standby()') + '\n'
 program += function('main/activities/RssReaderActivity.cpp', signature)
 program += r'''
 };
@@ -58,7 +59,7 @@ namespace lgfx {struct LGFXBase {};}
 struct {lgfx::LGFXBase Display;} M5;
 struct ImageCache {
     std::string background_path, background_ext;
-    int background_width=0, background_height=0;
+    int fit_top=0, background_width=0, background_height=0;
     bool background_progressive=false;
     bool probe_ok=true, cache_ok=true;
     bool background_cache=false;
@@ -77,7 +78,7 @@ struct ImageCache {
     bool reader_background_draw(lgfx::LGFXBase&,int,int) {return background_cache;}
 } book_cover_settings;
 void reader_book_cover_release();
-bool reader_book_cover_prepare(const char*,int,int,lgfx::LGFXBase* = nullptr);
+bool reader_book_cover_prepare(const char*,int,int,lgfx::LGFXBase* = nullptr, int = 0);
 '''
 for name in ('bool reader_book_cover_prepare(', 'bool reader_book_cover_draw(',
              'void reader_book_cover_release('):
@@ -87,7 +88,9 @@ bool system_enabled=true, system_prepares=true;
 int system_attempts=0;
 bool standby_wallpaper_enabled(){return system_enabled;}
 bool standby_wallpaper_prepare(int,int){++system_attempts;return system_prepares;}
-enum class StandbyImage { None, SystemWallpaper, BookCover };
+bool shutdown_prepares=true;
+bool shutdown_wallpaper_prepare(int,int){return shutdown_prepares;}
+enum class StandbyImage { None, SystemWallpaper, BookCover, EmbeddedCover, ShutdownWallpaper };
 '''
 program += function('main/boards/MyPaperS31/StandbyS31.cpp', 'StandbyImage prepare_standby_image(')
 program += r'''
@@ -95,7 +98,7 @@ int main() {
     TxtReader txt;ReflowReader reflow;RssReader rss;
     lgfx::LGFXBase gfx;
     auto prepare=[&](const Activity &a,bool shutdown=false) {
-        return prepare_standby_image(a,shutdown,684,1216);
+        return prepare_standby_image(a,shutdown,684,1216,0);
     };
     auto finish=[&] {
         reader_book_cover_release();
@@ -114,7 +117,9 @@ int main() {
     rss._view=RssReader::View::Article;rss.bing=true;
     assert(prepare(rss)==StandbyImage::SystemWallpaper);finish();
     reflow._ok=false;assert(prepare(reflow)==StandbyImage::SystemWallpaper);finish();
-    assert(prepare(txt,true)==StandbyImage::SystemWallpaper);finish();
+    assert(prepare(txt,true)==StandbyImage::ShutdownWallpaper);finish();
+    shutdown_prepares=false;
+    assert(prepare(txt,true)==StandbyImage::None);finish();
     shared_path="";assert(prepare(txt)==StandbyImage::SystemWallpaper);finish();
     shared_path="missing.jpg";book_cover_settings.probe_ok=false;
     assert(prepare(txt)==StandbyImage::SystemWallpaper);finish();

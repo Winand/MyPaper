@@ -54,4 +54,17 @@ bool paste_into(std::string &text, size_t &cursor, size_t limit, bool flatten)
     return utf8::insert(&text, &cursor, line, limit);
 }
 
+bool paste_secret_into(std::string &text, size_t &cursor, size_t limit)
+{
+    if (empty()) return false;
+    std::string filtered;
+    filtered.reserve(value.size());
+    for (char c : value) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        filtered.push_back(c);
+    }
+    if (filtered.empty()) return false;
+    return utf8::insert(&text, &cursor, filtered, limit);
+}
+
 }  // namespace ui::clipboard

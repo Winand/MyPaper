@@ -1,3 +1,5 @@
+#include "ui/DisplayPreferences.h"
+#include <cmath>
 #include "StandbyS31.h"
 #include "KeysS31.h"
 #include "MediaCard.h"
@@ -72,6 +74,18 @@ bool pending = false;
 bool shutdown_requested = false;
 uint32_t requested_at = 0, generation = 0;
 constexpr int held_pins[] = {sd_clk, sd_cmd, 20, 21, 22, 23, frontlight_cool, frontlight_warm};
+void draw_shutdown_logo() {
+    auto& display = M5.Display;
+    const int x = display.width() / 2, y = display.height() / 2;
+    display.fillCircle(x, y, 65, TFT_WHITE);
+    // Leave a gap at the top of the ring for the power stroke.
+    for (int degree = 36; degree <= 324; ++degree) {
+        const float angle = degree * 0.017453293f;
+        display.fillCircle(x + lroundf(42 * sinf(angle)), y - lroundf(42 * cosf(angle)), 5, TFT_BLACK);
+    }
+    display.fillRoundRect(x - 5, y - 52, 11, 53, 5, TFT_BLACK);
+}
+
 enum class StandbyImage { None, SystemWallpaper, ShutdownWallpaper, BookCover, EmbeddedCover };
 
 // Complete the white waveform before drawing or restoring the page. Otherwise
@@ -303,12 +317,15 @@ struct WakeTrace {
     unsigned attempts = 0, ticks = 0, sms = 0, srdy = 0, rejects = 0, shared = 0, park_retry = 0;
     unsigned causes = 0, short_waits = 0, short_retries = 0;
     int port1 = -1, irq = -1;
+    int entry_irq = -1, entry_port1 = -1, entry_rtc_ctrl = -1;
+    unsigned entry_retries = 0;
     esp_err_t last = ESP_OK;
     bool mark(const char *reason) { exit_reason = reason; return true; }
     void save(esp_err_t result) const {
-        constexpr char path[] = "/sdcard/s31-standby-wake.log";
         const char *reason = exit_reason ? exit_reason : (result == ESP_OK ? "unclassified" : "error");
         ESP_LOGI(TAG,"wake exit=%s stage=%s result=%s",reason,stage,esp_err_to_name(result));
+#if 0
+        constexpr char path[] = "/sdcard/s31-standby-wake.log";
         struct stat st{};
         const bool full = stat(path,&st)==0 && st.st_size>=128*1024;
         FILE *f = std::fopen(path,full ? "w" : "a");
@@ -318,12 +335,15 @@ struct WakeTrace {
             "unix=%lld exit=%s stage=%s result=%s elapsed_ms=%lld attempts=%u "
             "last_sleep=%s timer=%s requested_us=%lld slept_us=%lld causes=0x%x "
             "timer_bit=%d ext1_bit=%d gpio_bit=%d irq=%d port1=%d "
-            "clock_wakes=%u sms_wakes=%u srdy=%u rejects=%u shared=%u park_retry=%u short_waits=%u short_retries=%u\n",
+            "clock_wakes=%u sms_wakes=%u srdy=%u rejects=%u shared=%u park_retry=%u short_waits=%u short_retries=%u "
+            "entry_irq=%d entry_port1=%d entry_rtc_ctrl=%d entry_retries=%u\n",
             (long long)utc,reason,stage,esp_err_to_name(result),(long long)(elapsed/1000),attempts,
             attempts ? esp_err_to_name(last) : "none",timer,(long long)requested_us,(long long)last_us,causes,
             !!(causes&(1U<<ESP_SLEEP_WAKEUP_TIMER)),!!(causes&(1U<<ESP_SLEEP_WAKEUP_EXT1)),
-            !!(causes&(1U<<ESP_SLEEP_WAKEUP_GPIO)),irq,port1,ticks,sms,srdy,rejects,shared,park_retry,short_waits,short_retries);
+            !!(causes&(1U<<ESP_SLEEP_WAKEUP_GPIO)),irq,port1,ticks,sms,srdy,rejects,shared,park_retry,short_waits,short_retries,
+            entry_irq,entry_port1,entry_rtc_ctrl,entry_retries);
         if (std::fclose(f)!=0 || written<0) ESP_LOGW(TAG,"cannot write %s",path);
+#endif
     }
 };
 WakeTrace trace;
@@ -494,12 +514,43 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
     if (ret != ESP_OK) return ret;
     // Never drive key pins high as outputs: leave P17 and all other TCA
     // inputs in their normal mode. Other shared-INT edges are filtered below.
-    bool down = false;
-    const bool read_ok = read_power(&down);
-    if (!read_ok || down || gpio_get_level(irq) == 0) {
-        trace.mark(!read_ok ? "entry_i2c" : down ? "entry_power" : "entry_irq");
-        ESP_LOGW(TAG, "sleep rejected: key/INT already low or TCA read failed");
-        return ESP_ERR_INVALID_STATE;
+    // Reading both TCA ports acknowledges shared INT. Allow the line to
+    // settle before treating it as an active wake source.
+    constexpr unsigned max_entry_retries = 5;
+    for (;;) {
+        bool down = false;
+        const bool read_ok = read_power(&down);
+        trace.irq = gpio_get_level(irq);
+        if (!trace.entry_retries) {
+            trace.entry_irq = trace.irq;
+            trace.entry_port1 = trace.port1;
+        }
+        if (read_ok && down) { trace.mark("entry_power"); return ESP_OK; }
+        if (clock_alarm::wake_pending()) { trace.mark("alarm"); return ESP_OK; }
+        const auto deadline = countdown::wake_deadline_us();
+        if (deadline && esp_timer_get_time() >= deadline) { trace.mark("countdown"); return ESP_OK; }
+#if CONFIG_MYPAPER_S31_CELLULAR
+        if (cellular && phone_wake_pending()) return ESP_OK;
+#endif
+        if (read_ok && trace.irq) break;
+        if (trace.entry_retries >= max_entry_retries) {
+            if (!read_ok) { trace.mark("entry_i2c"); return ESP_ERR_INVALID_STATE; }
+            // Still asserted: keep EXT1 enabled and use the normal shared
+            // interrupt / sleep-reject path, never mask the power key.
+            break;
+        }
+        if (read_ok && !(trace.port1 & (1u << (rtc_interrupt_io & 7))) &&
+            trace.entry_rtc_ctrl < 0 && M5.Rtc.isEnabled()) {
+            uint8_t ctrl = 0;
+            if (m5::In_I2C.readRegister(rtc_address, 0x01, &ctrl, 1, 100000)) {
+                trace.entry_rtc_ctrl = ctrl;
+                // PCF8563 AF + AIE. Never clear an alarm armed for this sleep.
+                if ((ctrl & 0x0a) == 0x0a && !clock_alarm::wake_deadline_us())
+                    M5.Rtc.clearWakeAlarm();
+            }
+        }
+        ++trace.entry_retries;
+        vTaskDelay(1);
     }
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
 #if CONFIG_MYPAPER_S31_CELLULAR
@@ -968,12 +1019,15 @@ bool service() {
     const bool clock_page = ret == ESP_OK && !shutting_down && (active_style.time || active_style.date) &&
                             M5.Display.width() == 684 && M5.Display.height() == 1216;
     const int cover_top = clock_page ? StandbyClock::content_top(active_style.time, active_style.date) : 0;
-    const auto image = ret == ESP_OK && (shutting_down || active_style.wallpaper)
+    const bool shutdown_logo = ret == ESP_OK && shutting_down && display_preferences::enabled(display_preferences::logo);
+    const bool use_wallpaper = shutting_down ? display_preferences::enabled(display_preferences::wallpaper)
+                                             : active_style.wallpaper;
+    const auto image = ret == ESP_OK && use_wallpaper
         ? prepare_standby_image(*activity, shutting_down, M5.Display.width(), M5.Display.height(), cover_top)
         : StandbyImage::None;
     const bool is_cover = image == StandbyImage::BookCover || image == StandbyImage::EmbeddedCover;
-    if (image != StandbyImage::None || clock_page) {
-        if (screen.capture()) {
+    if (image != StandbyImage::None || clock_page || shutdown_logo) {
+        if (shutting_down || screen.capture()) {
             if (!shutting_down) clear_for_standby();
             M5.Display.startWrite();
             M5.Display.setEpdMode(lgfx::epd_mode_t::epd_quality);
@@ -991,7 +1045,11 @@ bool service() {
                 if (!wallpaper_shown) M5.Display.fillScreen(TFT_WHITE);
                 screen.clock.begin(active_style.time, active_style.date);
             }
-            if (wallpaper_shown || clock_page) M5.Display.display();
+            if (shutdown_logo) {
+                if (!wallpaper_shown) M5.Display.fillScreen(TFT_WHITE);
+                draw_shutdown_logo();
+            }
+            if (wallpaper_shown || clock_page || shutdown_logo) M5.Display.display();
             M5.Display.endWrite();
             M5.Display.waitDisplay();
         } else {

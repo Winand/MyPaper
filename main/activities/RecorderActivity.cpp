@@ -5,6 +5,7 @@
 #include "audio/audio_radio.h"
 #include "boards/MyPaperS31/StandbyS31.h"
 #include "deepseek/DeepSeekClient.h"
+#include "time/time_basis.h"
 #include "ui/TextInputOverlay.h"
 #include "ui/UiLocale.h"
 #include "ui/home_icons_1bpp.h"
@@ -191,12 +192,13 @@ class RecorderActivity final : public StatusBarActivity {
         clips.clear();
         DIR *dir = opendir(s31_recorder::directory);
         if (!dir) return;
-        const time_t now=time(nullptr);
+        // The system timezone is a UTC offset, independent of libc's TZ.
+        const time_t offset = time_basis_get_offset_minutes() * 60;
+        const time_t now = time(nullptr) + offset;
+        const time_t previous_day = now - 86400;
         tm today{}, yesterday{};
-        localtime_r(&now,&today);
-        yesterday=today;
-        --yesterday.tm_mday;
-        mktime(&yesterday);
+        gmtime_r(&now, &today);
+        gmtime_r(&previous_day, &yesterday);
         while (const auto *entry = readdir(dir)) {
             const std::string name = entry->d_name;
             if (name.size() < 5 || strcasecmp(name.c_str()+name.size()-4,".wav")) continue;
@@ -210,10 +212,12 @@ class RecorderActivity final : public StatusBarActivity {
             struct stat st{};
             if (stat(path.c_str(),&st)) continue;
             struct tm date{};
-            localtime_r(&st.st_mtime,&date);
+            const time_t local_stamp = st.st_mtime + offset;
+            if (!gmtime_r(&local_stamp, &date)) continue;
             char date_label[24]{}, hour[12]{};
             strftime(date_label,sizeof(date_label),"%Y-%m-%d",&date);
-            strftime(hour,sizeof(hour),"%H:%M",&date);
+            if (!time_basis_format_clock(st.st_mtime, hour, sizeof(hour)))
+                strftime(hour,sizeof(hour),"%H:%M",&date);
             std::string day=date_label;
             if (date.tm_year==today.tm_year && date.tm_yday==today.tm_yday) day=text(TextId::RecorderToday);
             else if (date.tm_year==yesterday.tm_year && date.tm_yday==yesterday.tm_yday)

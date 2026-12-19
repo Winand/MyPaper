@@ -1123,6 +1123,23 @@ constexpr Translation kText[] = {
     {"Volume up key", "音量上键", "音量上鍵"},
     {"Volume down key", "音量下键", "音量下鍵"},
     {"Underline width", "下划线宽度", "底線寬度"},
+    {"Shutdown style", "关机样式", "關機樣式"},
+    {"LOGO", "LOGO", "LOGO"},
+    {"Status bar", "状态栏", "狀態列"},
+    {"Battery style", "电池样式", "電池樣式"},
+    {"Horizontal", "横向", "橫向"},
+    {"Vertical", "竖向", "直向"},
+    {"Ring", "圆环", "圓環"},
+    {"Battery percentage", "电量百分比", "電量百分比"},
+    {"BH1098G diagnostics", "蓝牙音频检测", "藍牙音訊檢測"},
+    {"Read firmware version", "查询固件版本", "查詢韌體版本"},
+    {"Test 44.1 kHz", "测试 44.1 kHz", "測試 44.1 kHz"},
+    {"Test 48 kHz", "测试 48 kHz", "測試 48 kHz"},
+    {"Stop audio and turn off Bluetooth", "请停止音频并关闭蓝牙", "請停止音訊並關閉藍牙"},
+    {"16 kHz restore unconfirmed", "未确认恢复到 16 kHz", "未確認恢復到 16 kHz"},
+    {"Clock mismatch", "时钟不匹配", "時鐘不相符"},
+    {"Clock verified", "时钟验证通过", "時鐘驗證通過"},
+    {"Initial / restored clock", "初始 / 恢复时钟", "初始 / 恢復時鐘"},
 };
 static_assert(sizeof(kText) / sizeof(kText[0]) == static_cast<size_t>(TextId::Count));
 

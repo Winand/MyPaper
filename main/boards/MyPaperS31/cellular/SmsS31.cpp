@@ -182,13 +182,16 @@ esp_err_t visit_mailbox(UartEthModem &modem, const MailboxStatus &status, unsign
     const unsigned used = status.read.used, slots = status.read.slots;
     if (slots > max_slots) return ESP_ERR_INVALID_RESPONSE;
     std::string response;
-    const auto deadline = esp_timer_get_time() + 6000000;
+    // SM is on the SIM, not the modem's small internal ME store. Never
+    // change CPMS here: existing messages and deletion indices belong to it.
+    const bool sim = std::strcmp(status.read.name, "SM") == 0;
+    const auto deadline = esp_timer_get_time() + (sim ? 20000000 : 6000000);
     for (unsigned index = 0; index <= slots && seen < used; ++index) {
         if (phone::busy() || phone::incoming_check_pending()) return ESP_ERR_INVALID_STATE;
         const auto remaining_ms = (deadline - esp_timer_get_time()) / 1000;
         if (remaining_ms < 100) return ESP_ERR_TIMEOUT;
         const auto err = send(modem, "AT+CMGR=" + std::to_string(index), response,
-                              std::min<int64_t>(500, remaining_ms));
+                              std::min<int64_t>(sim ? 2500 : 500, remaining_ms));
         if (err != ESP_OK && err != ESP_FAIL) return err;
         if (err == ESP_FAIL) {
             const auto reply = sms::parse_send_reply(response);
@@ -204,6 +207,8 @@ esp_err_t visit_mailbox(UartEthModem &modem, const MailboxStatus &status, unsign
     return seen == used ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
 }
 
+// NT26 PDU-mode AT+CMGL=4 does not answer on this firmware (observed as a
+// full 12 s timeout with zero bytes), so indexed CMGR is the only list path.
 esp_err_t list_by_index(UartEthModem &modem, Request &job)
 {
     if (mypaper::board::s31::phone::incoming_check_pending()) return ESP_ERR_INVALID_STATE;
@@ -225,7 +230,11 @@ esp_err_t list_by_index(UartEthModem &modem, Request &job)
             if (message.sort_key >= oldest->sort_key) *oldest = message;
         }
     });
-    if (listed != ESP_OK) return listed;
+    if (listed != ESP_OK) {
+        ESP_LOGW("S31_SMS", "index read: store=%s seen=%u/%u result=%s",
+                 status.read.name, seen, status.read.used, esp_err_to_name(listed));
+        return listed;
+    }
     ESP_LOGI("S31_SMS", "index list: used=%u slots=%u read=%u shown=%zu time=%ld ms",
              status.read.used, status.read.slots, seen, count, long((esp_timer_get_time() - started) / 1000));
     remember_mailbox(status);
@@ -321,20 +330,8 @@ esp_err_t execute(UartEthModem &modem, Request &job, bool &pdu_ready)
 {
     std::string response;
     switch (job.op) {
-        case Operation::List: {
-            const auto indexed = list_by_index(modem, job);
-            if (indexed != ESP_ERR_INVALID_RESPONSE && indexed != ESP_ERR_NOT_SUPPORTED &&
-                indexed != ESP_FAIL) return indexed;
-            if (mypaper::board::s31::phone::incoming_check_pending()) return ESP_ERR_INVALID_STATE;
-            // Use the bulk command for firmware that rejects indexed reads.
-            const auto bulk = send(modem, "AT+CMGL=4", response, 12000);
-            if (bulk == ESP_OK)
-                sms_pdu::parse_list(response, job.messages, job.capacity, job.count, "+CMGL:", true);
-            ESP_LOG_LEVEL(bulk == ESP_OK ? ESP_LOG_INFO : ESP_LOG_WARN, "S31_SMS",
-                "bulk fallback: index=%s result=%s bytes=%zu shown=%zu", esp_err_to_name(indexed),
-                esp_err_to_name(bulk), response.size(), *job.count);
-            return bulk;
-        }
+        case Operation::List:
+            return list_by_index(modem, job);
         case Operation::Read: {
             const auto err = send(modem, "AT+CMGR=" + std::to_string(job.index), response);
             if (err != ESP_OK) return err;

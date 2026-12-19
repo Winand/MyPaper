@@ -28,6 +28,9 @@ typedef enum {
 esp_err_t audio_radio_init(void);
 esp_err_t audio_radio_play(const char *url);
 esp_err_t audio_radio_play_file(const char *path);
+// Start a local file at position_ms. S31 resumes WAV by file seek and
+// compressed formats by decoding and discarding PCM up to the position.
+esp_err_t audio_radio_play_file_at(const char *path, uint32_t position_ms);
 // Use the board speaker for transient sounds without changing the saved output mode.
 // Call only while the audio player is idle/stopped; restore after audio_radio_deinit().
 void audio_radio_force_speaker(bool force);

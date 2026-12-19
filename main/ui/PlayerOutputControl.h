@@ -11,6 +11,10 @@
 
 namespace player_output_control {
 
+// Four equal columns on the shared 684 x 1216 player canvas.
+constexpr int bottom_x(int column) { return (2 * column + 1) * 684 / 8; }
+constexpr int bottom_y = 1135;
+
 class Control {
 public:
     bool hit(int x, int y) const
@@ -41,8 +45,8 @@ public:
     }
 
 private:
-    static constexpr int center_x = 579;
-    static constexpr int center_y = 1135;
+    static constexpr int center_x = bottom_x(3);
+    static constexpr int center_y = bottom_y;
     const IconBitmap1bpp *_shown = nullptr;
 
     static int scale_x(int value) { return value * M5.Display.width() / 684; }

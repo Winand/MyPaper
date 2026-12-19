@@ -36,7 +36,8 @@ public:
         const auto box=app_status_bar_layout::title(M5.Display.width(),
             status_clock::right_edge(_clock),
             _indicators & shelf_status_bar::cell_visible, _indicators & shelf_status_bar::bluetooth_visible,
-            notification_icons::status_width(shelf_status_bar::notices(_indicators)));
+            notification_icons::status_width(shelf_status_bar::notices(_indicators)),
+            shelf_status_bar::battery_extra());
         const auto label=fit(title,box.w,app_status_bar_layout::pixels);
         system_font::draw_on_background(M5.Display,label,
             M5.Display.width()/2-system_font::measure(label,app_status_bar_layout::pixels)/2,

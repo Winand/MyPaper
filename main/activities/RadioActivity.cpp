@@ -56,7 +56,8 @@ static constexpr int PANEL_Y = 158;
 static constexpr int PANEL_W = 515;
 static constexpr int PANEL_H = 708;
 static constexpr int MAIN_CONTROL_Y = 996;
-static constexpr int BOTTOM_CONTROL_Y = 1135;
+using player_output_control::bottom_x;
+using player_output_control::bottom_y;
 static constexpr int LIST_ROW_H = 62;
 static constexpr int LIST_INSET = 8;
 static constexpr int64_t SWITCH_STATUS_COOLDOWN_US = 1000000;
@@ -323,22 +324,18 @@ public:
             next_station();
             return true;
         }
-        if (hit_center(event.x, event.y, 91, BOTTOM_CONTROL_Y, 52, 46)) {
+        if (hit_center(event.x, event.y, bottom_x(0), bottom_y, 52, 46)) {
             random_station();
             return true;
         }
-        if (hit_center(event.x, event.y, 207, BOTTOM_CONTROL_Y, 52, 46)) {
+        if (hit_center(event.x, event.y, bottom_x(1), bottom_y, 52, 46)) {
             next_station();
             return true;
         }
-        if (hit_center(event.x, event.y, 342, BOTTOM_CONTROL_Y, 52, 46)) {
+        if (hit_center(event.x, event.y, bottom_x(2), bottom_y, 52, 46)) {
             _show_list = !_show_list;
             ensure_focus_visible();
             draw_all();
-            return true;
-        }
-        if (hit_center(event.x, event.y, 474, BOTTOM_CONTROL_Y, 52, 46)) {
-            adjust_volume(-10);
             return true;
         }
         if (_audio_output.hit(event.x, event.y)) {
@@ -916,10 +913,9 @@ private:
         draw_icon(MusicIconId::Next, 479, MAIN_CONTROL_Y);
 
         // On radio these two icons are actions, not persistent play modes.
-        draw_icon(MusicIconId::Shuffle, 91, BOTTOM_CONTROL_Y);
-        draw_icon(MusicIconId::Sequence, 207, BOTTOM_CONTROL_Y);
-        draw_icon(MusicIconId::Playlist, 342, BOTTOM_CONTROL_Y, _show_list);
-        draw_icon(MusicIconId::VolumeDown, 474, BOTTOM_CONTROL_Y);
+        draw_icon(MusicIconId::Shuffle, bottom_x(0), bottom_y);
+        draw_icon(MusicIconId::Sequence, bottom_x(1), bottom_y);
+        draw_icon(MusicIconId::Playlist, bottom_x(2), bottom_y, _show_list);
         _audio_output.draw();
     }
 

@@ -151,6 +151,7 @@ std::mutex s_pcm_mutex; // Format/conversion/write and route changes share this 
 uint8_t *s_pcm_workspace=nullptr; // One PSRAM chunk, owned under s_pcm_mutex.
 uint8_t s_usb_channels = 2, s_usb_bits = 16;
 uint8_t s_source_pcm_bits=16, s_usb_preferred_bits=16; // Protected by s_pcm_mutex.
+uint32_t s_source_rate=0, s_usb_preferred_rate=0;
 bool s_usb_streaming = false; // Protected by s_pcm_mutex.
 std::atomic<uint32_t> s_usb_retry_ms{0};
 std::mutex s_usb_lifecycle_mutex;
@@ -163,6 +164,17 @@ std::atomic<bool> s_pause{false};
 std::atomic<bool> s_bt_running{false};
 std::atomic<bool> s_bt_ready{false};
 std::atomic<uint32_t> s_output_rate{DEFAULT_OUTPUT_RATE};
+// The mode switch has already received SET MODE 1. The shared modem rail
+// stays powered, so bring up local I2S without issuing MODE a second time.
+std::atomic<bool> s_local_return_pending{false};
+bool s_local_slave = false;
+bool s_transmit_slave = false;
+uint32_t s_tx_clock_revision = 0;
+bool s_clock_uncertain = false;
+bool s_pending_unmute = false;
+unsigned s_rejected_rates = 0;
+bool adapt_playback_locked(uint32_t source);
+bool restore_local_clock();
 std::atomic<uint64_t> s_played_frames{0};
 std::atomic<uint32_t> s_file_pos{0};
 std::atomic<uint32_t> s_file_size{0};
@@ -216,6 +228,10 @@ bool s_uart_installed = false;
 std::atomic<bluetooth_audio_mode_t> s_bt_mode{BLUETOOTH_AUDIO_LOCAL};
 std::atomic<bool> s_bt_connected{false};
 std::atomic<bool> s_bt_switching{false};
+// MODE=2 can be acknowledged well before the headphones reconnect.
+std::atomic<bool> s_tx_pending{false};
+std::atomic<bool> s_speaker_retry{false};
+esp_err_t return_playback_to_speaker();
 std::atomic<bool> s_call_audio_requested{false};
 std::atomic<bluetooth_audio_mode_t> s_bt_alert_restore{BLUETOOTH_AUDIO_LOCAL};
 std::mutex s_bt_devices_mutex;
@@ -268,11 +284,11 @@ bool restore_speaker_locked()
     return restored;
 }
 
-void pa_set(bool on)
+bool pa_set(bool on)
 {
     std::lock_guard<std::mutex> route(s_pa_mutex);
     if (s_call_audio.load() || s_speaker_restore_pending.load() ||
-        (on && s_ringtone_playback.load() && !s_ringtone_requested.load())) return;
+        (on && s_ringtone_playback.load() && !s_ringtone_requested.load())) return false;
     const auto mode = s_bt_mode.load();
     on = mode == BLUETOOTH_AUDIO_RECEIVE || (on && mode == BLUETOOTH_AUDIO_LOCAL);
     const bool ok = on ? m5::In_I2C.bitOn(pins::io_address, PCA_PORT0_OUTPUT,
@@ -284,6 +300,7 @@ void pa_set(bool on)
     } else {
         ESP_LOGW(TAG, "PA_EN write failed (on=%d)", on);
     }
+    return ok;
 }
 
 bool force_speaker_output()
@@ -324,15 +341,28 @@ esp_err_t select_sink_locked(bool manual_speaker_fallback = false)
         usb_audio_output_is_connected();
     if (want_usb) {
         const uint8_t preferred=s31_usb_pcm::valid_bits(s_source_pcm_bits) ? s_source_pcm_bits : 16;
-        if (s_active_usb.load() && s_usb_streaming && s_usb_preferred_bits==preferred) return ESP_OK;
+        // Select the route now, open the endpoint only once the decoder
+        // supplies a format. Avoid starting every track with a 48 kHz stream.
+        if (!s_source_rate) {
+            if (!s_active_usb.load()) pa_set(false);
+            s_active_usb.store(true);
+            return ESP_OK;
+        }
+        if (s_active_usb.load() && s_usb_streaming && s_usb_preferred_bits==preferred &&
+            s_usb_preferred_rate==s_source_rate) return ESP_OK;
         uint32_t rate = 0;
         uint8_t channels = 0, bits = 0;
-        // Match P4's bit-depth preference and packed-24 layout. The shared
-        // facade and S31 class driver reject padded UAC2 subslots.
+        // Prefer stereo, then exact rate, then the source bit depth on ties.
         for (uint8_t c : {uint8_t(2), uint8_t(1)}) {
             for (uint8_t b : {preferred, uint8_t(32), uint8_t(24), uint8_t(16)}) {
-                if (usb_audio_output_select_rate(48000,48000,c,b,&rate)) {
-                    channels=c; bits=b; break;
+                uint32_t candidate=0;
+                if (!usb_audio_output_select_rate(s_source_rate,0,c,b,&candidate) || !candidate) continue;
+                const auto distance=[](uint32_t r) {
+                    return r>s_source_rate ? r-s_source_rate : s_source_rate-r;
+                };
+                if (!rate || distance(candidate)<distance(rate)) {
+                    rate=candidate; channels=c; bits=b;
+                    if (rate==s_source_rate) break;
                 }
             }
             if (rate) break;
@@ -340,22 +370,20 @@ esp_err_t select_sink_locked(bool manual_speaker_fallback = false)
         if (!rate) return ESP_ERR_NOT_SUPPORTED;
         // Apply attenuation before the first non-silent packet.
         usb_audio_output_set_volume(uint8_t(s_usb_volume.load()));
+        s_usb_streaming=false;
         const esp_err_t ret = usb_audio_output_start(rate,channels,bits);
         if (ret != ESP_OK) return ret;
         pa_set(false);
         s_usb_channels=channels; s_usb_bits=bits; s_usb_preferred_bits=preferred;
+        s_usb_preferred_rate=s_source_rate;
         s_active_rate.store(rate);
         s_usb_streaming=true;
         s_active_usb.store(true);
-        ESP_LOGI(TAG,"output USB: %u Hz %u ch %u bit",unsigned(rate),channels,bits);
+        ESP_LOGI(TAG,"output USB: %u Hz %u ch %u bit (source=%u Hz)",unsigned(rate),channels,bits,unsigned(s_source_rate));
         return ESP_OK;
     }
     if (s_output_mode.load()==AUDIO_OUTPUT_USB && !force_speaker_output() &&
         !manual_speaker_fallback) return ESP_ERR_NOT_FOUND;
-    if (s_usb_streaming) usb_audio_output_stop();
-    s_usb_streaming=false;
-    s_active_usb.store(false);
-    s_active_rate.store(s_output_rate.load());
     if (!s_bt_ready.load() || s_bt_mode.load() == BLUETOOTH_AUDIO_RECEIVE ||
         (s_bt_mode.load() == BLUETOOTH_AUDIO_TRANSMIT && !s_bt_connected.load())) {
         return ESP_ERR_INVALID_STATE;
@@ -364,14 +392,42 @@ esp_err_t select_sink_locked(bool manual_speaker_fallback = false)
         const auto error = s_i2s_error.load();
         return error == ESP_OK ? ESP_ERR_INVALID_STATE : error;
     }
-    pa_set(s_state.load()==AUDIO_PLAYBACK_PLAYING && !s_pause.load());
+    // Keep USB live until the replacement sink is usable.
+    if (s_usb_streaming) usb_audio_output_stop();
+    s_usb_streaming=false;
+    s_active_usb.store(false);
+    s_active_rate.store(s_output_rate.load());
+    // The first decoded buffer supplies the rate. Leave the PA muted until
+    // that buffer has selected and verified the local clock.
+    s_pending_unmute = s_local_slave;
+    if (!s_pending_unmute) pa_set(s_state.load()==AUDIO_PLAYBACK_PLAYING && !s_pause.load());
     return ESP_OK;
+}
+
+bool pcm_held()
+{
+    return s_pause.load() || s_bt_switching.load() ||
+        (s_tx_pending.load() && (!s_active_usb.load() || s_bt_connected.load())) ||
+        (!s_active_usb.load() && s_bt_mode.load()==BLUETOOTH_AUDIO_TRANSMIT &&
+         !s_bt_connected.load());
 }
 
 bool wait_pcm_unpaused()
 {
-    while (s_pause.load() && !s_stop.load()) vTaskDelay(pdMS_TO_TICKS(10));
+    while (pcm_held() && !s_stop.load()) vTaskDelay(pdMS_TO_TICKS(10));
     return !s_stop.load();
+}
+
+// A switch can start between the worker's pause check and acquiring PCM.
+// Recheck under the lock so the already decoded block survives a failed handoff.
+bool lock_file_pcm(std::unique_lock<std::mutex>& pcm)
+{
+    while (wait_pcm_unpaused()) {
+        pcm.lock();
+        if (!pcm_held()) return !s_stop.load();
+        pcm.unlock();
+    }
+    return false;
 }
 
 // -------------------------------------------------------------- converters --
@@ -871,7 +927,7 @@ uint32_t snap_rate(uint32_t measured)
 // Count I2S RX bytes over a short window to discover the BH1098G's actual
 // master clock.  The data itself is irrelevant (the pin may even float when
 // there is no microphone); only BCLK/WS matter.
-uint32_t measure_master_rate()
+uint32_t measure_master_rate(uint32_t *raw_hz = nullptr, bool switching = false)
 {
     if (s_rx == nullptr) return 0;
     // Do not start the clock before the first read: i2s_channel_read returns
@@ -881,13 +937,24 @@ uint32_t measure_master_rate()
     // Chunk N carries exactly the data that arrived since chunk N-1 was
     // completed, so measure between completions and skip the first chunk.
     uint8_t sample[1024];
+    if (raw_hz) {
+        // A diagnostic rate switch leaves old DMA blocks queued. Discard them
+        // before timing fresh completions, including a partially consumed block.
+        *raw_hz = 0;
+        for (unsigned i = 0; i < 16; ++i) {
+            size_t stale = 0;
+            i2s_channel_read(s_rx, sample, sizeof(sample), &stale, 0);
+            if (stale < sizeof(sample)) break;
+        }
+    }
     uint64_t bytes = 0;
     int64_t first = 0;
     int64_t last = 0;
     unsigned chunks = 0;
     unsigned timeouts = 0;
-    const int64_t deadline = esp_timer_get_time() + 800000;
-    while (esp_timer_get_time() < deadline && !s_stop.load()) {
+    const int64_t deadline = esp_timer_get_time() + (switching ? 320000 : 800000);
+    // Finish an in-flight switch even on stop: the next track must know the actual clock.
+    while (esp_timer_get_time() < deadline && (switching || !s_stop.load())) {
         size_t received = 0;
         const esp_err_t err = i2s_channel_read(s_rx, sample, sizeof(sample), &received,
                                                50);
@@ -917,6 +984,7 @@ uint32_t measure_master_rate()
         return 0;
     }
     const uint32_t rate = (uint32_t)((bytes / 8) * 1000000ull / (uint64_t)window);
+    if (raw_hz) *raw_hz = rate;
     const uint32_t snapped = snap_rate(rate);
     ESP_LOGI(TAG, "BH1098G master rate measured=%u Hz snapped=%u Hz "
              "(chunks=%u timeouts=%u window=%lld ms)",
@@ -931,9 +999,25 @@ uint32_t measure_master_rate()
 // slave to avoid two masters fighting over the bus.
 bool configure_sink_clock()
 {
+    const bool returning = s_bt_mode.load() == BLUETOOTH_AUDIO_LOCAL &&
+                           s_local_return_pending.load();
+    // MODE=1 normally selects 16 kHz itself. Reprogramming an already
+    // running clock here can disturb the local DAC after a TX session.
+    if (returning) vTaskDelay(pdMS_TO_TICKS(500));
+    s_local_slave = false;
+    s_transmit_slave = false;
+    s_clock_uncertain = false;
+    s_rejected_rates = 0;
+    s_output_rate.store(DEFAULT_OUTPUT_RATE);
     const bool bclk_driven = probe_pin_driven((gpio_num_t)pins::i2s_bclk, "BCLK");
     const bool ws_driven = probe_pin_driven((gpio_num_t)pins::i2s_ws, "WS");
     const bool esp_master = !bclk_driven && !ws_driven;
+    if (returning && (!bclk_driven || !ws_driven)) {
+        ESP_LOGE(TAG, "BT -> speaker: missing external clock, keeping PA muted");
+        s_i2s_error.store(ESP_ERR_INVALID_STATE);
+        s_local_return_pending.store(false);
+        return false;
+    }
     if (!esp_master && (!bclk_driven || !ws_driven)) {
         ESP_LOGW(TAG, "BH1098G drives only one of BCLK/WS; staying I2S slave");
     }
@@ -964,7 +1048,32 @@ bool configure_sink_clock()
         vTaskDelay(pdMS_TO_TICKS(300));
         detected = measure_master_rate();
     }
+    if (returning) {
+        s_local_return_pending.store(false);
+        if (detected == 44100 || detected == 48000) {
+            ESP_LOGW(TAG, "BT -> speaker: inherited %u Hz, restoring 16000 Hz", unsigned(detected));
+            if (uart_send("AT+SAMPLE=16000\r")) {
+                vTaskDelay(pdMS_TO_TICKS(300));
+                (void)uart_log_reply(100);
+                uint32_t raw = 0;
+                detected = measure_master_rate(&raw, true);
+            }
+        }
+        if (detected != DEFAULT_OUTPUT_RATE) {
+            ESP_LOGE(TAG, "BT -> speaker: unexpected clock %u, keeping PA muted", unsigned(detected));
+            destroy_i2s();
+            s_i2s_error.store(ESP_ERR_INVALID_STATE);
+            return false;
+        }
+        ESP_LOGI(TAG, "BT -> speaker: verified 16000 Hz, fresh I2S ready");
+    }
     if (detected != 0) s_output_rate.store(detected);
+    s_local_slave = s_bt_mode.load() == BLUETOOTH_AUDIO_LOCAL;
+    s_transmit_slave = s_bt_mode.load() == BLUETOOTH_AUDIO_TRANSMIT;
+    s_tx_clock_revision = s_bt_link_revision.load();
+    // A previous diagnostic or firmware may have left the module at a
+    // different rate. Never assume the default when RX timing is unknown.
+    s_clock_uncertain = (s_local_slave || s_transmit_slave) && detected == 0;
     ESP_LOGI(TAG, "output rate %u Hz (measured=%u Hz)",
              (unsigned)s_output_rate.load(), (unsigned)detected);
     return true;
@@ -972,7 +1081,7 @@ bool configure_sink_clock()
 
 void bt_init_task(void *)
 {
-    if (s_bt_mode.load() == BLUETOOTH_AUDIO_LOCAL) {
+    if (s_bt_mode.load() == BLUETOOTH_AUDIO_LOCAL && !s_local_return_pending.load()) {
         // sink_init() just switched the rail on: wait for the module to boot
         // before the first AT, otherwise the command is silently dropped.
         vTaskDelay(pdMS_TO_TICKS(BT_BOOT_SETTLE_MS));
@@ -1018,6 +1127,14 @@ bool sink_init(bool keep_call_pa = false)
 
 void sink_deinit()
 {
+    if (s_local_slave && s_rx) {
+        pa_set(false);
+        (void)restore_local_clock();
+    }
+    s_local_slave = false;
+    s_transmit_slave = false;
+    s_pending_unmute = false;
+    s_rejected_rates = 0;
     destroy_i2s();
     if (s_uart_installed && s_bt_mode.load() == BLUETOOTH_AUDIO_LOCAL) {
         uart_driver_delete(UART_NUM_1);
@@ -1084,6 +1201,33 @@ esp_audio_simple_dec_type_t type_from_path(const char *path)
     return ESP_AUDIO_SIMPLE_DEC_TYPE_NONE;
 }
 
+// Compressed streams have no seekable index in the simple decoder path.
+// Discard decoded PCM until the saved resume position is reached; the first
+// block after that is adjusted by dropping the leading samples in place.
+void skip_decoded_audio(esp_audio_simple_dec_handle_t decoder,
+                        const uint8_t *&data, size_t &length, uint64_t &skip_us)
+{
+    if (!skip_us || !length) return;
+    esp_audio_simple_dec_info_t info = {};
+    if (esp_audio_simple_dec_get_info(decoder, &info) != ESP_AUDIO_ERR_OK ||
+        info.sample_rate == 0 || info.channel == 0 || info.bits_per_sample < 8) return;
+    const size_t frame_bytes = size_t(info.channel) * ((info.bits_per_sample + 7) / 8);
+    const size_t frames = frame_bytes ? length / frame_bytes : 0;
+    if (!frames) return;
+    const uint64_t block_us = uint64_t(frames) * 1000000ull / info.sample_rate;
+    if (skip_us >= block_us) {
+        skip_us -= block_us;
+        data += frames * frame_bytes;
+        length -= frames * frame_bytes;
+        return;
+    }
+    const uint64_t skip_frames = skip_us * info.sample_rate / 1000000ull;
+    const size_t skip_bytes = size_t(std::min<uint64_t>(skip_frames, frames)) * frame_bytes;
+    data += skip_bytes;
+    length -= skip_bytes;
+    skip_us = 0;
+}
+
 bool play_pcm(Converters &converters, esp_audio_simple_dec_handle_t decoder,
               const uint8_t *data, size_t length)
 {
@@ -1105,10 +1249,10 @@ bool play_pcm(Converters &converters, esp_audio_simple_dec_handle_t decoder,
         }
         return true;
     }
-    if (!wait_pcm_unpaused()) return false;
-    std::lock_guard<std::mutex> pcm(s_pcm_mutex);
+    std::unique_lock<std::mutex> pcm(s_pcm_mutex, std::defer_lock);
+    if (!lock_file_pcm(pcm)) return false;
     s_source_pcm_bits=info.bits_per_sample;
-    if (s_active_usb.load() && select_sink_locked()!=ESP_OK) return false;
+    if (!adapt_playback_locked(info.sample_rate)) return false;
     const uint32_t target = s_active_rate.load();
     const uint8_t target_bits=s_active_usb.load() ? s_usb_bits : 16;
     if (!converters.configure(info.sample_rate, info.channel, info.bits_per_sample,
@@ -1359,7 +1503,7 @@ struct NetworkRateTiming {
 esp_gmf_job_err_t network_rate_open(void *self, void *context)
 {
     auto *cfg = static_cast<esp_ae_rate_cvt_cfg_t *>(OBJ_GET_CFG(self));
-    // A continuous 44.1/48 -> 16 kHz stream must fit the BH1098G DMA budget.
+    // Preserve decoded PCM until the actual output device is known.
     // Keep the SDK's filtered resampler, with its least expensive filter and
     // speed-oriented implementation. This also applies on a format reopen.
     cfg->complexity = 1;
@@ -1376,6 +1520,10 @@ esp_gmf_job_err_t network_rate_open(void *self, void *context)
 esp_gmf_job_err_t network_rate_process(void *self, void *context)
 {
     const int64_t begin = esp_timer_get_time();
+    // GMF may reopen internally after a format change. Publish the current
+    // output format before processing, which can synchronously call network_write.
+    auto *format = static_cast<esp_ae_rate_cvt_cfg_t *>(OBJ_GET_CFG(self));
+    if (format->dest_rate) s_network_pcm_rate.store(format->dest_rate);
     const auto result = s_network_rate_process(self, context);
     const uint32_t elapsed = uint32_t(esp_timer_get_time() - begin);
     auto &timing = s_network_rate_timing;
@@ -1435,14 +1583,17 @@ int network_write(uint8_t *data, int length, void *)
             report=true;
         }
     }
-    if (!wait_pcm_unpaused()) return length;
     bool ok=false;
     {
-        std::lock_guard<std::mutex> pcm(s_pcm_mutex);
+        std::unique_lock<std::mutex> pcm(s_pcm_mutex, std::defer_lock);
+        if (!lock_file_pcm(pcm)) return length;
         const uint8_t *output=nullptr;
         uint32_t frames=0;
+        const uint32_t source = s_network_pcm_rate.load();
+        s_source_pcm_bits=16;
+        if (!adapt_playback_locked(source)) return s_stop.load() ? length : -1;
         const uint8_t target_bits=s_active_usb.load() ? s_usb_bits : 16;
-        ok=s_network_sink_converter.configure(s_network_pcm_rate.load(),2,16,s_active_rate.load(),target_bits) &&
+        ok=s_network_sink_converter.configure(source,2,16,s_active_rate.load(),target_bits) &&
             s_network_sink_converter.process(data,size_t(length),&output,&frames) && write_pcm(output,frames,target_bits);
     }
     // Queue the recovered PCM before printing; diagnostics must not extend an
@@ -1512,15 +1663,13 @@ int network_prepare(esp_asp_handle_t *handle, void *)
             io->io_cfg.buffer_cfg.read_filter=network_live_http_read_filter;
         }
     }
-    // BH1098G owns the hardware clock: upsample low-rate stations too, rather
-    // than applying the adaptive upper limit used by the P4 codec.
-    if (esp_gmf_rate_cvt_clear_max_dest_rate(rate) != ESP_GMF_ERR_OK ||
-        esp_gmf_rate_cvt_set_dest_rate(rate, s_network_pcm_rate.load()) != ESP_GMF_ERR_OK ||
+    // Follow the decoder through GMF; convert once at the shared PCM sink.
+    // The ceiling also bounds memory for unusually high rate streams.
+    if (esp_gmf_rate_cvt_set_max_dest_rate(rate, 96000) != ESP_GMF_ERR_OK ||
         esp_gmf_ch_cvt_set_dest_channel(channel, 2) != ESP_GMF_ERR_OK ||
         esp_gmf_bit_cvt_set_dest_bits(bits, 16) != ESP_GMF_ERR_OK) return -1;
-    ESP_LOGI(TAG, "radio pipeline PCM: %u Hz stereo 16 bit -> %s",
-             unsigned(s_network_pcm_rate.load()),
-             s_active_usb.load() ? "USB sink (format conversion at output)" : "BH1098G speaker");
+    ESP_LOGI(TAG, "radio pipeline PCM: adaptive stereo 16 bit -> %s",
+             s_active_usb.load() ? "USB" : "BH1098G");
     return 0;
 }
 
@@ -1657,6 +1806,7 @@ bool create_network_locked()
 
 bool join_worker_locked()
 {
+    s_speaker_retry.store(false);
     // Cancel metadata work before changing or stopping the current song.
     ++s_duration_generation;
     s_stop.store(true);
@@ -1666,7 +1816,7 @@ bool join_worker_locked()
     if (s_worker == nullptr) {
         { std::lock_guard<std::mutex> pcm(s_pcm_mutex);
           usb_audio_output_stop(); s_usb_streaming=false; s_active_usb.store(false);
-          s_source_pcm_bits=16; }
+          s_source_pcm_bits=16; s_source_rate=0; }
         (void)xSemaphoreTake(s_exited, 0);
         s_ringtone_playback.store(false);
         s_stop.store(false);
@@ -1683,7 +1833,7 @@ bool join_worker_locked()
     s_ringtone_playback.store(false);
     { std::lock_guard<std::mutex> pcm(s_pcm_mutex);
       usb_audio_output_stop(); s_usb_streaming=false; s_active_usb.store(false);
-      s_source_pcm_bits=16; }
+      s_source_pcm_bits=16; s_source_rate=0; }
     s_stop.store(false);
     s_pause.store(false);
     return true;
@@ -1775,6 +1925,8 @@ void worker_task(void *arg)
     size_t output_capacity = OUTPUT_CHUNK_INITIAL;
     bool ok = input != nullptr && output != nullptr;
     bool failed = false;
+    // Resume offset for compressed streams; raw WAV seeks by file offset.
+    uint64_t skip_us = job->wav.rate ? 0 : uint64_t(job->start_ms) * 1000;
 
     if (!s_decoders_registered) {
         esp_audio_dec_register_default();
@@ -1807,11 +1959,11 @@ void worker_task(void *arg)
                  (unsigned)s_output_rate.load(), s_volume.load());
         {
             std::lock_guard<std::mutex> pcm(s_pcm_mutex);
-            ok=select_sink_locked()==ESP_OK;
+            ok=select_sink_locked()==ESP_OK || s_tx_pending.load();
         }
         if (!ok) failed=true;
         while (ok && !s_stop.load()) {
-            if (s_pause.load()) {
+            if (pcm_held()) {
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
@@ -1830,7 +1982,10 @@ void worker_task(void *arg)
                 if (!remaining) break;
                 const size_t count = fread(input, 2, std::min(remaining, size_t(INPUT_CHUNK_BYTES)) / 2, job->file);
                 if (!count) { failed = true; break; }
-                std::lock_guard<std::mutex> pcm(s_pcm_mutex);
+                std::unique_lock<std::mutex> pcm(s_pcm_mutex, std::defer_lock);
+                if (!lock_file_pcm(pcm)) break;
+                s_source_pcm_bits=16;
+                if (!adapt_playback_locked(job->wav.rate)) { failed=true; break; }
                 const uint8_t bits = s_active_usb.load() ? s_usb_bits : 16;
                 const uint8_t *converted = nullptr;
                 uint32_t frames = 0;
@@ -1884,13 +2039,25 @@ void worker_task(void *arg)
                     failed = true;
                     break;
                 }
-                if (frame.decoded_size > 0 &&
-                    !play_pcm(converters, decoder, frame.buffer, frame.decoded_size)) {
-                    if (!s_stop.load()) {
-                        ESP_LOGE(TAG, "PCM output failed");
-                        failed = true;
+                if (frame.decoded_size > 0) {
+                    const uint8_t *pcm = frame.buffer;
+                    size_t pcm_bytes = frame.decoded_size;
+                    if (skip_us) {
+                        while (skip_us && pcm_held() && !s_stop.load())
+                            vTaskDelay(pdMS_TO_TICKS(20));
+                        skip_decoded_audio(decoder, pcm, pcm_bytes, skip_us);
+                        if (!skip_us)
+                            ESP_LOGI(TAG, "resume position reached: %u ms",
+                                     unsigned(job->start_ms));
                     }
-                    break;
+                    if (pcm_bytes &&
+                        !play_pcm(converters, decoder, pcm, pcm_bytes)) {
+                        if (!s_stop.load()) {
+                            ESP_LOGE(TAG, "PCM output failed");
+                            failed = true;
+                        }
+                        break;
+                    }
                 }
                 const uint32_t consumed = raw.consumed;
                 raw.buffer += consumed;
@@ -1944,6 +2111,7 @@ static esp_err_t initialize_audio(bool use_usb, bool call_recording = false)
             !s_bt_running.load() && !s_tx && !s_active_usb.load()) {
             xSemaphoreTake(s_lock, portMAX_DELAY);
             const bool ready = configure_sink_clock();
+            s_bt_ready.store(ready);
             xSemaphoreGive(s_lock);
             if (!ready && !use_usb) return s_i2s_error.load();
         }
@@ -2035,7 +2203,7 @@ esp_err_t audio_radio_play(const char *url)
     s_state.store(AUDIO_PLAYBACK_PLAYING);
     s_network_active.store(true);
     s_network_write_enabled.store(true);
-    pa_set(!s_active_usb.load());
+    if (!s_active_usb.load() && !s_local_slave) pa_set(true);
     const auto result = esp_audio_simple_player_run(s_network_player, url, nullptr);
     if (result != ESP_GMF_ERR_OK) {
         ESP_LOGE(TAG, "radio start failed: %d", (int)result);
@@ -2083,12 +2251,20 @@ static esp_err_t play_file(const char *path, bool ringtone, int32_t wav_position
     job->type = type;
     job->size = (uint32_t)size;
     if (wav_position >= 0) {
-        if (!job->wav.read(file)) {
-            fclose(file);
-            delete job;
-            return ESP_ERR_INVALID_RESPONSE;
+        if (job->wav.read(file)) {
+            job->start_ms = std::min(uint32_t(wav_position), job->wav.duration());
+        } else {
+            // Compressed formats are decoded from the beginning and the output
+            // up to start_ms is discarded in worker_task.
+            job->wav = {};
+            clearerr(file);
+            if (fseek(file, 0, SEEK_SET) != 0) {
+                fclose(file);
+                delete job;
+                return ESP_ERR_INVALID_RESPONSE;
+            }
+            job->start_ms = uint32_t(wav_position);
         }
-        job->start_ms = std::min(uint32_t(wav_position), job->wav.duration());
     }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -2149,6 +2325,12 @@ esp_err_t audio_radio_play_file(const char *path)
     return play_file(path, false);
 }
 
+esp_err_t audio_radio_play_file_at(const char *path, uint32_t position_ms)
+{
+    if (!position_ms) return play_file(path, false);
+    return play_file(path, false, int32_t(std::min<uint32_t>(position_ms, INT32_MAX)));
+}
+
 esp_err_t audio_radio_play_default(void)
 {
     return audio_radio_play("http://ngcdn001.cnr.cn/live/zgzs/index.m3u8");
@@ -2195,7 +2377,20 @@ esp_err_t audio_radio_resume(void)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     esp_err_t result = ESP_ERR_INVALID_STATE;
     if (s_state.load() == AUDIO_PLAYBACK_PAUSED) {
-        if (s_usb_loss_pause.load()) {
+        if (s_speaker_retry.load()) {
+            // Mode changes normally take backend before s_lock. Never wait
+            // for it in the opposite order.
+            std::unique_lock<std::mutex> backend(s_backend_mutex, std::try_to_lock);
+            if (backend.owns_lock() && !s_call_audio.load() && !s_call_audio_requested.load()) {
+                result = return_playback_to_speaker();
+                if (result == ESP_OK) {
+                    s_speaker_retry.store(false);
+                    s_state.store(AUDIO_PLAYBACK_PLAYING);
+                    s_pause.store(false);
+                }
+            }
+        }
+        else if (s_usb_loss_pause.load()) {
             std::lock_guard<std::mutex> pcm(s_pcm_mutex);
             result=select_sink_locked(!usb_audio_output_is_connected());
             if (result==ESP_OK) { s_usb_loss_pause.store(false); s_pause.store(false); }
@@ -2289,6 +2484,14 @@ esp_err_t audio_radio_set_output_mode(audio_output_mode_t mode)
         std::lock_guard<std::mutex> pcm(s_pcm_mutex);
         ret=select_sink_locked();
         if (ret!=ESP_OK) { s_output_mode.store(previous); (void)select_sink_locked(); }
+        else {
+            // A newer explicit USB selection wins over a delayed BT link.
+            if (mode==AUDIO_OUTPUT_USB) s_tx_pending.store(false);
+            if (s_usb_loss_pause.exchange(false)) {
+                s_pause.store(false);
+                s_state.store(AUDIO_PLAYBACK_PLAYING);
+            }
+        }
     }
     if (s_output_mode.load()==AUDIO_OUTPUT_SPEAKER) {
         finish_usb_host();
@@ -2376,6 +2579,7 @@ static void deinitialize_audio(bool use_usb)
         xSemaphoreGive(s_lock);
         return;
     }
+    s_tx_pending.store(false);
     s_state.store(AUDIO_PLAYBACK_IDLE);
     pa_set(false);
     xSemaphoreGive(s_lock);
@@ -2391,7 +2595,7 @@ static void deinitialize_audio(bool use_usb)
     sink_deinit();
     { std::lock_guard<std::mutex> pcm(s_pcm_mutex);
       usb_audio_output_stop(); s_usb_streaming=false; s_active_usb.store(false);
-      s_source_pcm_bits=16;
+      s_source_pcm_bits=16; s_source_rate=0;
       heap_caps_free(s_pcm_workspace); s_pcm_workspace=nullptr; }
     if (use_usb) finish_usb_host();
     ESP_LOGI(TAG, "deinitialized");
@@ -2532,7 +2736,7 @@ struct BtScanReply {
 // The audio backend lock gives the UART a single reader during mode changes,
 // discovery, pairing and asynchronous connection notifications.
 esp_err_t read_bt_events(const char *expected, uint32_t timeout_ms, bool interrupt_for_call = false,
-                         BtScanReply *scan = nullptr)
+                         BtScanReply *scan = nullptr, bluetooth_audio_probe_t *probe = nullptr)
 {
     const auto started_at = esp_timer_get_time();
     const auto deadline = started_at + int64_t(timeout_ms) * 1000;
@@ -2556,6 +2760,19 @@ esp_err_t read_bt_events(const char *expected, uint32_t timeout_ms, bool interru
                 const auto first = line.find_first_not_of(" \t");
                 const auto last = line.find_last_not_of(" \t");
                 line = first == std::string_view::npos ? std::string_view{} : line.substr(first, last - first + 1);
+                constexpr std::string_view version_prefix = "AT+GVER=";
+                if (probe && line.starts_with(version_prefix)) {
+                    const auto version = line.substr(version_prefix.size());
+                    if (version.size() >= 2 && version.size() < sizeof(probe->version) &&
+                        version.front() == 'V' &&
+                        version.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_+") ==
+                            std::string_view::npos) {
+                        snprintf(probe->version, sizeof(probe->version), "%.*s", int(version.size()), version.data());
+                        result = ESP_OK;
+                    }
+                    s_bt_line_size = 0;
+                    continue;
+                }
                 const bool device = observe_bt_line(line);
                 if (scan && !scan->started &&
                     (device || line.find("INQUIRING START") != std::string_view::npos)) {
@@ -2566,7 +2783,7 @@ esp_err_t read_bt_events(const char *expected, uint32_t timeout_ms, bool interru
                     (scan && !device && line.find(expected) != std::string_view::npos) ||
                     (std::string_view(expected) == "CONNECT SUCCESS" && bt_link_event(line) == BtLinkEvent::Connected) ||
                     (std::string_view(expected) == "AT+LOCAL_NAME=" && line.starts_with(expected)))) result = ESP_OK;
-                else if (expected && (line == "ERROR" || line == "CONNECT FAIL")) result = ESP_FAIL;
+                else if (expected && (line == "ERROR" || line == "AT ERROR" || line == "CONNECT FAIL")) result = ESP_FAIL;
                 else if (expected && line == "CONNECT TIMEOUT") result = ESP_ERR_TIMEOUT;
             }
             s_bt_line_size = 0;
@@ -2596,8 +2813,364 @@ esp_err_t request_bt_mode(bluetooth_audio_mode_t mode, bool interrupt_for_call =
     } else {
         vTaskDelay(pdMS_TO_TICKS(700));
     }
+    if (mode == BLUETOOTH_AUDIO_LOCAL && s_bt_mode.load() == BLUETOOTH_AUDIO_TRANSMIT &&
+        !interrupt_for_call) {
+        // As on cold startup, SET MODE 1 alone does not prove the module
+        // selected the local I2S input. Repeat RX=2 once on a silent UART.
+        if (!uart_log_reply(150)) {
+            ESP_LOGI(TAG, "BT -> speaker: retry local I2S input");
+            if (!uart_send(prepare[index])) return ESP_FAIL;
+            vTaskDelay(pdMS_TO_TICKS(700));
+            (void)uart_log_reply(150);
+        }
+    }
     if (!uart_send(commands[index])) return ESP_FAIL;
     return read_bt_events(replies[index], 1600, interrupt_for_call);
+}
+
+bool probe_matches(uint32_t hz, uint32_t target)
+{
+    // Stricter than the normal playback snap tolerance, so 44.1 and 48 kHz
+    // never overlap and a marginal measurement is not reported as a pass.
+    return hz >= target - target / 50 && hz <= target + target / 50;
+}
+
+enum class SampleReply { Unknown, Rejected, Ok, Echo, TxFailed };
+
+SampleReply probe_sample_command(uint32_t target, uint32_t &measured, bool crlf, bool switching = false)
+{
+    char cmd[32];
+    snprintf(cmd, sizeof(cmd), "AT+SAMPLE=%u%s", unsigned(target), crlf ? "\r\n" : "\r");
+    uart_flush_input(UART_NUM_1);
+    const bool sent = uart_send(cmd);
+    vTaskDelay(pdMS_TO_TICKS(switching ? 100 : 300));
+    char buffer[128]{};
+    const int size = uart_read_bytes(UART_NUM_1, buffer, sizeof(buffer)-1, pdMS_TO_TICKS(50));
+    const std::string_view reply(buffer, size > 0 ? size : 0);
+    if (!reply.empty()) ESP_LOGI(TAG, "BH1098G sample RX: %s", buffer);
+    // The protocol does not specify a positive reply. Keep UART status
+    // separate from the physical clock, especially when already at 16 kHz.
+    auto status = SampleReply::Unknown;
+    if (!sent) status = SampleReply::TxFailed;
+    else if (reply.find("ERROR") != std::string_view::npos) status = SampleReply::Rejected;
+    else if (reply.starts_with(std::string_view(cmd).substr(0, strlen(cmd) - (crlf ? 2 : 1)))) status = SampleReply::Echo;
+    else if (reply.find("OK") != std::string_view::npos) status = SampleReply::Ok;
+    measure_master_rate(&measured, switching);
+    ESP_LOGI(TAG, "BH1098G sample test: target=%u ending=%s reply=%s measured=%u clock_match=%d",
+             unsigned(target), crlf ? "CRLF" : "CR",
+             status == SampleReply::Rejected ? "ERROR" : status == SampleReply::Ok ? "OK" :
+             status == SampleReply::Echo ? "ECHO" :
+             status == SampleReply::TxFailed ? "TX_FAILED" : "UNKNOWN",
+             unsigned(measured), int(probe_matches(measured, target)));
+    return status;
+}
+
+constexpr uint32_t playback_clock(uint32_t source)
+{
+    switch (source) {
+    case 22050: case 44100: case 88200: return 44100;
+    case 24000: case 32000: case 48000: case 96000: return 48000;
+    default: return DEFAULT_OUTPUT_RATE;
+    }
+}
+
+// Called only by the PCM owner or with playback quiescent. The module is
+// I2S master; the ESP slave keeps its existing slots and DMA allocation.
+bool set_local_clock(uint32_t target)
+{
+    uint32_t measured = 0;
+    s_clock_uncertain = true;
+    const auto reply = probe_sample_command(target, measured, false, true);
+    if (!probe_matches(measured, target)) return false;
+    if (target != DEFAULT_OUTPUT_RATE &&
+        (reply == SampleReply::Rejected || reply == SampleReply::TxFailed)) return false;
+    s_output_rate.store(target);
+    s_clock_uncertain = false;
+    return true;
+}
+
+bool restore_local_clock()
+{
+    if (!s_local_slave || (!s_clock_uncertain && s_output_rate.load() == DEFAULT_OUTPUT_RATE)) return true;
+    pa_set(false);
+    if (set_local_clock(DEFAULT_OUTPUT_RATE)) return true;
+    ESP_LOGE(TAG, "BH1098G could not verify 16 kHz restore");
+    return false;
+}
+
+// SAMPLE is documented for mode 1 only. In mode 2 follow the negotiated
+// I2S clock. Do not send a mode-1 command or restart TX on every song.
+bool adapt_transmit_locked(uint32_t source)
+{
+    if (!s_bt_connected.load() || !s_tx || !s_rx) return false;
+    const auto revision = s_bt_link_revision.load();
+    if (revision == s_tx_clock_revision && !s_clock_uncertain) return true;
+    s_clock_uncertain = true;
+    uint32_t measured = 0;
+    const auto actual = measure_master_rate(&measured, true);
+    if (!s_bt_connected.load() || revision != s_bt_link_revision.load() ||
+        (actual != DEFAULT_OUTPUT_RATE && actual != 44100 && actual != 48000) ||
+        !probe_matches(measured, actual)) {
+        ESP_LOGE(TAG, "BT TX clock unconfirmed: measured=%u; PCM stopped", unsigned(measured));
+        return false;
+    }
+    s_output_rate.store(actual);
+    s_active_rate.store(actual);
+    s_tx_clock_revision = revision;
+    s_clock_uncertain = false;
+    ESP_LOGI(TAG, "BT TX PCM: source=%u measured=%u output=%u",
+             unsigned(source), unsigned(measured), unsigned(actual));
+    return !s_stop.load() && !s_call_audio_requested.load();
+}
+
+bool adapt_playback_locked(uint32_t source)
+{
+    if (!source) return false;
+    const bool first_block = s_source_rate == 0;
+    s_source_rate = source;
+    if (s_active_usb.load()) {
+        if (s_usb_streaming && s_usb_preferred_rate==source &&
+            s_usb_preferred_bits==s_source_pcm_bits) return true;
+        if (!usb_audio_output_is_connected()) return false;
+        return select_sink_locked()==ESP_OK && s_usb_streaming;
+    }
+    if (s_stop.load() || s_call_audio.load()) return false;
+    if (first_block) {
+        // A failed clock change suppresses retries within this track only.
+        // A transient failure must not pin subsequent tracks to 16 kHz.
+        ESP_LOGI(TAG, "PCM route: mode=%d connected=%d tx_slave=%d local_slave=%d source=%u current=%u prior_rejects=0x%x",
+                 int(s_bt_mode.load()), int(s_bt_connected.load()), int(s_transmit_slave),
+                 int(s_local_slave), unsigned(source), unsigned(s_output_rate.load()), s_rejected_rates);
+        if (s_transmit_slave) s_rejected_rates = 0;
+    }
+    if (s_transmit_slave && s_bt_mode.load()==BLUETOOTH_AUDIO_TRANSMIT)
+        return adapt_transmit_locked(source);
+    if (!s_local_slave || s_bt_mode.load()!=BLUETOOTH_AUDIO_LOCAL) return true;
+    // V1.09 can report a matching RX clock while speaker playback is badly
+    // distorted. Keep local playback on the validated 16 kHz path until
+    // high-rate TX framing and output levels have been verified on hardware.
+    constexpr bool enable_high_rate_speaker = false;
+    uint32_t target = enable_high_rate_speaker && !s_ringtone_playback.load()
+                          ? playback_clock(source) : DEFAULT_OUTPUT_RATE;
+    const unsigned bit = target == 44100 ? 1u : 2u;
+    if (s_rejected_rates & bit) target = DEFAULT_OUTPUT_RATE;
+    if (s_clock_uncertain || target != s_output_rate.load()) {
+        pa_set(false);
+        s_pending_unmute = true;
+        if (!set_local_clock(target)) {
+            if (target != DEFAULT_OUTPUT_RATE) s_rejected_rates |= bit;
+            ESP_LOGW(TAG, "BH1098G %u Hz unconfirmed, checking 16 kHz fallback", unsigned(target));
+            if (target == DEFAULT_OUTPUT_RATE || !set_local_clock(DEFAULT_OUTPUT_RATE)) {
+                ESP_LOGE(TAG, "BH1098G unknown clock, stopping PCM");
+                return false;
+            }
+        }
+        s_active_rate.store(s_output_rate.load());
+    }
+    if (s_stop.load() || s_call_audio_requested.load()) return false;
+    if (s_pending_unmute && s_state.load() == AUDIO_PLAYBACK_PLAYING && !s_pause.load()) {
+        ESP_LOGI(TAG, "adaptive PCM: source=%u output=%u DMA=%u ms", unsigned(source),
+                 unsigned(s_active_rate.load()), unsigned(s_codec_dma_frames.load()*1000/s_active_rate.load()));
+        if (!pa_set(true) && !pa_set(true)) {
+            ESP_LOGE(TAG, "speaker PA enable failed, stopping PCM");
+            return false;
+        }
+        s_pending_unmute = false;
+        uint8_t pins0 = 0;
+        const bool read = m5::In_I2C.readRegister(pins::io_address, 0, &pins0, 1, 100000);
+        ESP_LOGI(TAG, "speaker pins: read=%d PA=%d modem_route=%d elapsed=%llu ms",
+                 int(read), int((pins0 & PCA_PA_MASK)!=0), int((pins0 & PCA_CALL_ROUTE_MASK)!=0),
+                 (unsigned long long)(s_played_time_us.load()/1000));
+    }
+    return true;
+}
+
+esp_err_t probe_local_audio(uint32_t rate, bluetooth_audio_probe_t &report)
+{
+    uart_flush_input(UART_NUM_1);
+    s_bt_line_size = 0;
+    s_bt_line_overflow = false;
+    if (!uart_send("AT+GVER=1\r\n")) return ESP_FAIL;
+    const auto version = read_bt_events("AT+GVER=", 1000, true, nullptr, &report);
+    ESP_LOGI(TAG, "BH1098G firmware: %s", report.version[0] ? report.version : "unknown");
+    if (!rate) return version;
+    if (s_call_audio_requested.load()) return ESP_ERR_INVALID_STATE;
+    const auto mode = request_bt_mode(BLUETOOTH_AUDIO_LOCAL, true);
+    if (mode != ESP_OK) return mode;
+    // Never supply BCLK/WS while testing a module that can change its own clock.
+    auto err = create_i2s(false, CODEC_DMA_FALLBACK_DESC_NUM, CODEC_DMA_FALLBACK_FRAME_NUM);
+    if (err != ESP_OK) return err;
+    measure_master_rate(&report.baseline_hz);
+    if (s_call_audio_requested.load()) return ESP_ERR_INVALID_STATE;
+    if (!probe_matches(report.baseline_hz, DEFAULT_OUTPUT_RATE)) {
+        // A previous interrupted test may have left the module at a high rate.
+        // Recover the standard clock before allowing another test.
+        if (!probe_matches(report.baseline_hz, 44100) && !probe_matches(report.baseline_hz, 48000))
+            return ESP_ERR_INVALID_RESPONSE;
+        probe_sample_command(DEFAULT_OUTPUT_RATE, report.restored_hz, true);
+        if (!probe_matches(report.restored_hz, DEFAULT_OUTPUT_RATE)) {
+            report.restore_required = true;
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+        if (s_call_audio_requested.load()) return ESP_ERR_INVALID_STATE;
+    }
+
+    // No early returns after changing the clock. Even a failed UART write
+    // could have reached the module, so restore and verify the normal rate.
+    report.restore_required = true;
+    auto reply = probe_sample_command(rate, report.measured_hz, false);
+    const bool retry = reply == SampleReply::Rejected &&
+        probe_matches(report.measured_hz, DEFAULT_OUTPUT_RATE) && !s_call_audio_requested.load();
+    if (retry) reply = probe_sample_command(rate, report.measured_hz, true);
+    const bool matched = reply != SampleReply::Rejected && reply != SampleReply::TxFailed &&
+                         probe_matches(report.measured_hz, rate);
+    if (reply == SampleReply::Rejected && probe_matches(report.measured_hz, DEFAULT_OUTPUT_RATE)) {
+        // Both the rejection and the measured baseline indicate no switch.
+        // Recheck instead of sending another unsupported command.
+        measure_master_rate(&report.restored_hz);
+    } else {
+        probe_sample_command(DEFAULT_OUTPUT_RATE, report.restored_hz, retry);
+    }
+    if (!probe_matches(report.restored_hz, DEFAULT_OUTPUT_RATE)) {
+        ESP_LOGW(TAG, "BH1098G restoring 16 kHz via local mode reset");
+        (void)request_bt_mode(BLUETOOTH_AUDIO_LOCAL, true);
+        probe_sample_command(DEFAULT_OUTPUT_RATE, report.restored_hz, !retry);
+    }
+    ESP_LOGI(TAG, "BH1098G final clock: measured=%u", unsigned(report.restored_hz));
+    report.restore_required = !probe_matches(report.restored_hz, DEFAULT_OUTPUT_RATE);
+    if (report.restore_required) return ESP_ERR_INVALID_RESPONSE;
+    if (reply == SampleReply::TxFailed) return ESP_FAIL;
+    if (reply == SampleReply::Rejected) return ESP_ERR_NOT_SUPPORTED;
+    return matched ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+}
+
+// Caller holds backend and s_lock. Stop only at a PCM block boundary:
+// the decoder, file offset, playback counters and pause state stay alive.
+esp_err_t return_playback_to_speaker()
+{
+    std::unique_lock<std::mutex> pcm(s_pcm_mutex, std::defer_lock);
+    const auto deadline = esp_timer_get_time() + 1200000;
+    while (!pcm.try_lock()) {
+        if (esp_timer_get_time() >= deadline) return ESP_ERR_TIMEOUT;
+        vTaskDelay(1);
+    }
+    if (s_call_audio_requested.load() || !s_uart_installed) return ESP_ERR_INVALID_STATE;
+    const auto elapsed = s_played_time_us.load();
+    const bool usb = s_active_usb.load();
+    if (!pa_set(false)) return ESP_FAIL;
+    s_tx_pending.store(false);
+    // Stop DMA while the old master clock is still running. Do not leave
+    // the TX peripheral driving the module across a mode change.
+    s_bt_ready.store(false);
+    destroy_i2s();
+    s_transmit_slave = false;
+    s_local_slave = false;
+    s_pending_unmute = false;
+    esp_err_t result = ESP_FAIL;
+    for (unsigned attempt=1; attempt<=2; ++attempt) {
+        if (s_call_audio_requested.load()) break;
+        uart_flush_input(UART_NUM_1);
+        s_bt_line_size = 0;
+        s_bt_line_overflow = false;
+        result = request_bt_mode(BLUETOOTH_AUDIO_LOCAL);
+        ESP_LOGI(TAG, "BT -> speaker: attempt=%u mode_ack=%s", attempt, esp_err_to_name(result));
+        if (result != ESP_OK) continue;
+        s_bt_mode.store(BLUETOOTH_AUDIO_LOCAL);
+        publish_bt_link(false);
+        s_local_return_pending.store(true);
+        result = ESP_FAIL;
+        {
+            std::lock_guard<std::mutex> route(s_pa_mutex);
+            if (!restore_speaker_locked()) continue;
+        }
+        if (configure_sink_clock()) { result=ESP_OK; break; }
+        destroy_i2s();
+    }
+    if (result != ESP_OK) {
+        // Keep the open file, decoder and timeline for an explicit resume.
+        if (!usb && s_worker && !s_stop.load()) {
+            s_speaker_retry.store(true);
+            s_pause.store(true);
+            s_state.store(AUDIO_PLAYBACK_PAUSED);
+        }
+        ESP_LOGE(TAG, "BT -> speaker: recovery failed at %llu ms, retry=%d",
+                 (unsigned long long)(elapsed/1000), int(s_speaker_retry.load()));
+        return result;
+    }
+    s_bt_ready.store(true);
+    s_speaker_retry.store(false);
+    if (!usb) {
+        s_active_rate.store(s_output_rate.load());
+        // Only the first real PCM block may enable PA (also after resume).
+        s_pending_unmute = true;
+    }
+    ESP_LOGI(TAG, "BT -> speaker: playback preserved at %llu ms, paused=%d USB=%d",
+             (unsigned long long)(elapsed/1000), int(s_pause.load()), int(usb));
+    return ESP_OK;
+}
+
+// Same lock order as the reverse handoff. Never join the decoder here.
+esp_err_t begin_playback_to_bt()
+{
+    std::unique_lock<std::mutex> pcm(s_pcm_mutex, std::defer_lock);
+    const auto deadline = esp_timer_get_time() + 1200000;
+    while (!pcm.try_lock()) {
+        if (esp_timer_get_time() >= deadline) return ESP_ERR_TIMEOUT;
+        vTaskDelay(1);
+    }
+    if (s_call_audio_requested.load() || !s_uart_installed) return ESP_ERR_INVALID_STATE;
+    if (!pa_set(false)) return ESP_FAIL;
+    s_bt_ready.store(false);
+    destroy_i2s();
+    s_local_slave = s_transmit_slave = s_pending_unmute = false;
+    uart_flush_input(UART_NUM_1);
+    s_bt_line_size = 0;
+    s_bt_line_overflow = false;
+    publish_bt_link(false);
+    const auto result = request_bt_mode(BLUETOOTH_AUDIO_TRANSMIT);
+    if (result != ESP_OK) {
+        pcm.unlock();
+        (void)return_playback_to_speaker();
+        return result;
+    }
+    s_bt_mode.store(BLUETOOTH_AUDIO_TRANSMIT);
+    s_local_return_pending.store(false);
+    s_speaker_retry.store(false);
+    s_tx_pending.store(true);
+    ESP_LOGI(TAG, "output -> BT: waiting for link at %llu ms, paused=%d USB=%d",
+             (unsigned long long)(s_played_time_us.load()/1000), int(s_pause.load()), int(s_active_usb.load()));
+    return ESP_OK;
+}
+
+// Called after the UART link event with backend, player and PCM locked.
+bool finish_playback_to_bt()
+{
+    if (!s_bt_connected.load() || s_bt_mode.load()!=BLUETOOTH_AUDIO_TRANSMIT ||
+        s_call_audio_requested.load() || s_stop.load()) return false;
+    if (!s_tx && !configure_sink_clock()) return false;
+    if (s_clock_uncertain && !adapt_transmit_locked(s_source_rate)) {
+        destroy_i2s();
+        return false;
+    }
+    s_bt_ready.store(true);
+    if (s_tx_pending.load()) {
+        const int previous = s_output_mode.load();
+        // A new control-center request takes priority over the current USB
+        // route. Keep the saved startup preference unchanged.
+        if (previous == AUDIO_OUTPUT_USB) s_output_mode.store(AUDIO_OUTPUT_AUTO);
+        if (select_sink_locked()!=ESP_OK) {
+            s_output_mode.store(previous);
+            return false;
+        }
+        if (s_usb_loss_pause.exchange(false)) {
+            s_pause.store(false);
+            s_state.store(AUDIO_PLAYBACK_PLAYING);
+        }
+        s_tx_pending.store(false);
+        ESP_LOGI(TAG, "output -> BT: playback preserved at %llu ms, paused=%d",
+                 (unsigned long long)(s_played_time_us.load()/1000), int(s_pause.load()));
+    }
+    return true;
 }
 
 esp_err_t change_bt_mode(bluetooth_audio_mode_t mode, bool alert = false)
@@ -2610,6 +3183,26 @@ esp_err_t change_bt_mode(bluetooth_audio_mode_t mode, bool alert = false)
         (mode != BLUETOOTH_AUDIO_LOCAL && wifi_setting_airplane_mode())) return ESP_ERR_INVALID_STATE;
 
     s_bt_switching.store(true);
+    if (!alert && previous != BLUETOOTH_AUDIO_RECEIVE && mode != BLUETOOTH_AUDIO_RECEIVE &&
+        s_initialized.load() && s_lock) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        const auto state = s_state.load();
+        ESP_LOGI(TAG, "output handoff %d -> %d worker=%d radio=%d state=%d elapsed=%llu ms",
+                 int(previous), int(mode),
+                 int(s_worker!=nullptr), int(s_network_active.load()), int(state),
+                 (unsigned long long)(s_played_time_us.load()/1000));
+        if ((s_worker || s_network_active.load()) &&
+            (state == AUDIO_PLAYBACK_PLAYING || state == AUDIO_PLAYBACK_PAUSED)) {
+            const auto until = esp_timer_get_time() + 2200000;
+            while (s_bt_running.load() && esp_timer_get_time() < until) vTaskDelay(1);
+            const auto result = s_bt_running.load() ? ESP_ERR_INVALID_STATE :
+                (mode == BLUETOOTH_AUDIO_TRANSMIT ? begin_playback_to_bt() : return_playback_to_speaker());
+            xSemaphoreGive(s_lock);
+            s_bt_switching.store(false);
+            return result;
+        }
+        xSemaphoreGive(s_lock);
+    }
     deinitialize_audio(false);
     if (s_initialized.load()) {
         s_bt_switching.store(false);
@@ -2628,6 +3221,8 @@ esp_err_t change_bt_mode(bluetooth_audio_mode_t mode, bool alert = false)
     publish_bt_link(false);
 
     const auto result = request_bt_mode(mode);
+    s_local_return_pending.store(result == ESP_OK && mode == BLUETOOTH_AUDIO_LOCAL &&
+                                 previous == BLUETOOTH_AUDIO_TRANSMIT);
     if (result == ESP_OK) {
         s_bt_mode.store(mode);
     } else if (request_bt_mode(previous) != ESP_OK) {
@@ -2635,6 +3230,15 @@ esp_err_t change_bt_mode(bluetooth_audio_mode_t mode, bool alert = false)
     }
     if (s_bt_mode.load() == BLUETOOTH_AUDIO_LOCAL) {
         sink_deinit();
+        if (s_local_return_pending.load()) {
+            std::lock_guard<std::mutex> route(s_pa_mutex);
+            // Reassert the BH1098G side of the analog switch with PA muted.
+            // On I2C error init will retry before starting any playback.
+            if (!s_call_audio.load() && !s_call_audio_requested.load()) {
+                const bool restored = restore_speaker_locked();
+                ESP_LOGI(TAG, "BT -> speaker: local analog route restored=%d", int(restored));
+            }
+        }
     } else {
         pa_set(false);
         if (result == ESP_OK && mode == BLUETOOTH_AUDIO_RECEIVE && !s_call_audio_requested.load()) {
@@ -2657,6 +3261,29 @@ void restore_bt_after_alert()
     }
 }
 }  // namespace
+
+extern "C" esp_err_t bluetooth_audio_probe(uint32_t rate, bluetooth_audio_probe_t *report)
+{
+    if (!report || (rate && rate != 44100 && rate != 48000)) return ESP_ERR_INVALID_ARG;
+    *report = {};
+    std::unique_lock<std::mutex> backend(s_backend_mutex, std::try_to_lock);
+    if (!backend.owns_lock() || s_initialized.load() || s_bt_running.load() ||
+        s_bt_mode.load() != BLUETOOTH_AUDIO_LOCAL || s_uart_installed ||
+        s_call_audio.load() || s_call_audio_requested.load() ||
+        s_bt_alert_restore.load() != BLUETOOTH_AUDIO_LOCAL) return ESP_ERR_INVALID_STATE;
+
+    s_bt_switching.store(true);
+    esp_err_t result = ESP_FAIL;
+    if (sink_init() && s_uart_installed) {
+        const auto ready = esp_timer_get_time() + BT_BOOT_SETTLE_MS * 1000;
+        while (!s_call_audio_requested.load() && esp_timer_get_time() < ready)
+            vTaskDelay(pdMS_TO_TICKS(20));
+        result = s_call_audio_requested.load() ? ESP_ERR_INVALID_STATE : probe_local_audio(rate, *report);
+    }
+    sink_deinit();
+    s_bt_switching.store(false);
+    return result;
+}
 
 extern "C" bool bluetooth_radio_available() { return true; }
 extern "C" bool bluetooth_radio_is_enabled() { return s_bt_mode.load() != BLUETOOTH_AUDIO_LOCAL; }
@@ -2725,9 +3352,8 @@ extern "C" esp_err_t bluetooth_audio_connect(const char *address)
     std::lock_guard<std::mutex> backend(s_backend_mutex);
     if (s_bt_mode.load() != BLUETOOTH_AUDIO_TRANSMIT || !s_uart_installed ||
         wifi_setting_airplane_mode() || s_call_audio.load() || s_bt_connected.load()) return ESP_ERR_INVALID_STATE;
-    // Reopen I2S after the headphone link has established its clock.
-    deinitialize_audio(false);
-    if (s_initialized.load()) return ESP_ERR_INVALID_STATE;
+    // The link event completes the pending I2S handoff without closing USB
+    // or discarding the current file and decoder.
     (void)read_bt_events(nullptr, 0);
     if (s_bt_connected.load()) return ESP_ERR_INVALID_STATE;
     {
@@ -2791,6 +3417,14 @@ extern "C" void bluetooth_audio_service()
     std::unique_lock<std::mutex> backend(s_backend_mutex, std::try_to_lock);
     if (backend.owns_lock() && !s_bt_running.load() && s_uart_installed) {
         (void)read_bt_events(nullptr, 0);
+        if (s_bt_mode.load()!=BLUETOOTH_AUDIO_TRANSMIT || !s_bt_connected.load() ||
+            !s_initialized.load() || !s_lock || xSemaphoreTake(s_lock,0)!=pdTRUE) return;
+        {
+            std::unique_lock<std::mutex> pcm(s_pcm_mutex, std::try_to_lock);
+            if (pcm.owns_lock() && (s_tx_pending.load() || (!s_tx && s_active_usb.load())) &&
+                !finish_playback_to_bt()) next_poll = esp_timer_get_time()+1000000;
+        }
+        xSemaphoreGive(s_lock);
     }
 }
 
@@ -2840,6 +3474,9 @@ bool capture_wav(FILE *file, uint32_t &bytes, uint32_t &rate, bool for_call)
            esp_timer_get_time() < deadline) vTaskDelay(pdMS_TO_TICKS(20));
     if (!capture_running(for_call)) return true;
     if (!s_bt_ready.load() || !s_rx) return false;
+    if (for_call) {
+        if (s_clock_uncertain || s_output_rate.load() != DEFAULT_OUTPUT_RATE) return false;
+    } else if (!restore_local_clock()) return false;
     rate = s_output_rate.load();
     if (!rate || !wav_header(file, 0, rate)) return false;
     int32_t slots[512];
@@ -3016,7 +3653,12 @@ esp_err_t start()
     esp_err_t result = ESP_FAIL;
     pa_set(false);
     if (!initialized || join_worker_locked()) {
-        if (initialized) s_state.store(AUDIO_PLAYBACK_STOPPED);
+        if (initialized) {
+            s_state.store(AUDIO_PLAYBACK_STOPPED);
+            // Reset before selecting the modem route; do not delay a later
+            // in-call recording with a clock change while the PA is live.
+            if (s_bt_ready.load()) (void)restore_local_clock();
+        }
         std::lock_guard<std::mutex> route(s_pa_mutex);
         if (pca_output_bit(PCA_PORT0_OUTPUT, PCA_PORT0_CONFIG, PCA_PA_MASK, false) &&
             pca_output_bit(PCA_PORT0_OUTPUT, PCA_PORT0_CONFIG, PCA_CALL_ROUTE_MASK, true) &&
@@ -3078,7 +3720,7 @@ esp_err_t capture(CaptureControl &control, int16_t *pcm, size_t capacity, size_t
         while (!s_bt_ready.load() && !control.cancel.load() &&
                esp_timer_get_time() < startup_deadline) vTaskDelay(pdMS_TO_TICKS(10));
         if (control.cancel.load()) return ESP_OK;
-        if (!s_bt_ready.load() || !s_rx || s_output_rate.load() != sample_rate) {
+        if (!s_bt_ready.load() || !s_rx || !restore_local_clock() || s_output_rate.load() != sample_rate) {
             return ESP_ERR_INVALID_STATE;
         }
         pa_set(false);

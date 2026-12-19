@@ -404,7 +404,7 @@ struct TextInputOverlay::Impl {
     bool clipboard_enabled(ClipboardAction action) const
     {
         if (action == ClipboardAction::Paste)
-            return !clipboard::empty() && (!options.secret || clipboard::single_line());
+            return !clipboard::empty();
         if (action == ClipboardAction::Clear) return !clipboard::empty();
         if (options.secret) return false;
         return chinese ? (!committed.empty() || !active_composition().empty()) : !keyboard->empty();
@@ -467,7 +467,10 @@ struct TextInputOverlay::Impl {
             }
         }
         if (action == ClipboardAction::Paste) {
-            if (!clipboard::paste_into(text, cursor, committed_limit(), !options.secret)) {
+            const bool pasted = options.secret
+                ? clipboard::paste_secret_into(text, cursor, committed_limit())
+                : clipboard::paste_into(text, cursor, committed_limit(), true);
+            if (!pasted) {
                 message = ui_locale::text(TextId::TextTooLong);
                 return;
             }
