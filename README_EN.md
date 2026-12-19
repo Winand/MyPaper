@@ -12,6 +12,10 @@ MyPaperS31 is an ESP32-S31 firmware for the **Metalio-E-INK4-Plus**, a 4.7-inch 
 2. Extract the complete ZIP. Open `刷机工具.html` in desktop Chrome or Edge. The tool works offline without ESP-IDF.
 3. Connect the reader with a USB data cable, close any serial monitor and select the device port in the browser.
 4. Choose first installation for a new device. With the matching dual-firmware partition table, choose the main system update to keep the emulator, or the emulator update to replace only that slot.
+
+[Download the SD card starter kit](https://github.com/mzhBIT/MyPaperS31/raw/refs/heads/master/firmware-release/MyPaperS31-sdcard.zip) · [Browse the included files](sdcard/)
+
+Extract the starter kit to the root of the SD card. The hidden `.reader` folder and `fonts` should sit side by side. The kit includes the Pinyin dictionary, Chinese conversion tables, extended calendar, font and Bluetooth module firmware. Back up an existing card before merging files. Use `BH1098-dongle-ota.bin` only for the Bluetooth module. Never flash it as the S31 system image.
 5. After the device restarts, select English under **设置 → 系统与更新 → 语言**.
 
 The main BIN alone is insufficient for a first installation. See the [release guide](docs/FIRMWARE_RELEASE.md) for package contents and rebuild instructions.

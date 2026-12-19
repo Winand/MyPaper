@@ -1,0 +1,4 @@
+Dictionary source: https://github.com/BYVoid/OpenCC
+OpenCC revision: unknown
+Dictionary license: Apache-2.0; retain upstream notices when distributing.
+Conversion profile: phrase-priority + single-character fallback; not exact OpenCC runtime parity.
