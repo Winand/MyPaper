@@ -6,6 +6,7 @@
 #include "storage/storage_sdcard.h"
 #include "storage/app_paths.h"
 #include "frontlight/frontlight.h"
+#include "VibrationS31.h"
 #include "modem/cellular_network.h"
 #include "wifi/wifi_setting.h"
 #include <M5Unified.h>
@@ -59,6 +60,7 @@ HardwareInitResult initialize_hardware(bool usb_transfer_mode) {
     s31::usb_analog_switch_set(false);
 
     const bool display_ready = s31::display().init_without_reset(false);
+    if (display_ready) s31::display().setRotation(0);
     M5.Rtc.begin();
     // CX25601N registers survive esp_restart(). Normal UI and USB Device boots
     // must restore charging before optional audio Host can take ownership.
@@ -74,9 +76,12 @@ HardwareInitResult initialize_hardware(bool usb_transfer_mode) {
                  esp_err_to_name(sd_status));
     }
 
-    if (display_ready) s31::display().setRotation(0);
     if (display_ready) frontlight_init();
     if (display_ready) M5.Power.begin();
+    if (display_ready && !usb_transfer_mode) {
+        s31::vibration::alert_boot();
+        show_boot_hint();
+    }
 #if CONFIG_MYPAPER_S31_CAMERA
     // Probe before any home menu is constructed; never start the camera in
     // dedicated USB-MSC mode. Shared power/reset outputs are left untouched.

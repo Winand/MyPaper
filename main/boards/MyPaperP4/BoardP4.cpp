@@ -30,6 +30,7 @@ HardwareInitResult initialize_hardware(bool usb_transfer_mode) {
     cfg.clear_display = false;
     M5.begin(cfg);
     const bool ready = M5.Display.width() && M5.Display.height();
+    if (ready && !usb_transfer_mode) show_boot_hint();
     // Frontlight shares the EPD-owned I2C bus, so initialize only after M5.
     if (ready) frontlight_init();
     return {sd_ret, ready};

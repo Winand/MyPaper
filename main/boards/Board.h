@@ -32,6 +32,8 @@ struct HardwareInitResult {
     bool display_ready;
 };
 HardwareInitResult initialize_hardware(bool usb_transfer_mode);
+// Draw the earliest localized startup hint once the display and UI locale are ready.
+void show_boot_hint();
 bool supports(Capability capability);
 void log_profile();
 } // namespace mypaper::board

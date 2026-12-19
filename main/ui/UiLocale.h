@@ -1153,6 +1153,12 @@ enum class TextId : uint16_t {
     BtProbeMismatch,
     BtProbePass,
     BtProbeBaseline,
+    WifiFallbackHotspot,
+    StartingUp,
+    ShuttingDown,
+    WebChooseFiles,
+    WebNoFilesChosen,
+    WebFilesChosen,
     Count,
 };
 

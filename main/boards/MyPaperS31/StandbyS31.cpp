@@ -1,4 +1,6 @@
 #include "ui/DisplayPreferences.h"
+#include "ui/AppStatusBar.h"
+#include "ui/UiLocale.h"
 #include <cmath>
 #include "StandbyS31.h"
 #include "KeysS31.h"
@@ -84,6 +86,42 @@ void draw_shutdown_logo() {
         display.fillCircle(x + lroundf(42 * sinf(angle)), y - lroundf(42 * cosf(angle)), 5, TFT_BLACK);
     }
     display.fillRoundRect(x - 5, y - 52, 11, 53, 5, TFT_BLACK);
+}
+
+// Show feedback in the current page's status bar while the shutdown waits for
+// I/O and network teardown. Only replace the centered title; the clock,
+// indicators and any existing separator stay untouched.
+void draw_shutdown_status_hint() {
+    auto &display = M5.Display;
+    const int width = display.width();
+    const int height = app_status_bar::height;
+    const int pixels = app_status_bar_layout::pixels;
+    const auto indicators = shelf_status_bar::indicator_state();
+    const auto clock = status_clock::text();
+    const auto box = app_status_bar_layout::title(width, status_clock::right_edge(clock),
+        indicators & shelf_status_bar::cell_visible,
+        indicators & shelf_status_bar::bluetooth_visible,
+        notification_icons::status_width(shelf_status_bar::notices(indicators)),
+        shelf_status_bar::battery_extra());
+    if (box.w <= 0) return;
+    const std::string title = ui_locale::text(ui_locale::TextId::ShuttingDown);
+    const auto label = app_status_bar::fit(title, box.w, pixels);
+    const auto mode = display.getEpdMode();
+    const auto dither = display.getDither();
+    display.waitDisplay();
+    display.startWrite();
+    display.setEpdMode(lgfx::epd_mode_t::epd_text);
+    display.setDither(false);
+    display.fillRect(box.x, 0, box.w, height, TFT_WHITE);
+    system_font::draw_on_background(display, label,
+        width / 2 - system_font::measure(label, pixels) / 2,
+        system_font::centered_y(label, app_status_bar_layout::center_y, pixels),
+        pixels, TFT_BLACK, TFT_WHITE);
+    display.display(box.x, 0, box.w, height);
+    display.endWrite();
+    display.waitDisplay();
+    display.setEpdMode(mode);
+    display.setDither(dither);
 }
 
 enum class StandbyImage { None, SystemWallpaper, ShutdownWallpaper, BookCover, EmbeddedCover };
@@ -986,6 +1024,7 @@ bool service() {
     struct TouchResume {
         ~TouchResume() { touch_input_resume_after_sleep(); }
     } touch_resume;
+    if (shutting_down) draw_shutdown_status_hint();
     const bool wifi_enabled = wifi_setting_is_enabled();
     const bool wifi_connected = wifi_setting_is_connected();
     const auto bluetooth_mode = bluetooth_audio_mode();

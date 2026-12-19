@@ -597,10 +597,13 @@ public:
         for (int &focus : g_focus) focus = 0;
         M5.Display.startWrite();
         M5.Display.setDither(false);
-        M5.Display.setEpdMode(epd_mode_t::epd_text);
+        // Clear the boot hint completely on the first home frame; later
+        // interactive updates keep using epd_text.
+        M5.Display.setEpdMode(epd_mode_t::epd_quality);
         draw_home_page();
         M5.Display.display();
         M5.Display.endWrite();
+        M5.Display.setEpdMode(epd_mode_t::epd_text);
         remember_clock();
     }
 

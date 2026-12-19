@@ -13,6 +13,7 @@ namespace mypaper::board::s31::vibration {
 namespace {
 constexpr int64_t interval_us = 1200000;
 constexpr int64_t pulse_us = 300000;
+constexpr int64_t boot_pulse_us = 150000;
 constexpr int64_t sms_pulse_us = 150000;
 constexpr int64_t sms_gap_us = 150000;
 constexpr int64_t sms_limit_us = 1800000;
@@ -22,6 +23,8 @@ constexpr uint8_t motor = 1u << motor_io;
 std::mutex guard;
 TaskHandle_t worker = nullptr;
 bool countdown_on = false, call_on = false, call_pulse = false, motor_on = false;
+bool boot_pulse = false;
+int64_t boot_until = 0;
 int64_t call_requested_at = 0;
 int64_t call_start = 0;
 int64_t alarm_end = 0;
@@ -39,7 +42,7 @@ void clear_sms_locked()
 // The countdown and the call keep their existing motor patterns.
 bool apply_locked()
 {
-    const bool wanted = countdown_on || call_pulse || alarm_pulse || sms_pulse;
+    const bool wanted = countdown_on || call_pulse || alarm_pulse || sms_pulse || boot_pulse;
     if (motor_on == wanted) return true;
     const bool written = wanted ? m5::In_I2C.bitOn(io_address, 2, motor, 100000)
                                 : m5::In_I2C.bitOff(io_address, 2, motor, 100000);
@@ -54,6 +57,7 @@ void run(void *)
         {
             std::lock_guard<std::mutex> lock(guard);
             const auto now = esp_timer_get_time();
+            if (boot_pulse && now >= boot_until) boot_pulse = false;
             if (sms_edges && (now >= sms_deadline || call_on || countdown_on)) clear_sms_locked();
             const bool sms_edge = sms_edges && now >= sms_next_edge;
             if (sms_edge) sms_pulse = !sms_pulse;
@@ -68,6 +72,10 @@ void run(void *)
             }
             if (now >= alarm_end) alarm_end = 0;
             alarm_pulse = false;
+            if (boot_pulse) {
+                const auto left = boot_until - now;
+                wait = std::min(wait, std::max<TickType_t>(1, pdMS_TO_TICKS((left + 999) / 1000)));
+            }
             if (alarm_end && !call_on) {
                 const auto phase = (alarm_end - now) % 1000000;
                 alarm_pulse = phase >= 700000;
@@ -102,6 +110,18 @@ bool ensure_worker_locked()
     return worker ||
         xTaskCreatePinnedToCore(run, "s31_vibrate", 3072, nullptr, 3, &worker, 0) == pdPASS;
 }
+}
+
+void alert_boot()
+{
+    std::lock_guard<std::mutex> lock(guard);
+    if (!ensure_worker_locked()) {
+        ESP_LOGW("S31_VIBRATION", "boot alert task unavailable");
+        return;
+    }
+    boot_pulse = true;
+    boot_until = esp_timer_get_time() + boot_pulse_us;
+    xTaskNotifyGive(worker);
 }
 
 bool set_countdown(bool on)

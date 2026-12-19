@@ -1163,6 +1163,12 @@ constexpr Translation kText[] = {
     {"Clock mismatch", "时钟不匹配", "時鐘不相符"},
     {"Clock verified", "时钟验证通过", "時鐘驗證通過"},
     {"Initial / restored clock", "初始 / 恢复时钟", "初始 / 恢復時鐘"},
+    {"Could not join saved Wi-Fi, switched to hotspot mode", "无法连接已保存的 Wi-Fi，已切换到热点模式", "無法連線已儲存的 Wi-Fi，已切換至熱點模式"},
+    {"Starting up…", "正在启动…", "正在啟動…"},
+    {"Shutting down…", "正在关机…", "正在關機…"},
+    {"Choose files", "选择文件", "選擇檔案"},
+    {"No files chosen", "未选择任何文件", "未選擇任何檔案"},
+    {"{n} files selected", "已选择 {n} 个文件", "已選擇 {n} 個檔案"},
 };
 static_assert(sizeof(kText) / sizeof(kText[0]) == static_cast<size_t>(TextId::Count));
 

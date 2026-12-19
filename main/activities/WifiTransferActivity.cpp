@@ -31,6 +31,7 @@
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <nvs_flash.h>
+#include <freertos/event_groups.h>
 #include <sys/stat.h>
 #include <sys/unistd.h>
 
@@ -45,6 +46,17 @@
 
 static const char *TAG = "WIFI_TRANSFER";
 static const char *AP_PASSWORD = "12345678";
+static constexpr EventBits_t TRANSFER_STA_STARTED_BIT = BIT0;
+static constexpr EventBits_t TRANSFER_STA_DISCONNECTED_BIT = BIT1;
+static void transfer_wifi_event_handler(void *arg, esp_event_base_t base, int32_t event_id, void *)
+{
+    auto *events = static_cast<EventGroupHandle_t>(arg);
+    if (!events || base != WIFI_EVENT) return;
+    if (event_id == WIFI_EVENT_STA_START)
+        xEventGroupSetBits(events, TRANSFER_STA_STARTED_BIT);
+    else if (event_id == WIFI_EVENT_STA_DISCONNECTED)
+        xEventGroupSetBits(events, TRANSFER_STA_DISCONNECTED_BIT);
+}
 static const size_t UPLOAD_BUFFER_BYTES = 64 * 1024;
 static const size_t FILE_WRITE_BUFFER_BYTES = 64 * 1024;
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -102,11 +114,12 @@ button,input{font-size:15px;box-sizing:border-box}button{padding:10px;background
 button.alt{background:#fff;color:#111;border:1px solid #777}.muted{color:#666;font-size:14px}progress{width:100%;height:18px}
 pre{white-space:pre-wrap;background:#f3f3f3;padding:12px}.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
 .toolbar button{width:auto}.path{font-family:monospace;overflow-wrap:anywhere}.row{display:grid;grid-template-columns:1fr auto;gap:8px;padding:10px 2px;border-top:1px solid #ddd;align-items:center}
-.actions{display:flex;gap:6px}.actions button{padding:6px 9px}.hidden{display:none}.upload{padding:10px;background:#111;color:#fff;border-radius:3px;cursor:pointer}
+.actions{display:flex;gap:6px}.actions button{padding:6px 9px}.hidden{display:none}.upload{padding:10px;background:#111;color:#fff;border-radius:3px;cursor:pointer}.filepick{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 </style></head><body><h1><span id="deviceName"></span> <span data-i18n="WifiTransfer"></span></h1>
 <div class="tabs"><button onclick="tab('smart')" data-i18n="WebSmartUpload"></button><button class="alt" onclick="tab('manager')" data-i18n="WebFileManager"></button></div>
 <section id="smart" class="box"><div class="muted" data-i18n="WebSortHint"></div>
-<p><input id="smartFiles" type="file" multiple></p><button onclick="uploadFiles('smartFiles','')" data-i18n="WebUploadSort"></button></section>
+<div class="filepick"><label class="upload"><span data-i18n="WebChooseFiles"></span><input id="smartFiles" type="file" multiple class="hidden" onchange="updateFileInfo('smartFiles','smartFilesInfo')"></label><span class="muted" id="smartFilesInfo" data-i18n="WebNoFilesChosen"></span></div>
+<button style="margin-top:12px" onclick="uploadFiles('smartFiles','')" data-i18n="WebUploadSort"></button></section>
 <section id="manager" class="box hidden"><div class="path" id="path">/</div><div class="toolbar">
 <button onclick="up()" data-i18n="WebUp"></button><button onclick="reload()" data-i18n="WebRefresh"></button><button onclick="mkdirPrompt()" data-i18n="WebNewFolder"></button>
 <label class="upload"><span data-i18n="WebUploadHere"></span><input id="directFiles" type="file" multiple class="hidden" onchange="uploadFiles('directFiles',currentPath)"></label></div>
@@ -117,10 +130,11 @@ const translations=__UI_LOCALE__;const t=key=>translations[key]||key;
 document.documentElement.lang=translations.lang;const deviceName=translations.deviceName||'MyPaper';document.getElementById('deviceName').textContent=deviceName;document.title=deviceName+' '+t('WifiTransfer');
 document.querySelectorAll('[data-i18n]').forEach(el=>el.textContent=t(el.dataset.i18n));
 let currentPath='/';const $=id=>document.getElementById(id);const log=t=>$('log').textContent=t;
+function updateFileInfo(id,out){const files=[...$(id).files];const el=$(out);const count=files.length;el.textContent=count?(count===1?files[0].name:t('WebFilesChosen').replace('{n}',count)):t('WebNoFilesChosen')}
 function tab(id){$('smart').classList.toggle('hidden',id!=='smart');$('manager').classList.toggle('hidden',id!=='manager');if(id==='manager')reload()}
 function request(method,url){return fetch(url,{method}).then(async r=>({ok:r.ok,status:r.status,text:await r.text()}))}
 function sendFile(f,path,onp){return new Promise(resolve=>{const x=new XMLHttpRequest();let u='/upload?name='+encodeURIComponent(f.name);if(path)u+='&path='+encodeURIComponent(path);x.open('POST',u);x.upload.onprogress=e=>{if(e.lengthComputable)onp(e.loaded,e.total)};x.onload=()=>resolve({ok:x.status>=200&&x.status<300,text:x.responseText,status:x.status});x.onerror=()=>resolve({ok:false,text:t('WebNetworkError'),status:0});x.send(f)})}
-async function uploadFiles(id,path){const files=[...$(id).files];if(!files.length)return;let out='';for(let i=0;i<files.length;i++){const f=files[i];out+=t('WebUploading')+f.name+'...\n';log(out);const r=await sendFile(f,path,(n,total)=>{$('bar').value=Math.round(((i+n/total)*100)/files.length)});out+=(r.ok?t('WebOk'):t('WebError')+' '+r.status+': ')+r.text+'\n';log(out)}$('bar').value=100;$(id).value='';if(path)reload()}
+async function uploadFiles(id,path){const files=[...$(id).files];if(!files.length)return;let out='';for(let i=0;i<files.length;i++){const f=files[i];out+=t('WebUploading')+f.name+'...\n';log(out);const r=await sendFile(f,path,(n,total)=>{$('bar').value=Math.round(((i+n/total)*100)/files.length)});out+=(r.ok?t('WebOk'):t('WebError')+' '+r.status+': ')+r.text+'\n';log(out)}$('bar').value=100;$(id).value='';if(id==='smartFiles')updateFileInfo(id,'smartFilesInfo');if(path)reload()}
 function join(p,n){return p==='/'?'/'+n:p+'/'+n}function up(){if(currentPath==='/')return;currentPath=currentPath.slice(0,currentPath.lastIndexOf('/'))||'/';reload()}
 function btn(text,fn,alt=true){const b=document.createElement('button');b.textContent=text;if(alt)b.className='alt';b.onclick=fn;return b}
 async function reload(){const r=await fetch('/api/list?path='+encodeURIComponent(currentPath));if(!r.ok){log(await r.text());return}const data=await r.json();currentPath=data.path;$('path').textContent=currentPath;const box=$('entries');box.textContent='';for(const e of data.entries){const row=document.createElement('div');row.className='row';const name=document.createElement(e.dir?'button':'span');name.textContent=(e.dir?t('WebDir'):'')+e.name;if(e.dir){name.className='alt';name.onclick=()=>{currentPath=join(currentPath,e.name);reload()}}const acts=document.createElement('div');acts.className='actions';if(!e.dir)acts.appendChild(btn(t('WebDownload'),()=>location.href='/download?path='+encodeURIComponent(join(currentPath,e.name))));acts.appendChild(btn(t('Rename'),()=>renamePrompt(e.name)));acts.appendChild(btn(t('Delete'),()=>removeEntry(e.name)));row.append(name,acts);box.appendChild(row)}if(!data.entries.length)box.textContent=t('WebEmptyDirectory')}
@@ -416,6 +430,7 @@ private:
     bool _wifi_started = false;
     bool _c6_powered = false;
     bool _ap_mode = true;
+    bool _fallback_hotspot = false;
     std::string _network_name;
     char _ip[24] = "192.168.4.1";
     char _last_name[96] = {};
@@ -566,6 +581,8 @@ private:
         if (!_force_hotspot && wifi_setting_load_credentials(router_ssid, sizeof(router_ssid),
                                           router_pass, sizeof(router_pass))) {
             if (try_sta(router_ssid, router_pass, "NVS")) return start_http_server();
+            _fallback_hotspot = true;
+            ESP_LOGW(TAG, "STA connect failed, falling back to hotspot mode");
         }
 
         if (!start_ap()) return false;
@@ -667,14 +684,37 @@ private:
             ESP_LOGE(TAG, "wifi STA config failed: %s", esp_err_to_name(err));
             return false;
         }
+        EventGroupHandle_t sta_events = xEventGroupCreate();
+        esp_event_handler_instance_t wifi_handler = nullptr;
+        const auto cleanup = [&] {
+            if (wifi_handler) {
+                esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_handler);
+                wifi_handler = nullptr;
+            }
+            if (sta_events) {
+                vEventGroupDelete(sta_events);
+                sta_events = nullptr;
+            }
+        };
+        if (!sta_events) {
+            ESP_LOGE(TAG, "STA event group allocation failed");
+            return false;
+        }
+        if (esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                transfer_wifi_event_handler, sta_events,
+                                                &wifi_handler) != ESP_OK) {
+            ESP_LOGW(TAG, "STA event handler registration failed");
+            wifi_handler = nullptr;
+        }
         err = esp_wifi_start();
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "wifi STA start failed: %s", esp_err_to_name(err));
+            cleanup();
             return false;
         }
         _wifi_started = true;
 #if CONFIG_IDF_TARGET_ESP32S31
-        if (!apply_power()) return false;
+        if (!apply_power()) { cleanup(); return false; }
 #endif
 #if CONFIG_IDF_TARGET_ESP32S31
         // This activity owns and later deinitializes its Wi-Fi driver. Avoid
@@ -683,8 +723,30 @@ private:
         const esp_err_t ps_result = esp_wifi_set_ps(WIFI_PS_NONE);
         ESP_LOGI(TAG, "STA transfer power-save disable: %s", esp_err_to_name(ps_result));
 #endif
-        esp_wifi_connect();
+        // ESP-IDF expects the station connection to start after the STA_START
+        // event. Connecting immediately after esp_wifi_start() can race and
+        // leave the silent timeout path to fall back to AP at random.
+        if (!(xEventGroupWaitBits(sta_events, TRANSFER_STA_STARTED_BIT,
+                                  pdTRUE, pdTRUE, pdMS_TO_TICKS(2000)) & TRANSFER_STA_STARTED_BIT))
+            ESP_LOGW(TAG, "STA start event not received before connect");
+        bool connect_requested = false;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            err = esp_wifi_connect();
+            if (err == ESP_OK) {
+                connect_requested = true;
+                break;
+            }
+            ESP_LOGW(TAG, "STA connect request failed (%d/5): %s",
+                     attempt + 1, esp_err_to_name(err));
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        if (!connect_requested) {
+            ESP_LOGE(TAG, "STA connect could not be started");
+            cleanup();
+            return false;
+        }
 
+        int disconnect_retries = 0;
         for (int i = 0; i < 80; ++i) {
             wifi_ap_record_t ap = {};
             esp_netif_ip_info_t ip_info = {};
@@ -694,10 +756,23 @@ private:
                 ip_info.ip.addr != 0) {
                 std::snprintf(_ip, sizeof(_ip), IPSTR, IP2STR(&ip_info.ip));
                 ESP_LOGI(TAG, "STA connected ssid=%s ip=%s", ssid.c_str(), _ip);
+                cleanup();
                 return true;
+            }
+            if (xEventGroupWaitBits(sta_events, TRANSFER_STA_DISCONNECTED_BIT,
+                                    pdTRUE, pdFALSE, 0) & TRANSFER_STA_DISCONNECTED_BIT) {
+                if (disconnect_retries < 5) {
+                    ++disconnect_retries;
+                    ESP_LOGW(TAG, "STA disconnected, retrying (%d/5)", disconnect_retries);
+                    (void)esp_wifi_connect();
+                } else {
+                    ESP_LOGW(TAG, "STA disconnected, retries exhausted");
+                    break;
+                }
             }
             vTaskDelay(pdMS_TO_TICKS(250));
         }
+        cleanup();
         ESP_LOGW(TAG, "STA connect timeout ssid=%s", ssid.c_str());
         return false;
     }
@@ -821,6 +896,8 @@ private:
 
         if (_running) {
             if (_ap_mode) {
+                if (_fallback_hotspot)
+                    draw_line(ui_locale::text(ui_locale::TextId::WifiFallbackHotspot));
                 draw_line(ui_locale::text(ui_locale::TextId::ModeApHotspot));
                 draw_line(ui_locale::text(ui_locale::TextId::ConnectWifi));
                 draw_line(_network_name);
@@ -882,6 +959,9 @@ private:
             {"WebFileManager", TextId::WebFileManager},
             {"WebSortHint", TextId::WebSortHint},
             {"WebUploadSort", TextId::WebUploadSort},
+            {"WebChooseFiles", TextId::WebChooseFiles},
+            {"WebNoFilesChosen", TextId::WebNoFilesChosen},
+            {"WebFilesChosen", TextId::WebFilesChosen},
             {"WebUp", TextId::WebUp},
             {"WebRefresh", TextId::WebRefresh},
             {"WebNewFolder", TextId::WebNewFolder},
