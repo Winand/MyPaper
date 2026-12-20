@@ -2,6 +2,7 @@
 // Copyright 2026 mindreset. SPDX-License-Identifier: Apache-2.0
 // Local activity integration and localization: MyPaper contributors.
 #include "activities/BookshelfActivity.h"
+#include "activities/OpdsActivity.h"
 #include "ui/BatteryStatus.h"
 #include "ui/ShelfStatusBar.h"
 #include "ui/ReadingNavigation.h"
@@ -152,7 +153,12 @@ class BookshelfActivity final : public Activity {
     std::vector<bool> progress_loaded;
     Style style = Style::Acrylic;
     int focus = 0;
+    int remove_index = -1;
+    bool remove_selected = false;
+    bool remove_failed = false;
+    static constexpr layout::Rect remove_button{356, 694, 236, 76};
     bool shown = false;
+    bool has_opds = false;
     bool opening_animation = true;
     bool keyboard_focus = false;
     std::string last_clock;
@@ -243,6 +249,7 @@ class BookshelfActivity final : public Activity {
     int page() const { return focus / capacity(); }
     int pages() const { return std::max(1,(int(books.size())+capacity()-1)/capacity()); }
     void reload() {
+        has_opds = opds_configured();
         std::string path = focus < int(books.size()) ? books[focus].path : "";
         recent_books_load(&books);
         progress.assign(books.size(), RecentBookProgress{});
@@ -323,7 +330,9 @@ class BookshelfActivity final : public Activity {
     }
     void header() {
         status();
-        text(ui_locale::text(ui_locale::TextId::Bookshelf),36,90,ui_px(52));
+        const std::string title=ui_locale::text(ui_locale::TextId::Bookshelf);
+        text(title,36,90,has_opds ? fit_px(title,ui_px(52),310) : ui_px(52));
+        if(has_opds) draw_opds_switch(false);
         const auto button = layout::import;
         M5.Display.fillRoundRect(button.x,button.y,button.w,button.h,18,TFT_WHITE);
         M5.Display.drawRoundRect(button.x,button.y,button.w,button.h,18,gray(112));
@@ -339,6 +348,50 @@ class BookshelfActivity final : public Activity {
         icon(pico_shelf_icons::chevron_left,226,1065,22,page()?0:144);
         icon(pico_shelf_icons::chevron_right,458,1065,22,page()+1<pages()?0:144);
         reading_navigation::draw(reading_navigation::Tab::Bookshelf);
+    }
+    void paint_remove_dialog() {
+        using ui_locale::TextId;
+        using ui_locale::text;
+        auto &d = M5.Display;
+        d.fillRoundRect(60, 412, 564, 390, 22, TFT_WHITE);
+        d.drawRoundRect(60, 412, 564, 390, 22, TFT_BLACK);
+        d.drawRoundRect(61, 413, 562, 388, 21, TFT_BLACK);
+        const int px = std::clamp(system_font::pixel_size()+2, 26, 30);
+        const int step = std::clamp(system_font::line_height(px),px+6,44);
+        const auto label = [&](TextId id, int cx, int cy, int size, int width, bool inverse=false) {
+            const std::string s = text(id);
+            centered(s,cx,cy,fit_px(s,size,width),inverse?255:0,inverse?0:255);
+        };
+        label(TextId::ShelfRemoveQuestion,342,465,px,510);
+        const auto lines = wrap(books[remove_index].title,px,508,2);
+        for (int i=0; i<int(lines.size()); ++i)
+            centered(lines[i],342,555 + step*i - (lines.size()==2 ? step/2 : 0),px);
+        label(remove_failed ? TextId::ShelfRemoveFailed : TextId::ShelfRemoveHint,
+              342,647,px-4,510);
+        for (bool confirm : {false,true}) {
+            const auto &r = remove_button;
+            const int x = confirm ? r.x : 684-r.x-r.w;
+            const bool active = confirm == remove_selected;
+            if(active) d.fillRoundRect(x,r.y,r.w,r.h,12,TFT_BLACK);
+            else d.drawRoundRect(x,r.y,r.w,r.h,12,TFT_BLACK);
+            label(confirm ? TextId::ShelfRemove : TextId::Cancel,
+                  x+r.w/2,r.y+r.h/2,px,r.w-20,active);
+        }
+    }
+    void finish_remove(bool confirm) {
+        if (confirm) {
+            if (!recent_book_remove(books[remove_index].path.c_str())) {
+                remove_failed = true;
+                remove_selected = false;
+                draw(false);
+                return;
+            }
+            reload();
+            focus = std::min(remove_index,std::max(0,int(books.size())-1));
+            keyboard_focus = false;
+        }
+        remove_index = -1;
+        draw(false);
     }
     void draw(bool full = true) {
         press_tracker.cancel(); feedback_slot=-1;
@@ -384,6 +437,7 @@ class BookshelfActivity final : public Activity {
             M5.Display.drawRect(r.x-3,r.y-3,r.w+6,r.h+6,TFT_BLACK);
         }
         footer();
+        if(remove_index>=0) paint_remove_dialog();
         M5.Display.setClipRect(clip_x,clip_y,clip_w,clip_h);
         const int64_t footer_end = esp_timer_get_time();
         M5.Display.display(0,top,684,height); M5.Display.endWrite();
@@ -410,7 +464,7 @@ public:
     ~BookshelfActivity() override {
         request_home_quality_refresh();
     }
-    void on_hide() override { release_feedback(); }
+    void on_hide() override { remove_index=-1; release_feedback(); }
     void on_standby_enter() override {} // Keep cover feedback caches for the restored page.
     void on_create() override {
         const int64_t begin = esp_timer_get_time();
@@ -425,13 +479,14 @@ public:
             (long long)(settings_end-begin),(long long)(reload_end-settings_end),
             (long long)(reload_end-begin),unsigned(books.size()));
     }
-    void on_show() override { if(shown) { reload(); draw(); } else shown=true; }
+    void on_show() override { if(shown) { remove_index=-1; reload(); draw(); } else shown=true; }
     void loop() override {
         if(M5.Display.displayBusy()) return;
         if(deferred_touch) {
             const auto event=deferred_event;deferred_touch=false;
             on_touch(event);return; // May open another activity or delete this one.
         }
+        if(remove_index>=0) return;
         const int wanted=opening_animation
             ? press_tracker.update(touch_input_contact(),style,page()*capacity(),int(books.size())) : -1;
         if(feedback_slot>=0 && wanted!=feedback_slot) {
@@ -463,6 +518,12 @@ public:
         M5.Display.setEpdMode(previous_mode);
     }
     bool on_touch(const TouchEvent &e) override {
+        if(remove_index>=0) {
+            if(e.type==TouchEventType::Back) finish_remove(false);
+            else if(e.type==TouchEventType::Tap && !M5.Display.displayBusy())
+                finish_remove(remove_button.contains(e.start_x,e.start_y) && remove_button.contains(e.x,e.y));
+            return true;
+        }
         // Let the press refresh finish before a turn/open mutates framebuffer
         // contents. Existing release gestures are retained, not regenerated.
         if(style!=Style::List && M5.Display.displayBusy()) {
@@ -484,6 +545,20 @@ public:
         }
         if(e.type==TouchEventType::SwipeLeft || e.type==TouchEventType::SwipeUp) { turn(1); return true; }
         if(e.type==TouchEventType::SwipeRight || e.type==TouchEventType::SwipeDown) { turn(-1); return true; }
+        if(e.type==TouchEventType::LongPress) {
+            for(int slot=0; slot<capacity(); ++slot) {
+                const int index=page()*capacity()+slot;
+                if(index>=int(books.size())) break;
+                const auto card=layout::card(style,slot);
+                if(card.contains(e.start_x,e.start_y) && card.contains(e.x,e.y)) {
+                    remove_index=index;
+                    remove_selected=remove_failed=false;
+                    draw(false);
+                    break;
+                }
+            }
+            return true;
+        }
         if(e.type!=TouchEventType::Tap) return false;
         keyboard_focus=false;
         const int tab=reading_navigation_layout::tab_at(e.x,e.y);
@@ -492,6 +567,7 @@ public:
             else if(tab==2) switch_to_reading_files();
             return true;
         }
+        if(has_opds && opds_switch_hit(e.x,e.y)) { launch_opds_browser(); return true; }
         if(layout::import.contains(e.x,e.y)) { launch_file_browser("/sdcard/books", true); return true; }
         if(layout::previous.contains(e.x,e.y)) { turn(-1); return true; }
         if(layout::next.contains(e.x,e.y)) { turn(1); return true; }
@@ -505,6 +581,14 @@ public:
     bool on_navigation_key(int direction) override { return on_key(direction < 0 ? APP_KEY_UP : APP_KEY_DOWN); }
     bool on_key(int key) override {
         if(key==APP_KEY_BACK) { TouchEvent e; e.type=TouchEventType::Back; return on_touch(e); }
+        if(remove_index>=0) {
+            if(key==APP_KEY_OK) finish_remove(remove_selected);
+            else if(key==APP_KEY_UP || key==APP_KEY_DOWN) {
+                remove_selected = !remove_selected;
+                draw(false);
+            }
+            return true;
+        }
         if(key==APP_KEY_UP || key==APP_KEY_DOWN) {
             if(!books.empty()) {
                 focus=std::max(0,std::min(int(books.size())-1,focus+(key==APP_KEY_UP?-1:1)));

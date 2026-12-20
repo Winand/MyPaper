@@ -4,6 +4,7 @@
 #include "storage/app_paths.h"
 #include "time/time_basis.h"
 #include <ctime>
+#include <cerrno>
 
 #include <algorithm>
 #include <cstdint>
@@ -444,13 +445,70 @@ static bool read_line(FILE *fp, std::string *line)
     return !line->empty();
 }
 
+// FAT cannot replace an existing file with rename. Recover an interrupted
+// removal if the original index was moved but the replacement was not.
+static FILE *open_shelf_index()
+{
+    const char *index = app_paths::recent_books_file();
+    FILE *fp = std::fopen(index, "rb");
+    if (fp || errno != ENOENT) return fp;
+    const std::string backup = std::string(index) + ".remove.bak";
+    if (std::rename(backup.c_str(), index) != 0) return nullptr;
+    return std::fopen(index, "rb");
+}
+
+bool recent_book_remove(const char *path)
+{
+    if (!path || !*path) return false;
+    const char *index = app_paths::recent_books_file();
+    const std::string temp = std::string(index) + ".remove.tmp";
+    const std::string backup = std::string(index) + ".remove.bak";
+    FILE *src = open_shelf_index();
+    if (!src) return false;
+    FILE *dst = std::fopen(temp.c_str(), "wb");
+    if (!dst) {
+        std::fclose(src);
+        return false;
+    }
+
+    // Copy complete raw records, including any not visible in the current UI.
+    bool found = false, ok = true;
+    std::string line;
+    while (ok && read_line(src, &line)) {
+        std::string key = line;
+        trim_line(&key);
+        const bool skip = key == path;
+        found |= skip;
+        for (int field = 0; field < 4; ++field) {
+            if ((field && !read_line(src, &line)) ||
+                (!skip && std::fwrite(line.data(), 1, line.size(), dst) != line.size())) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    ok = ok && found && std::feof(src) && !std::ferror(src) && !std::ferror(dst);
+    if (std::fclose(src) != 0) ok = false;
+    if (std::fclose(dst) != 0) ok = false;
+    if (ok && std::remove(backup.c_str()) != 0 && errno != ENOENT) ok = false;
+    if (ok && std::rename(index, backup.c_str()) == 0) {
+        if (std::rename(temp.c_str(), index) == 0) {
+            std::remove(backup.c_str());
+            return true;
+        }
+        std::rename(backup.c_str(), index);
+    }
+    std::remove(temp.c_str());
+    return false;
+}
+
 size_t recent_books_load(std::vector<RecentBook> *books)
 {
     if (!books) return 0;
     books->clear();
     if (!recent_book_capacity::reserve_one(*books)) return 0;
 
-    FILE *fp = std::fopen(app_paths::recent_books_file(), "rb");
+    FILE *fp = open_shelf_index();
     if (!fp) return 0;
 
     while (true) {

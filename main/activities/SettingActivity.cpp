@@ -1,5 +1,6 @@
 #include "activities/SettingActivity.h"
 #include "ui/BookshelfPreferences.h"
+#include "activities/OpdsActivity.h"
 #include <sdkconfig.h>
 #include "activities/SystemFontSettingsActivity.h"
 #include "activities/ReaderBackgroundPickerActivity.h"
@@ -2263,9 +2264,10 @@ class BookshelfSettingsActivity final : public StatusBarActivity {
             if (_prefs.style == styles[index]) return index;
         return 0;
     }
-    int count() const { return _picker ? 3 : 2; }
+    int count() const { return 3; }
     int row_height() const { return std::max(108, int(system_font::line_height()) + 36); }
     void activate() {
+        if (!_picker && _focus == 2) { launch_opds_settings(); return; }
         if (_picker) {
             const auto style = styles[_focus];
             _error = bookshelf_preferences::save("style", static_cast<uint8_t>(style));
@@ -2302,6 +2304,11 @@ class BookshelfSettingsActivity final : public StatusBarActivity {
             list_focus::draw(display, PAD, top, height, index == _focus);
             const int available = right - left;
             const int limit = !_picker && !index ? available / 2 - 12 : available - 72;
+            if (!_picker && index == 2) {
+                system_font::draw_left(display, system_font::ellipsize(text(TextId::OpdsLibraries), limit), left, baseline);
+                system_font::draw_right(display, ">", right, baseline);
+                continue;
+            }
             system_font::draw_left(display, system_font::ellipsize(text(title), limit), left, baseline);
             if (_picker) {
                 if (index == selected()) display.fillCircle(right - 20, top + height / 2, 9, TFT_BLACK);
@@ -2323,7 +2330,8 @@ class BookshelfSettingsActivity final : public StatusBarActivity {
         display.endWrite();
     }
 public:
-    void on_create() override { _prefs = bookshelf_preferences::load(); draw(true); }
+    void on_create() override { _prefs = bookshelf_preferences::load(); }
+    void on_show() override { draw(true); }
     bool on_touch(const TouchEvent &event) override {
         if (event.type == TouchEventType::Back) return on_key(APP_KEY_BACK);
         if (status_bar_touch(event)) return true;
