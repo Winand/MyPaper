@@ -982,7 +982,8 @@ private:
             {"Delete", TextId::Delete},
         };
         const char *language = ui_locale::get() == ui_locale::Language::SimplifiedChinese ? "zh-Hans"
-                             : ui_locale::get() == ui_locale::Language::TraditionalChinese ? "zh-Hant" : "en";
+                             : ui_locale::get() == ui_locale::Language::TraditionalChinese ? "zh-Hant"
+                             : ui_locale::get() == ui_locale::Language::Russian ? "ru" : "en";
         std::string translations = std::string("{\"lang\":\"") + language + "\"";
         translations += std::string(",\"deviceName\":\"") + json_escape(mypaper::board::profile().name) + "\"";
         for (const auto &label : labels) {

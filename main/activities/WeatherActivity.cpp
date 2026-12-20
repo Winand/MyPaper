@@ -87,6 +87,7 @@ void persist_weather(const Cache &entry,const weather::Config &config,bool compl
 const char *language()
 {
     switch (ui_locale::get()) {
+        case ui_locale::Language::Russian: return "ru";
         case ui_locale::Language::SimplifiedChinese: return "zh-hans";
         case ui_locale::Language::TraditionalChinese: return "zh-hant";
         default: return "en";

@@ -36,6 +36,7 @@ public:
                              const VirtualKeyboardLayout &layout = VirtualKeyboardLayout());
 
     void reset();
+    void set_russian(bool enabled);
     void set_secret(bool secret);
     void set_placeholder(const std::string &placeholder);
     void set_submit_label(const std::string &label);
@@ -57,7 +58,7 @@ public:
 
 private:
     const char *row_text(int row) const;
-    bool character_at(int x, int y, int display_width, char *output) const;
+    bool character_at(int x, int y, int display_width, std::string *output) const;
     void draw_key(M5GFX &display, int x, int y, int width,
                   const std::string &label) const;
 
@@ -70,6 +71,7 @@ private:
     bool _secret = false;
     bool _show_secret = false;
     bool _upper = false;
+    bool _russian = false;
     bool _symbols = false;
     bool _language_toggle = false;
     std::string _language_label = "CN/EN";

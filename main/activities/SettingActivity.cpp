@@ -52,6 +52,7 @@
 #include "ui/HeaderLayout.h"
 #include "ui/UiLocale.h"
 #include "ui/VirtualKeyboard.h"
+#include "ui/KeyboardPreferences.h"
 #include "wifi/wifi_setting.h"
 #include "modem/cellular_network.h"
 
@@ -2000,6 +2001,7 @@ private:
 };
 
 class LanguageSettingsActivity final : public StatusBarActivity {
+    static constexpr int count = static_cast<int>(ui_locale::Language::Count);
 public:
     void on_create() override { draw(); }
 
@@ -2013,7 +2015,7 @@ public:
         if (event.type != TouchEventType::Tap) return false;
         constexpr int row_y = HEADER_H;
         constexpr int row_h = 170;
-        if (event.y < row_y || event.y >= row_y + row_h * 3) return false;
+        if (event.y < row_y || event.y >= row_y + row_h * count) return false;
         choose((event.y - row_y) / row_h);
         return true;
     }
@@ -2025,7 +2027,7 @@ public:
             return true;
         }
         if (key == APP_KEY_UP || key == APP_KEY_DOWN) {
-            _focus = (_focus + (key == APP_KEY_DOWN ? 1 : 2)) % 3;
+            _focus = (_focus + (key == APP_KEY_DOWN ? 1 : count - 1)) % count;
             draw();
             return true;
         }
@@ -2059,7 +2061,7 @@ private:
         draw_header(ui_locale::text(ui_locale::TextId::SelectLanguage));
         constexpr int row_y = HEADER_H;
         constexpr int row_h = 170;
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < count; ++i) {
             int y = row_y + i * row_h;
             const char *name = ui_locale::native_name(static_cast<ui_locale::Language>(i));
             M5.Display.drawFastHLine(PAD, y + row_h - 1,
@@ -3212,6 +3214,40 @@ private:
         });
     }
 
+    void keyboard_rows() {
+        namespace kb = keyboard_preferences;
+        const auto prefs = kb::load();
+        const auto persist = [this](const kb::Settings &updated) {
+            _notice = kb::save(updated) == ESP_OK ? "" : text(TextId::KeyboardSaveFailed);
+            draw(false);
+        };
+        constexpr TextId titles[] = {TextId::KeyboardChinese, TextId::AiLangEnglish, TextId::AiLangRussian};
+        for (int i = 0; i < kb::Count; ++i) {
+            const auto lang = kb::Language(i);
+            add(titles[i], {}, [this, lang, prefs, persist] {
+                auto updated = prefs;
+                if (updated.toggle(lang)) persist(updated);
+                else {
+                    _notice = text(TextId::KeyboardRequired);
+                    draw(false);
+                }
+            }, false, prefs.enabled(lang));
+        }
+        add(TextId::KeyboardDefault, kb::names[prefs.primary], [prefs, persist] {
+            auto updated = prefs;
+            updated.primary = prefs.next(prefs.primary);
+            persist(updated);
+        }, false);
+        _rows.back().inline_detail = true;
+        add(TextId::KeyboardLayout, text(prefs.nine_key ? TextId::KeyboardNine : TextId::KeyboardFull),
+            [prefs, persist] {
+                auto updated = prefs;
+                updated.nine_key = !prefs.nine_key;
+                persist(updated);
+            }, false);
+        _rows.back().inline_detail = true;
+    }
+
     void rebuild() {
         _rows.clear();
         const auto network = wifi_setting_get_network_mode();
@@ -3570,6 +3606,9 @@ private:
             break;
         }
 #endif
+        case TextId::KeyboardSettings:
+            keyboard_rows();
+            break;
         case TextId::SystemAndUpdates:
 #if CONFIG_IDF_TARGET_ESP32S31
             group(TextId::AboutDevice);
@@ -3577,6 +3616,7 @@ private:
             add(TextId::FirmwareVersion, esp_app_get_description()->version);
 #endif
             add(TextId::Language, ui_locale::native_name(ui_locale::get()), push<LanguageSettingsActivity>);
+            group(TextId::KeyboardSettings);
             add(TextId::DateAndTime, time_basis_label(), push<DateTimeSettingsActivity>);
             add(TextId::RestoreDefaults, {}, push<RestoreDefaultsActivity>);
             break;

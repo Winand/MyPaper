@@ -18,6 +18,11 @@ def ui_characters():
     # diagnostics and dynamic-format punctuation. Never scan the old LV bitmap.
     chars = set(chr(cp) for cp in range(32, 127))
     chars.update('□…©°×÷−√π²³∞≤≥≠≈←→↑↓♥简体中文繁體中文')
+    # Include every Russian key even when it never occurs in a UI label.
+    chars.update(chr(cp) for cp in range(0x410, 0x450))
+    chars.update("Ёё")
+    for locale in (ROOT / 'main/i18n').glob('*.json'):
+        chars.update(c for c in locale.read_text(encoding='utf-8') if ord(c) >= 32)
     for path in sorted((ROOT / 'main').rglob('*')):
         if path.suffix.lower() not in ('.c', '.cpp', '.h', '.hpp'):
             continue

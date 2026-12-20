@@ -32,6 +32,7 @@ public:
     NineKeyKeyboard(int top, int bottom, int horizontal_padding = 16, int gap = 8);
 
     void reset();
+    void set_language_label(const std::string &label) { _language_label = label; }
     Page page() const { return _page; }
     void set_page(Page page) { _page = page; }
     void draw(M5GFX &display) const;
@@ -42,6 +43,7 @@ private:
     int _bottom;
     int _padding;
     int _gap;
+    std::string _language_label = "中/EN";
     Page _page = Page::Pinyin;
 
     int column_width(int display_width, int column) const;

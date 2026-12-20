@@ -12,7 +12,7 @@
 #include "ui/VirtualKeyboard.h"
 
 #include <M5Unified.h>
-#include <nvs.h>
+#include "ui/KeyboardPreferences.h"
 
 #include <algorithm>
 #include <cctype>
@@ -31,28 +31,7 @@ constexpr int PAGE_KEY_W = 36;
 constexpr int PINYIN_PAGE_KEY_W = 40;
 constexpr int SECRET_TOGGLE_W = 104;
 constexpr int CURSOR_BUTTON_W = 48;
-constexpr const char *INPUT_NVS_NAMESPACE = "text_input";
-constexpr const char *INPUT_NVS_LAYOUT = "cn_layout";
-
-bool load_nine_key_preference()
-{
-    nvs_handle_t handle = 0;
-    if (nvs_open(INPUT_NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return false;
-    uint8_t value = 0;
-    const bool nine_key = nvs_get_u8(handle, INPUT_NVS_LAYOUT, &value) == ESP_OK && value == 1;
-    nvs_close(handle);
-    return nine_key;
-}
-
-void save_nine_key_preference(bool nine_key)
-{
-    nvs_handle_t handle = 0;
-    if (nvs_open(INPUT_NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return;
-    if (nvs_set_u8(handle, INPUT_NVS_LAYOUT, nine_key ? 1 : 0) == ESP_OK) {
-        nvs_commit(handle);
-    }
-    nvs_close(handle);
-}
+namespace kb = keyboard_preferences;
 
 VirtualKeyboardLayout overlay_keyboard_layout()
 {
@@ -86,6 +65,23 @@ struct TextInputOverlay::Impl {
     size_t committed_cursor = 0;
     std::string message;
     bool chinese = true;
+    kb::Settings languages;
+    kb::Language current = kb::Chinese;
+    std::string switch_label;
+
+    void update_language() {
+        chinese = current == kb::Chinese;
+        keyboard->set_russian(current == kb::Russian);
+        const auto next = languages.next(current);
+        switch_label.clear();
+        if (next != current) {
+            switch_label = std::string(kb::labels[current]) + "/" + kb::labels[next];
+        }
+        nine_keyboard->set_language_label(switch_label);
+    }
+    int layout_key_x() const {
+        return MODE_KEY_X + (switch_label.empty() ? 0 : MODE_KEY_W + MODE_KEY_GAP);
+    }
     bool nine_key = false;
     bool shown = false;
     bool secret_visible = false;
@@ -189,21 +185,22 @@ struct TextInputOverlay::Impl {
 
     void switch_language()
     {
+        const auto next = languages.next(current);
+        if (next == current) return;
         if (chinese) {
             if (!active_composition().empty()) commit_candidate(0);
             keyboard->set_text(committed);
             keyboard->set_cursor(committed_cursor);
-            chinese = false;
-        } else {
+        } else if (next == kb::Chinese) {
             committed = keyboard->text();
             committed_cursor = keyboard->cursor();
             keyboard->set_text("");
             engine.set_composition("");
-            chinese = true;
-            if (nine_keyboard) nine_keyboard->set_page(NineKeyKeyboard::Page::Pinyin);
+            nine_engine.clear();
+            nine_keyboard->set_page(NineKeyKeyboard::Page::Pinyin);
         }
-        keyboard->set_language_toggle(false);
-        keyboard->set_input_visible(false);
+        current = next;
+        update_language();
     }
 
     void switch_layout()
@@ -223,7 +220,8 @@ struct TextInputOverlay::Impl {
             nine_key = true;
         }
         if (nine_keyboard) nine_keyboard->set_page(NineKeyKeyboard::Page::Pinyin);
-        save_nine_key_preference(nine_key);
+        languages.nine_key = nine_key;
+        if (kb::save(languages, true) != ESP_OK) message = ui_locale::text(ui_locale::TextId::KeyboardSaveFailed);
     }
 
     void append_direct_text(const std::string &text)
@@ -277,14 +275,14 @@ struct TextInputOverlay::Impl {
             return true;
         }
         const int width = M5.Display.width();
-        if ((!chinese || !nine_key) &&
+        if (!switch_label.empty() && (!chinese || !nine_key) &&
             x >= MODE_KEY_X && x < MODE_KEY_X + MODE_KEY_W) {
             switch_language();
             draw();
             return true;
         }
         if (!chinese) return true;
-        const int layout_x = MODE_KEY_X + MODE_KEY_W + MODE_KEY_GAP;
+        const int layout_x = layout_key_x();
         if (!nine_key && x >= layout_x && x < layout_x + LAYOUT_KEY_W) {
             switch_layout();
             draw();
@@ -674,15 +672,15 @@ struct TextInputOverlay::Impl {
 
         const int controls_y = candidate_controls_y();
         const int controls_h = candidate_controls_h();
-        if (!chinese || !nine_key) {
+        if (!switch_label.empty() && (!chinese || !nine_key)) {
             M5.Display.drawRoundRect(MODE_KEY_X, controls_y + 2, MODE_KEY_W,
                                      controls_h - 4, 5, TFT_BLACK);
-            system_font::draw_center(M5.Display, chinese ? "中/EN" : "EN/中",
+            system_font::draw_center(M5.Display, switch_label,
                                      MODE_KEY_X + MODE_KEY_W / 2, controls_y + 2,
                                      TFT_BLACK);
         }
         if (!chinese) return;
-        const int layout_x = MODE_KEY_X + MODE_KEY_W + MODE_KEY_GAP;
+        const int layout_x = layout_key_x();
         if (!nine_key) {
             M5.Display.drawRoundRect(layout_x, controls_y + 2, LAYOUT_KEY_W,
                                      controls_h - 4, 5, TFT_BLACK);
@@ -785,8 +783,16 @@ void TextInputOverlay::open(const TextInputOptions &options,
     _impl->message.clear();
     _impl->engine.set_composition("");
     _impl->nine_engine.clear();
-    _impl->chinese = options.start_in_chinese;
-    _impl->nine_key = load_nine_key_preference();
+    _impl->languages = kb::load();
+    // Technical fields need Latin input even when it is disabled for prose.
+    if (!options.start_in_chinese || options.secret) {
+        _impl->languages.mask |= kb::bit(kb::English);
+        _impl->current = kb::English;
+    } else {
+        _impl->current = _impl->languages.primary;
+    }
+    _impl->update_language();
+    _impl->nine_key = _impl->languages.nine_key;
     _impl->secret_visible = false;
     _impl->clipboard_open = false;
     if (!_impl->chinese) _impl->keyboard->set_text(_impl->committed);
@@ -842,8 +848,11 @@ bool TextInputOverlay::handle_touch(const TouchEvent &event)
         return true;
     }
     if (_impl->candidate_tap(event.x, event.y)) return true;
-    if (_impl->chinese && _impl->nine_key &&
-        _impl->handle_nine_key_tap(event.x, event.y)) return true;
+    if (_impl->chinese && _impl->nine_key) {
+        // Gaps and hidden controls must not activate the underlying full keyboard.
+        _impl->handle_nine_key_tap(event.x, event.y);
+        return true;
+    }
 
     const std::string before = _impl->keyboard->text();
     switch (_impl->keyboard->handle_tap(event.x, event.y, M5.Display.width())) {

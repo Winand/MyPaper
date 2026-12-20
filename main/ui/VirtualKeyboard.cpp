@@ -6,8 +6,6 @@
 #include "ui/Utf8Text.h"
 
 #include <algorithm>
-#include <cctype>
-#include <cstring>
 
 namespace ui {
 
@@ -98,15 +96,25 @@ bool VirtualKeyboard::move_cursor(int direction)
     return true;
 }
 
+void VirtualKeyboard::set_russian(bool enabled)
+{
+    _russian = enabled;
+    _upper = false;
+    _symbols = false;
+}
+
 const char *VirtualKeyboard::row_text(int row) const
 {
-    static const char *LETTER_ROWS[] = {
-        "1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm",
-    };
+    static constexpr const char *latin[] = {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"};
+    static constexpr const char *latin_upper[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
+    static constexpr const char *ru[] = {"1234567890", "йцукенгшщзхъ", "фывапролджэ", "ячсмитьбюё"};
+    static constexpr const char *ru_upper[] = {"1234567890", "ЙЦУКЕНГШЩЗХЪ", "ФЫВАПРОЛДЖЭ", "ЯЧСМИТЬБЮЁ"};
     static const char *SYMBOL_ROWS[] = {
         "1234567890", "!@#$%^&*()", "-_=+[]{}<>", ".,;:'\"?/\\`~|",
     };
-    return _symbols ? SYMBOL_ROWS[row] : LETTER_ROWS[row];
+    if (_symbols) return SYMBOL_ROWS[row];
+    if (_russian) return _upper ? ru_upper[row] : ru[row];
+    return _upper ? latin_upper[row] : latin[row];
 }
 
 void VirtualKeyboard::draw_input(M5GFX &display) const
@@ -156,17 +164,17 @@ void VirtualKeyboard::draw(M5GFX &display) const
     if (_input_visible) draw_input(display);
 
     for (int row = 0; row < 4; ++row) {
-        const char *keys = row_text(row);
-        int count = static_cast<int>(strlen(keys));
+        const std::string keys = row_text(row);
+        size_t offset = 0;
+        int count = static_cast<int>(utf8::length(keys));
         int key_width = (width - pad * 2 - (count - 1) * _layout.key_gap) / count;
         int total_width = count * key_width + (count - 1) * _layout.key_gap;
         int start_x = (width - total_width) / 2;
         int y = _layout.keys_y + row * (_layout.key_height + _layout.key_gap);
         for (int column = 0; column < count; ++column) {
-            char label[2] = {keys[column], '\0'};
-            if (_upper && !_symbols) {
-                label[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(label[0])));
-            }
+            const size_t end = utf8::next_boundary(keys, offset);
+            const auto label = keys.substr(offset, end - offset);
+            offset = end;
             draw_key(display, start_x + column * (key_width + _layout.key_gap),
                      y, key_width, label);
         }
@@ -176,7 +184,7 @@ void VirtualKeyboard::draw(M5GFX &display) const
     const char *special_labels[] = {
         _language_toggle ? _language_label.c_str()
                          : ui_locale::text(_upper ? ui_locale::TextId::ShiftActive : ui_locale::TextId::Shift),
-        _symbols ? "ABC" : "123", ui_locale::text(ui_locale::TextId::Space),
+        _symbols ? (_russian ? "АБВ" : "ABC") : "123", ui_locale::text(ui_locale::TextId::Space),
         ui_locale::text(ui_locale::TextId::Backspace),
     };
     int total = special_widths[0] + special_widths[1] + special_widths[2] +
@@ -199,7 +207,7 @@ void VirtualKeyboard::draw(M5GFX &display) const
 }
 
 bool VirtualKeyboard::character_at(int touch_x, int touch_y,
-                                   int display_width, char *output) const
+                                   int display_width, std::string *output) const
 {
     if (output == nullptr || touch_y < _layout.keys_y) return false;
     int pitch = _layout.key_height + _layout.key_gap;
@@ -207,8 +215,9 @@ bool VirtualKeyboard::character_at(int touch_x, int touch_y,
     int within_row = (touch_y - _layout.keys_y) % pitch;
     if (row < 0 || row >= 4 || within_row >= _layout.key_height) return false;
 
-    const char *keys = row_text(row);
-    int count = static_cast<int>(strlen(keys));
+    const std::string keys = row_text(row);
+    size_t offset = 0;
+    int count = static_cast<int>(utf8::length(keys));
     int key_width = (display_width - _layout.horizontal_padding * 2 -
                      (count - 1) * _layout.key_gap) /
                     count;
@@ -217,13 +226,10 @@ bool VirtualKeyboard::character_at(int touch_x, int touch_y,
     for (int column = 0; column < count; ++column) {
         int x = start_x + column * (key_width + _layout.key_gap);
         if (touch_x >= x && touch_x < x + key_width) {
-            char value = keys[column];
-            if (_upper && !_symbols) {
-                value = static_cast<char>(std::toupper(static_cast<unsigned char>(value)));
-            }
-            *output = value;
+            *output = keys.substr(offset, utf8::next_boundary(keys, offset) - offset);
             return true;
         }
+        offset = utf8::next_boundary(keys, offset);
     }
     return false;
 }
@@ -248,11 +254,10 @@ VirtualKeyboardAction VirtualKeyboard::handle_tap(int x, int y, int display_widt
         return VirtualKeyboardAction::CursorMoved;
     }
 
-    char value = '\0';
+    std::string value;
     if (character_at(x, y, display_width, &value)) {
-        if (_text.size() >= _max_length) return VirtualKeyboardAction::LimitReached;
-        _text.insert(_cursor, 1, value);
-        ++_cursor;
+        if (!utf8::insert(&_text, &_cursor, value, _max_length))
+            return VirtualKeyboardAction::LimitReached;
         return VirtualKeyboardAction::InputChanged;
     }
 

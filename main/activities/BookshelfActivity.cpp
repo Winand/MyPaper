@@ -43,11 +43,6 @@ namespace {
 namespace layout = bookshelf_layout;
 using Style = layout::Style;
 uint16_t gray(int v) { return ((v >> 3) << 11) | ((v >> 2) << 5) | (v >> 3); }
-const char *tr(const char *en, const char *cn, const char *tw) {
-    auto lang = ui_locale::get();
-    return lang == ui_locale::Language::English ? en :
-        lang == ui_locale::Language::TraditionalChinese ? tw : cn;
-}
 void text(const std::string &s, int x, int y, int px, int ink = 0, int bg = 255) {
     system_font::draw_on_background(M5.Display, s, x, y, px, gray(ink), gray(bg));
 }
@@ -310,9 +305,9 @@ class BookshelfActivity final : public Activity {
         if(!small.empty()) text(small[0],244,system_font::centered_y(small[0],r.y+(lines.size()>1?106:83),21),21,96,255);
         int pct=std::max(0,std::min(100,progress[i].percent));
         char label[96];
-        std::snprintf(label,sizeof(label),tr("Read %d%%","已读 %d%%","已讀 %d%%"),pct);
-        if(pct==0) std::snprintf(label,sizeof(label),"%s",tr("Not started · 0%","未开始 · 0%","未開始 · 0%"));
-        if(pct==100) std::snprintf(label,sizeof(label),"%s",tr("Finished · 100%","已读完 · 100%","已讀完 · 100%"));
+        std::snprintf(label,sizeof(label),ui_locale::text(ui_locale::TextId::ShelfProgress),pct);
+        if(pct==0) std::snprintf(label,sizeof(label),"%s",ui_locale::text(ui_locale::TextId::ShelfUnread));
+        if(pct==100) std::snprintf(label,sizeof(label),"%s",ui_locale::text(ui_locale::TextId::ShelfFinished));
         text(label,244,system_font::centered_y(label,r.y+143,19),19,0,255);
         M5.Display.fillRoundRect(244,r.y+163,378,11,5,TFT_WHITE);
         int filled=378*pct/100;
@@ -332,12 +327,12 @@ class BookshelfActivity final : public Activity {
         const auto button = layout::import;
         M5.Display.fillRoundRect(button.x,button.y,button.w,button.h,18,TFT_WHITE);
         M5.Display.drawRoundRect(button.x,button.y,button.w,button.h,18,gray(112));
-        ui_centered(tr("+ Add","+ 导入","+ 匯入"),599,121,20,layout::import.w-12,0,255);
+        ui_centered(ui_locale::text(ui_locale::TextId::ShelfImport),599,121,20,layout::import.w-12,0,255);
         M5.Display.drawFastHLine(36,195,612,gray(104));
         M5.Display.drawFastHLine(36,196,612,gray(104));
     }
     void footer() {
-        char s[96]; std::snprintf(s,sizeof(s),tr("%d books · %02d/%02d","%d本书 · %02d/%02d","%d本書 · %02d/%02d"),
+        char s[96]; std::snprintf(s,sizeof(s),ui_locale::text(ui_locale::TextId::ShelfCount),
             int(books.size()),page()+1,pages());
         const int pager_px=fit_px(s,ui_px(17),180);
         centered(s,342,1065,pager_px);

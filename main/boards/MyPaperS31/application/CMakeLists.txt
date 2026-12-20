@@ -48,3 +48,4 @@ set_source_files_properties("../../../renderer/TurboJpegDecoder.cpp"
                             PROPERTIES COMPILE_OPTIONS "-Wno-error=clobbered")
 target_add_binary_data(${COMPONENT_LIB} "../../../assets/system-ui.ttf" BINARY)
 target_add_binary_data(${COMPONENT_LIB} "../../../spiffs/fonts/reader.bin" BINARY)
+include(../../../i18n/catalog.cmake)

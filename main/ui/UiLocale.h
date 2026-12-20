@@ -6,7 +6,7 @@
 
 namespace ui_locale {
 
-enum class Language : uint8_t { English = 0, SimplifiedChinese = 1, TraditionalChinese = 2 };
+enum class Language : uint8_t { English = 0, SimplifiedChinese = 1, TraditionalChinese = 2, Russian = 3, Count };
 
 enum class TextId : uint16_t {
     Settings,
@@ -1171,6 +1171,25 @@ enum class TextId : uint16_t {
     BatteryTestElapsed,
     BatteryTestFile,
     BatteryTestHint,
+    ShelfProgress,
+    ShelfUnread,
+    ShelfFinished,
+    ShelfImport,
+    ShelfCount,
+    KeyboardSettings,
+    KeyboardChinese,
+    KeyboardDefault,
+    KeyboardLayout,
+    KeyboardFull,
+    KeyboardNine,
+    KeyboardRequired,
+    KeyboardSaveFailed,
+    BatteryTestReady,
+    BatteryTestTarget,
+    BatteryTestManual,
+    BatteryTestLower,
+    BatteryTestStart,
+    BatteryTestEnd,
     Count,
 };
 

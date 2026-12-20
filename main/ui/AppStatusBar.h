@@ -30,7 +30,6 @@ class State {
 public:
     void draw(const std::string& title, bool with_separator=true) {
         _with_separator=with_separator;
-        M5.Display.fillRect(0,0,M5.Display.width(),height,TFT_WHITE);
         _indicators=shelf_status_bar::indicator_state();
         _clock=shelf_status_bar::draw(_indicators);
         const auto box=app_status_bar_layout::title(M5.Display.width(),

@@ -56,14 +56,16 @@ inline int battery_level() {
 constexpr int ring_radius = 14;
 constexpr int ring_width = 2 * ring_radius + 1;
 
-// Reserve a stable width even when the number changes from 99 to 100.
+inline std::string percentage_label(int level) {
+    return level < 0 ? "--%" : std::to_string(level) + "%";
+}
+
 inline int battery_extra() {
-    // The original 78 px slot includes a 47 px icon and 31 px of right inset.
-    // Leave room for the charging mark without shifting the percentage.
     constexpr int inset_adjustment = status_clock::left - (78 - 47);
-    constexpr int charging_space = 17;
+    const int charging_space = battery_status::charging() ? 5 + ui_icons::charging.width : 0;
     const int delta = display_preferences::enabled(display_preferences::percentage) ?
-        system_font::measure("100%", status_clock::pixels) + 6 + charging_space + inset_adjustment : 0;
+        system_font::measure(percentage_label(battery_level()), status_clock::pixels)
+            + 6 + charging_space + inset_adjustment : 0;
     switch (display_preferences::style()) {
         case display_preferences::BatteryStyle::Vertical: return delta - 27;
         case display_preferences::BatteryStyle::Ring: return delta + ring_width - 47;
@@ -218,7 +220,7 @@ inline void draw_battery() {
         battery_status::draw_charging_mark(end+5, 30);
     }
     if (display_preferences::enabled(display_preferences::percentage)) {
-        const auto label = level < 0 ? std::string("--%") : std::to_string(level) + "%";
+        const auto label = percentage_label(level);
         const int label_x = display.width() - status_clock::left -
                             system_font::measure(label, status_clock::pixels);
         system_font::draw_on_background(display, label, label_x,
@@ -227,6 +229,8 @@ inline void draw_battery() {
     }
 }
 inline std::string draw(uint32_t state = indicator_state()) {
+    // Clear the previous network cluster too when the label shrinks or charging stops.
+    M5.Display.fillRect(0, 0, M5.Display.width(), height, TFT_WHITE);
     const auto clock = clock_text();
     draw_clock(clock);
     draw_network(state);

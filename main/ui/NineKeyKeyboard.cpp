@@ -14,21 +14,21 @@ const char *PINYIN_LABELS[ROWS][COLUMNS] = {
     {"，", "1", "2 ABC", "3 DEF", "删除"},
     {"。", "4 GHI", "5 JKL", "6 MNO", "重输"},
     {"？", "7 PQRS", "8 TUV", "9 WXYZ", "0"},
-    {"符号", "123", "空格", "中/EN", "26键"},
+    {"符号", "123", "空格", "", "26键"},
 };
 
 const char *NUMERIC_LABELS[ROWS][COLUMNS] = {
     {"，", "1", "2", "3", "删除"},
     {"。", "4", "5", "6", "重输"},
     {"？", "7", "8", "9", "0"},
-    {"符号", "拼音", "空格", "中/EN", "26键"},
+    {"符号", "拼音", "空格", "", "26键"},
 };
 
 const char *SYMBOL_LABELS[ROWS][COLUMNS] = {
     {"！", "@", "#", "%", "删除"},
     {"、", "（", "）", "-", "重输"},
     {"：", "；", "“", "”", "…"},
-    {"拼音", "123", "空格", "中/EN", "26键"},
+    {"拼音", "123", "空格", "", "26键"},
 };
 
 const char *const (*labels_for(NineKeyKeyboard::Page page))[COLUMNS]
@@ -134,7 +134,11 @@ void NineKeyKeyboard::draw(M5GFX &display) const
     const auto labels = labels_for(_page);
     for (int row = 0; row < ROWS; ++row) {
         for (int column = 0; column < COLUMNS; ++column) {
-            draw_key(display, row, column, labels[row][column]);
+            if (row == 3 && column == 3) {
+                if (!_language_label.empty()) draw_key(display, row, column, _language_label);
+            } else {
+                draw_key(display, row, column, labels[row][column]);
+            }
         }
     }
 }
@@ -158,7 +162,7 @@ NineKeyAction NineKeyKeyboard::handle_tap(int x, int y, int display_width) const
             break;
         }
     }
-    if (column < 0) return {};
+    if (column < 0 || (row == 3 && column == 3 && _language_label.empty())) return {};
 
     if (_page == Page::Symbols) return symbol_action(row, column);
     NineKeyAction action = main_action(row, column);

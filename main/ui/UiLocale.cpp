@@ -1179,20 +1179,44 @@ constexpr Translation kText[] = {
     {"Battery test", "电池电量测试", "電池電量測試"},
     {"Status", "状态", "狀態"},
     {"Recording", "记录中", "記錄中"},
-    {"Completed at 20%", "已记录到 20%", "已記錄到 20%"},
+    {"Target reached", "已达到终止电量", "已達到終止電量"},
     {"Test error", "测试错误", "測試錯誤"},
-    {"Cannot create log file", "无法创建记录文件", "無法建立記錄檔案"},
-    {"Samples", "记录条数", "記錄筆數"},
+    {"Log write failed", "记录写入失败", "記錄寫入失敗"},
+    {"Saved samples", "已保存条数", "已儲存筆數"},
     {"Interval: 60 s", "采样周期：60 秒", "取樣週期：60 秒"},
     {"Elapsed", "已用时间", "已用時間"},
     {"File", "文件", "檔案"},
     {"Back stops and exits", "返回键停止并退出", "返回鍵停止並離開"},
+    {"Read %d%%", "已读 %d%%", "已讀 %d%%"},
+    {"Not started · 0%", "未开始 · 0%", "未開始 · 0%"},
+    {"Finished · 100%", "已读完 · 100%", "已讀完 · 100%"},
+    {"+ Add", "+ 导入", "+ 匯入"},
+    {"%d books · %02d/%02d", "%d本书 · %02d/%02d", "%d本書 · %02d/%02d"},
+    {"Keyboards & input", "键盘与输入法", "鍵盤與輸入法"},
+    {"Chinese", "中文", "中文"},
+    {"Default keyboard", "默认输入语言", "預設輸入語言"},
+    {"Chinese layout", "中文键盘布局", "中文鍵盤配置"},
+    {"Full keyboard", "全键盘", "全鍵盤"},
+    {"9-key", "九宫格", "九宮格"},
+    {"Keep at least one keyboard enabled", "请至少保留一种输入语言", "請至少保留一種輸入語言"},
+    {"Could not save keyboard settings", "键盘设置保存失败", "鍵盤設定儲存失敗"},
+    {"Ready", "待开始", "待開始"},
+    {"Stop level", "终止电量", "終止電量"},
+    {"Manual", "手动", "手動"},
+    {"Choose a lower stop level", "终止电量需低于当前电量", "終止電量需低於目前電量"},
+    {"Start test", "开始测试", "開始測試"},
+    {"End test", "结束测试", "結束測試"},
 };
 static_assert(sizeof(kText) / sizeof(kText[0]) == static_cast<size_t>(TextId::Count));
 
+constexpr const char *kRussian[] = {
+#include "locale_ru.inc"
+};
+static_assert(sizeof(kRussian) / sizeof(kRussian[0]) == static_cast<size_t>(TextId::Count));
+
 bool valid(Language language)
 {
-    return static_cast<uint8_t>(language) <= static_cast<uint8_t>(Language::TraditionalChinese);
+    return static_cast<uint8_t>(language) < static_cast<uint8_t>(Language::Count);
 }
 
 }  // namespace
@@ -1240,7 +1264,8 @@ const char *text(TextId id)
     const auto index = static_cast<size_t>(id);
     if (index >= static_cast<size_t>(TextId::Count)) return "";
     const Translation &value = kText[index];
-    const char *selected = s_language == Language::SimplifiedChinese ? value.zh_hans
+    const char *selected = s_language == Language::Russian ? kRussian[index]
+                         : s_language == Language::SimplifiedChinese ? value.zh_hans
                          : s_language == Language::TraditionalChinese ? value.zh_hant : value.en;
     return selected && selected[0] ? selected : value.en;
 }
@@ -1269,6 +1294,8 @@ std::string localize_message(const std::string &message)
 const char *native_name(Language language)
 {
     switch (language) {
+        case Language::Russian: return "Русский";
+        case Language::Count: break;
         case Language::English: return "English";
         case Language::SimplifiedChinese: return "简体中文";
         case Language::TraditionalChinese: return "繁體中文";

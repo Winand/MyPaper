@@ -8,6 +8,8 @@ Metalio-E-INK4-Plus · ESP32-S31 · 16 MB Flash
 
 ## 简体中文
 
+支持俄语界面和中英俄键盘。电量测试可手动启停、设置终止电量，每分钟保存一次 CSV 采样。改进了 USB 传输退出判断、电量显示和语音转写错误提示。
+
 **首次安装建议下载两个包。** 已配置好 SD 卡、只升级系统时，通常只需要离线刷机包。
 
 | 下载 | 用途 | 操作 |
@@ -22,6 +24,8 @@ Metalio-E-INK4-Plus · ESP32-S31 · 16 MB Flash
 <a id="tw"></a>
 
 ## 繁體中文
+
+支援俄語介面和中英俄鍵盤。電量測試可手動啟停、設定終止電量，每分鐘儲存一次 CSV 取樣。改善了 USB 傳輸退出判斷、電量顯示和語音轉寫錯誤提示。
 
 **首次安裝建議下載兩個壓縮檔。** 若 SD 卡已設定完成，只更新系統時，通常只需下載離線刷機包。
 
@@ -38,6 +42,8 @@ SD 卡若已有資料，請先備份並依需求合併，避免覆寫個人檔�
 
 ## English
 
+Includes a Russian interface and configurable Chinese, English and Russian keyboards. Start and stop battery tests manually or set a cutoff level. Samples are saved to CSV every minute. USB eject detection, battery indicators and transcription errors have also been improved.
+
 **Download both archives for first-time setup.** If your SD card is already set up, a system update usually requires only the offline flasher.
 
 | Download | Contents | Where to extract |
@@ -52,6 +58,8 @@ Back up an existing card and merge only the files you need. **Use `BH1098-dongle
 <a id="ru"></a>
 
 ## Русский
+
+Добавлены русский интерфейс и настраиваемые клавиатуры для китайского, английского и русского языков. Тест батареи можно запускать и останавливать вручную или задать порог заряда. Данные сохраняются в CSV каждую минуту. Улучшены определение извлечения USB-накопителя, индикатор заряда и сообщения об ошибках распознавания речи.
 
 **Для первой установки скачайте оба архива.** Если SD-карта уже подготовлена, для обновления системы обычно достаточно архива с прошивкой.
 

@@ -200,12 +200,14 @@ class ReadingHomeActivity final : public Activity {
         }
         M5.Display.drawFastHLine(102,947,520,gray(144));
         static const char *week_cn[]={"日","一","二","三","四","五","六"};
+        static const char *week_ru[]={"Вс","Пн","Вт","Ср","Чт","Пт","Сб"};
         static const char *week_en[]={"Su","Mo","Tu","We","Th","Fr","Sa"};
         for(int i=0;i<7;++i) {
             const int cx=127+i*80,bar_h=layout::bar_height(days_[i],hours,available);
             if(bar_h) M5.Display.fillRoundRect(cx-18,947-bar_h,36,bar_h,std::min(18,bar_h/2),gray(56));
             const int weekday=int((today_-6+i+4)%7);
-            centered(ui_locale::get()==ui_locale::Language::English?week_en[weekday]:week_cn[weekday],
+            centered(ui_locale::get()==ui_locale::Language::Russian?week_ru[weekday]:
+                     ui_locale::get()==ui_locale::Language::English?week_en[weekday]:week_cn[weekday],
                 cx,977,ui_px(19),72);
         }
     }

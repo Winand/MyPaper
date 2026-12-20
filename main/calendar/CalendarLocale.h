@@ -14,13 +14,18 @@ inline bool traditional() {
 inline const char *weekday(int i) {
     constexpr const char *zh[] = {"一","二","三","四","五","六","日"};
     constexpr const char *en[] = {"Mon","Tue","Wed","Thu","Fri","Sat","Sun"};
+    constexpr const char *ru[] = {"Пн","Вт","Ср","Чт","Пт","Сб","Вс"};
+    if (ui_locale::get() == ui_locale::Language::Russian) return ru[i];
     return chinese() ? zh[i] : en[i];
 }
 inline std::string month(int m) {
     constexpr const char *en[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    constexpr const char *ru[] = {"янв","фев","мар","апр","май","июн","июл","авг","сен","окт","ноя","дек"};
+    if (ui_locale::get() == ui_locale::Language::Russian) return ru[m-1];
     return chinese() ? std::to_string(m)+"月" : en[m-1];
 }
 inline std::string month_day(int m,int d) {
+    if (ui_locale::get() == ui_locale::Language::Russian) return std::to_string(d)+" "+month(m);
     return month(m) + (chinese() ? "" : " ") + std::to_string(d) + (chinese() ? "日" : "");
 }
 inline std::string date(int m,int d,int i) {
