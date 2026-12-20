@@ -55,7 +55,7 @@ test('wrong chips, Flash sizes, secure devices and bad write addresses are block
   assert.throws(() => core.makePlan(changed, 'install', true, false), /地址/);
 });
 test('offline HTML has an actual S31 stub and no runtime imports or downloads', async () => {
-  const html = fs.readFileSync(path.join(pkg, '刷机工具.html'), 'utf8');
+  const html = fs.readFileSync(path.join(pkg, 'Firmware Flasher - 刷机工具.html'), 'utf8');
   assert.doesNotMatch(html, /<script[^>]+\bsrc=/i);
   const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x => x[1]);
   const context = { console, atob, btoa, TextEncoder, TextDecoder, setTimeout, clearTimeout };

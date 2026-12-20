@@ -11,6 +11,7 @@
 #include "weather/Weather.h"
 #include "activities/ActivityManager.h"
 #include "activities/EpdDiagnosticActivity.h"
+#include "activities/BatteryTestActivity.h"
 #include "activities/RssReaderActivity.h"
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "activities/EmulatorActivity.h"
@@ -31,6 +32,10 @@
 #include "boards/MyPaperS31/UsbAudioPort.h"
 #include "audio/audio_radio.h"
 #include <esp_app_desc.h>
+#if CONFIG_IDF_TARGET_ESP32S31
+#include <esp_flash.h>
+#include <esp_psram.h>
+#endif
 #endif
 #include "map/AmapConfig.h"
 #include "map/MapCache.h"
@@ -3446,7 +3451,7 @@ private:
             group(TextId::ControlCenter);
             break;
         case TextId::StatusBar: {
-            constexpr TextId labels[] = {TextId::BatteryHorizontal, TextId::BatteryVertical, TextId::BatteryRing};
+            constexpr TextId labels[] = {TextId::BatteryHorizontal, TextId::BatteryVertical, TextId::BatteryRing, TextId::None};
             add(TextId::BatteryStyle, text(labels[int(display_preferences::style())]), [this] {
                 show_result(display_preferences::next_style());
                 draw(false);
@@ -3544,8 +3549,33 @@ private:
                 launch_reader_translation_display_picker);
             break;
         }
+#if CONFIG_IDF_TARGET_ESP32S31
+        case TextId::AboutDevice: {
+            const auto *app = esp_app_get_description();
+            const std::string version(app->version);
+            const auto split = version.find('+');
+            auto info = [this](TextId id, std::string value) { add(id, std::move(value), {}, false); };
+            auto capacity = [](size_t bytes) {
+                return bytes ? std::to_string(bytes / (1024 * 1024)) + " MB" : std::string("--");
+            };
+            uint32_t flash = 0;
+            info(TextId::DeviceModel, app->project_name);
+            info(TextId::FirmwareVersion, "v" + version.substr(0, split));
+            info(TextId::BuildRevision, split == std::string::npos ? "--" : version.substr(split + 1));
+            info(TextId::BuildDate, app->date);
+            info(TextId::Processor, "ESP32-S31");
+            info(TextId::FlashSize, esp_flash_get_size(nullptr, &flash) == ESP_OK ? capacity(flash) : "--");
+            info(TextId::PsramSize, capacity(esp_psram_get_size()));
+            add(TextId::BtVersionQuery, _bt_version, [this] { run_audio_probe(0); }, false);
+            break;
+        }
+#endif
         case TextId::SystemAndUpdates:
+#if CONFIG_IDF_TARGET_ESP32S31
+            group(TextId::AboutDevice);
+#else
             add(TextId::FirmwareVersion, esp_app_get_description()->version);
+#endif
             add(TextId::Language, ui_locale::native_name(ui_locale::get()), push<LanguageSettingsActivity>);
             add(TextId::DateAndTime, time_basis_label(), push<DateTimeSettingsActivity>);
             add(TextId::RestoreDefaults, {}, push<RestoreDefaultsActivity>);
@@ -3553,6 +3583,9 @@ private:
         case TextId::Laboratory:
             add(TextId::Emulator, {}, launch_emulator);
             add(TextId::EpdDiagnostics, {}, launch_epd_diagnostics);
+#if CONFIG_IDF_TARGET_ESP32S31
+            add(TextId::BatteryTest, {}, launch_battery_test);
+#endif
             break;
         default: break;
         }

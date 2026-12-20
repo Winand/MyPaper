@@ -6,14 +6,16 @@ MyPaperS31 is an ESP32-S31 firmware for the **Metalio-E-INK4-Plus**, a 4.7-inch 
 
 ## Install the prebuilt firmware
 
-[Download the offline flashing kit](https://github.com/mzhBIT/MyPaperS31/raw/refs/heads/master/firmware-release/MyPaperS31-offline.zip) · [System BIN](firmware-release/MyPaperS31/firmware/MyPaperS31.bin) · [SHA-256 checksums](firmware-release/MyPaperS31/SHA256SUMS.txt)
+[Download the offline flashing kit](https://github.com/mzhBIT/MyPaperS31/releases/latest/download/MyPaperS31-offline.zip) · [System BIN](https://github.com/mzhBIT/MyPaperS31/releases/latest/download/MyPaperS31.bin) · [SHA-256 checksums](https://github.com/mzhBIT/MyPaperS31/releases/latest/download/SHA256SUMS.txt)
+
+Legacy build 2026.12.19 · [MyPaperS31-offline.zip](https://github.com/mzhBIT/MyPaperS31/raw/811d56bd3caea4a63b5a43d8ae5bc02fca94b526/firmware-release/MyPaperS31-offline.zip) · [MyPaperS31-sdcard.zip](https://github.com/mzhBIT/MyPaperS31/raw/811d56bd3caea4a63b5a43d8ae5bc02fca94b526/firmware-release/MyPaperS31-sdcard.zip)
 
 1. Back up important data. Confirm the device is an S31 with 16 MiB of flash.
-2. Extract the complete ZIP. Open `刷机工具.html` in desktop Chrome or Edge. The tool works offline without ESP-IDF.
+2. Extract the complete ZIP. Open `Firmware Flasher - 刷机工具.html` in desktop Chrome or Edge. The tool works offline without ESP-IDF.
 3. Connect the reader with a USB data cable, close any serial monitor and select the device port in the browser.
 4. Choose first installation for a new device. With the matching dual-firmware partition table, choose the main system update to keep the emulator, or the emulator update to replace only that slot.
 
-[Download the SD card starter kit](https://github.com/mzhBIT/MyPaperS31/raw/refs/heads/master/firmware-release/MyPaperS31-sdcard.zip) · [Browse the included files](sdcard/)
+[Download the SD card starter kit](https://github.com/mzhBIT/MyPaperS31/releases/latest/download/MyPaperS31-sdcard.zip) · [Browse the included files](sdcard/)
 
 Extract the starter kit to the root of the SD card. The hidden `.reader` folder and `fonts` should sit side by side. The kit includes the Pinyin dictionary, Chinese conversion tables, extended calendar, font and Bluetooth module firmware. Back up an existing card before merging files. Use `BH1098-dongle-ota.bin` only for the Bluetooth module. Never flash it as the S31 system image.
 5. After the device restarts, select English under **设置 → 系统与更新 → 语言**.

@@ -2,9 +2,19 @@
 
 发布目录：`firmware-release/MyPaperS31/`；分享用 ZIP：`firmware-release/MyPaperS31-offline.zip`。
 
-使用者解压后用 Chrome / Edge 电脑版打开 `刷机工具.html`，即可选择串口并烧录。固件、官方 esptool-js 0.7.1、S31 stub 和校验库都嵌入同一 HTML，不访问 CDN、不加载本地 ESM、不依赖 Python/ESP-IDF/服务器。详细操作见发布包的 `使用说明.md`。
+使用者解压后用 Chrome / Edge 电脑版打开 `Firmware Flasher - 刷机工具.html`，即可选择串口并烧录。固件、官方 esptool-js 0.7.1、S31 stub 和校验库都嵌入同一 HTML，不访问 CDN、不加载本地 ESM、不依赖 Python/ESP-IDF/服务器。详细操作见发布包的 `User Guide - 使用说明.md`。
 
-## 更新发布包
+## GitHub Releases 首次发布
+
+1. 根目录 `version.txt` 只写版本号，例如 `1.0.0`。修复问题递增至 `1.0.1`，新增功能至 `1.1.0`，重大不兼容变更至 `2.0.0`。测试版可用 `1.1.0-beta.1`。应用描述另带八位 Git 哈希。
+2. 在项目根目录运行 `./scripts/publish-release.ps1`。默认仅构建，不连接设备、不发布。本机默认加载 ESP-IDF 6.1，否则需先激活 SDK。
+3. 检查 `firmware-release/dist/v1.0.0/`，用其中的离线包实测主系统、模拟器和「设置 → 系统与更新 → 关于本机」。预演目录由 Git 忽略。SD 包只从 Git 已跟踪的 sdcard 文件和预设空目录生成。
+4. 安装 GitHub CLI（Windows 可运行 `winget install --id GitHub.cli -e`），重新打开终端，执行 `gh auth login`。确认账号对 mzhBIT/MyPaperS31 有发布权限。
+5. 将版本、源码、打包工具和 docs/RELEASE_NOTES.md 等审核后提交并推送至 master。发布检查忽略 .vscode、Assets、docs 的本地差异，请自行核对这些目录。提交后建议重新预演并验证构建号。
+6. 执行 `./scripts/publish-release.ps1 -Version 1.0.0 -Publish`。版本参数只用于核对。脚本重新构建、检查远程 master 和标签，使用 GitHub CLI 在对应提交创建 v1.0.0 标签及 Release，上传两个 ZIP、两个独立 BIN 和 SHA256SUMS.txt。说明取自 docs/RELEASE_NOTES.md。alpha、beta、rc 标记为预发布。上传中断时先检查 GitHub 草稿和标签，脚本不会覆盖已有标签。
+7. 在 GitHub Releases 确认两个 ZIP 和校验清单可下载。仓库忽略整个 `firmware-release/` 目录，README 的最新下载链接指向正式版。
+
+## 单独更新本地刷机包
 
 先激活 ESP-IDF 6.1，并重新构建两份固件：
 
@@ -24,7 +34,7 @@ python tools/package_firmware.py
 - 每份镜像及其按扇区擦除的范围都在对应槽位内。
 - 初始 otadata 为擦除状态，安装模式会选择 factory 主系统。
 
-发布包只含公开构建产物和相关说明/许可证，不复制设备 NVS、sdkconfig、主机环境路径或 SD 卡内容。`manifest.json` 的版本和时间来自实际应用描述和打包时间；未提交源码构建的 `-dirty` 标记予以保留，不伪装为已打标签版本。
+发布包只含公开构建产物和相关说明/许可证，不复制设备 NVS、sdkconfig、主机环境路径或 SD 卡内容。`manifest.json` 的版本和时间来自实际应用描述和打包时间；本地预演允许未提交修改，描述中的短哈希仅表示基线。正式发布前检查工作区和远程提交。
 
 HTML 是固件快照。替换目录中的 `.bin` 不会更新 HTML 内的数据，必须重新打包。ZIP 只包含脚本明确生成的文件，目录中的其他个人文件不会被顺带打包。
 

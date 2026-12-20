@@ -58,11 +58,16 @@ constexpr int ring_width = 2 * ring_radius + 1;
 
 // Reserve a stable width even when the number changes from 99 to 100.
 inline int battery_extra() {
-    int delta = display_preferences::enabled(display_preferences::percentage) ?
-        system_font::measure("100%", status_clock::pixels) + 6 : 0;
+    // The original 78 px slot includes a 47 px icon and 31 px of right inset.
+    // Leave room for the charging mark without shifting the percentage.
+    constexpr int inset_adjustment = status_clock::left - (78 - 47);
+    constexpr int charging_space = 17;
+    const int delta = display_preferences::enabled(display_preferences::percentage) ?
+        system_font::measure("100%", status_clock::pixels) + 6 + charging_space + inset_adjustment : 0;
     switch (display_preferences::style()) {
         case display_preferences::BatteryStyle::Vertical: return delta - 27;
         case display_preferences::BatteryStyle::Ring: return delta + ring_width - 47;
+        case display_preferences::BatteryStyle::Hidden: return delta - 47;
         default: return delta;
     }
 }
@@ -177,6 +182,8 @@ inline void draw_battery() {
     auto& display = M5.Display;
     display.fillRect(x, 22, display.width() - x, 36, TFT_WHITE);
     switch (display_preferences::style()) {
+    case display_preferences::BatteryStyle::Hidden:
+        break;
     case display_preferences::BatteryStyle::Vertical: {
         display.drawRect(x, 26, 20, 30, TFT_BLACK);
         display.fillRect(x+6, 22, 8, 3, TFT_BLACK);
@@ -209,11 +216,12 @@ inline void draw_battery() {
     }
     if (battery_status::charging()) {
         battery_status::draw_charging_mark(end+5, 30);
-        end += 17;
     }
     if (display_preferences::enabled(display_preferences::percentage)) {
         const auto label = level < 0 ? std::string("--%") : std::to_string(level) + "%";
-        system_font::draw_on_background(display, label, end+6,
+        const int label_x = display.width() - status_clock::left -
+                            system_font::measure(label, status_clock::pixels);
+        system_font::draw_on_background(display, label, label_x,
             system_font::centered_y(label, status_clock::center_y, status_clock::pixels),
             status_clock::pixels, TFT_BLACK, TFT_WHITE);
     }

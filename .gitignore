@@ -34,9 +34,6 @@ build/
 
 # ESP-IDF specific build outputs
 *.bin
-!firmware-release/MyPaperS31/firmware/*.bin
-/firmware-release/*.zip
-!/firmware-release/MyPaperS31-offline.zip
 !main/spiffs/fonts/reader.bin
 !sdcard/.reader/calendar/calendar.bin
 *.elf
@@ -95,3 +92,5 @@ Desktop.ini
 *.workspace # General workspace files, can be from various tools
 *.suo       # Visual Studio Solution User Options
 *.sln.docstates # Visual Studio
+
+/firmware-release/

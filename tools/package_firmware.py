@@ -106,7 +106,11 @@ def make_package(system_build: Path, emulator_build: Path, output: Path, archive
     emulator = check_image(paths['emulator'], 'MyPaperEmulatorS31')
     check_image(paths['bootloader'], None)
     now = datetime.now(timezone(timedelta(hours=8)))
-    version = now.strftime('%Y.%m.%d') + '-' + app['version']
+    version = (ROOT/'version.txt').read_text(encoding='ascii').strip()
+    if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-(?:alpha|beta|rc)\.[1-9][0-9]*)?', version):
+        raise ValueError('Invalid version.txt, expected 1.0.0 or 1.0.0-beta.1')
+    if app['version'].split('+')[0] != version or emulator['version'] != app['version']:
+        raise ValueError('Rebuild both firmware images at the same version and revision')
     manifest = dict(schema=1, board='MyPaperS31', chip='ESP32-S31', chipId=32, flashBytes=0x1000000,
                     version=version, packagedAt=now.isoformat(timespec='seconds'),
                     system=app, emulator=emulator, files=[])
@@ -125,14 +129,15 @@ def make_package(system_build: Path, emulator_build: Path, output: Path, archive
     html = (WEB/'index.template.html').read_text(encoding='utf-8')
     replacements = {'STYLES':(WEB/'styles.css').read_text(encoding='utf-8'), 'PACKAGE':json.dumps(payload, ensure_ascii=False, separators=(',', ':')),
                     'VENDOR':browser_library(), 'MD5':(WEB/'vendor/js-md5-0.8.3.js').read_text(encoding='utf-8'),
+                    'TRANSLATIONS':(WEB/'translations.js').read_text(encoding='utf-8'),
                     'CORE':(WEB/'core.js').read_text(encoding='utf-8'), 'APP':(WEB/'app.js').read_text(encoding='utf-8')}
     for key, value in replacements.items():
         marker = f'/*__{key}__*/'
         if html.count(marker) != 1: raise ValueError('Missing or duplicate template marker: '+key)
         html = html.replace(marker, re.sub(r'</script', r'<\/script', value, flags=re.I))
-    output_files['刷机工具.html'] = html.encode('utf-8')
+    output_files['Firmware Flasher - 刷机工具.html'] = html.encode('utf-8')
     instructions = (WEB/'USER_GUIDE.md').read_text(encoding='utf-8').replace('{{VERSION}}', version)
-    output_files['使用说明.md'] = instructions.encode('utf-8')
+    output_files['User Guide - 使用说明.md'] = instructions.encode('utf-8')
     for name in ('esptool-js-LICENSE.txt', 'js-md5-LICENSE.txt', 'pako-LICENSE.txt', 'pako-zlib-LICENSE.txt', 'atob-lite-LICENSE.txt', 'THIRD_PARTY.md'):
         output_files['licenses/'+name] = (WEB/'vendor'/name).read_bytes()
     checksums = ''.join(f'{hashlib.sha256(raw).hexdigest()}  {name}\n' for name,raw in output_files.items())
@@ -148,7 +153,7 @@ def make_package(system_build: Path, emulator_build: Path, output: Path, archive
             for name, raw in output_files.items(): zipped.writestr('MyPaperS31/'+name, raw)
     print(json.dumps(dict(output=str(output), archive=str(archive) if archive else None,
                          version=version, files=len(output_files), firmware_bytes=sum(map(len,data.values())),
-                         html_bytes=len(output_files['刷机工具.html'])), ensure_ascii=False))
+                         html_bytes=len(output_files['Firmware Flasher - 刷机工具.html'])), ensure_ascii=False))
     return manifest
 
 def main():

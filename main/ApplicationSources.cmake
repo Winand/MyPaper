@@ -124,6 +124,7 @@ set(srcs
 if(CONFIG_IDF_TARGET_ESP32S31)
     list(APPEND srcs
         "clock/Alarm.cpp"
+        "activities/BatteryTestActivity.cpp"
         "activities/CalendarActivity.cpp"
         "activities/XhsReaderActivity.cpp"
         "xhs/XhsReader.cpp")

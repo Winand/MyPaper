@@ -2,11 +2,13 @@
 
 简体中文 · [English](README_EN.md) · [P4 设备说明](README_P4.md)
 
-[下载 S31 离线刷机包](https://github.com/mzhBIT/MyPaperS31/raw/refs/heads/master/firmware-release/MyPaperS31-offline.zip) · [主系统 BIN](firmware-release/MyPaperS31/firmware/MyPaperS31.bin) · [SHA-256 校验清单](firmware-release/MyPaperS31/SHA256SUMS.txt)
+[下载 S31 离线刷机包](https://github.com/mzhBIT/MyPaperS31/releases/latest/download/MyPaperS31-offline.zip) · [主系统 BIN](https://github.com/mzhBIT/MyPaperS31/releases/latest/download/MyPaperS31.bin) · [SHA-256 校验清单](https://github.com/mzhBIT/MyPaperS31/releases/latest/download/SHA256SUMS.txt)
 
-首次安装建议下载完整离线包，解压后用桌面版 Chrome 或 Edge 打开「刷机工具.html」。已有相同双固件分区表的设备可选择「更新主系统」，保留模拟器。烧录前请备份重要数据。
+旧版 2026.12.19 · [MyPaperS31-offline.zip](https://github.com/mzhBIT/MyPaperS31/raw/811d56bd3caea4a63b5a43d8ae5bc02fca94b526/firmware-release/MyPaperS31-offline.zip) · [MyPaperS31-sdcard.zip](https://github.com/mzhBIT/MyPaperS31/raw/811d56bd3caea4a63b5a43d8ae5bc02fca94b526/firmware-release/MyPaperS31-sdcard.zip)
 
-[下载 SD 卡首刷预置包](https://github.com/mzhBIT/MyPaperS31/raw/refs/heads/master/firmware-release/MyPaperS31-sdcard.zip) · [查看预置文件](sdcard/)
+首次安装建议下载完整离线包，解压后用桌面版 Chrome 或 Edge 打开「Firmware Flasher - 刷机工具.html」。已有相同双固件分区表的设备可选择「更新主系统」，保留模拟器。烧录前请备份重要数据。
+
+[下载 SD 卡首刷预置包](https://github.com/mzhBIT/MyPaperS31/releases/latest/download/MyPaperS31-sdcard.zip) · [查看预置文件](sdcard/)
 
 首次使用时，将预置包直接解压到 SD 卡根目录，确保隐藏目录 `.reader` 和 `fonts` 位于同一级。包内含拼音词库、简繁转换数据、扩展日历、字体及蓝牙模块固件。已有数据的卡请先备份，按需合并。卡内的 `BH1098-dongle-ota.bin` 仅供蓝牙模块使用，请勿作为 S31 主固件烧录。
 
@@ -133,7 +135,7 @@ S31 在正常开机检测到 GC2145 后，于主页显示摄像头低频预览�
 
 ## 构建与烧录
 
-已有编译固件位于 [`firmware-release/MyPaperS31/`](firmware-release/MyPaperS31/)。下载并解压完整发布包后，用电脑 Chrome / Edge 打开目录中的 `刷机工具.html`，即可离线烧录，无需安装 ESP-IDF。提供首次安装、更新主系统和仅更新模拟器三种方式；操作及重新打包方法见 [固件发布说明](docs/FIRMWARE_RELEASE.md)。
+已有编译固件位于 [GitHub Releases](https://github.com/mzhBIT/MyPaperS31/releases)。下载并解压完整发布包后，用电脑 Chrome / Edge 打开目录中的 `Firmware Flasher - 刷机工具.html`，即可离线烧录，无需安装 ESP-IDF。提供首次安装、更新主系统和仅更新模拟器三种方式；操作及重新打包方法见 [固件发布说明](docs/FIRMWARE_RELEASE.md)。
 
 ### 主系统
 

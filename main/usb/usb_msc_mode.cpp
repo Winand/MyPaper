@@ -73,9 +73,7 @@ const char *state_text(UiState state)
 
 void set_state(UiState state)
 {
-    if (state != UiState::Connected) {
-        s_exit_confirmation.store(false, std::memory_order_release);
-    }
+    s_exit_confirmation.store(false, std::memory_order_release);
     s_state.store(state, std::memory_order_release);
     s_dirty.store(true, std::memory_order_release);
 }
@@ -130,18 +128,19 @@ void draw_page()
     M5.Display.setTextColor(TFT_BLACK, TFT_WHITE);
     s_status_bar.draw(ui_locale::text(ui_locale::TextId::UsbTransfer));
 
-    system_font::draw_center(M5.Display, state_text(s_state.load(std::memory_order_acquire)),
+    const auto state = s_state.load(std::memory_order_acquire);
+    system_font::draw_center(M5.Display, state_text(state),
                              w / 2, 170, TFT_BLACK);
     char device_label[64] = {};
     std::snprintf(device_label, sizeof(device_label), ui_locale::text(ui_locale::TextId::DeviceSdCard),
                   MYPAPER_USB_MANUFACTURER);
     system_font::draw_center(M5.Display, device_label, w / 2, 240, TFT_BLACK);
-    if (s_exit_confirmation.load(std::memory_order_acquire)) {
+    if (state == UiState::Connected && s_exit_confirmation.load(std::memory_order_acquire)) {
         system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::UsbNotSafelyEjected),
                                  w / 2, 350, TFT_BLACK);
         system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::UsbForceRestartHint), w / 2,
                                  350 + line_h + 8, TFT_BLACK);
-    } else {
+    } else if (state == UiState::Connected) {
         system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::UsbEjectOnComputer), w / 2,
                                  350, TFT_BLACK);
         system_font::draw_center(M5.Display, ui_locale::text(ui_locale::TextId::UsbBeforeLeaving), w / 2,
@@ -277,7 +276,13 @@ extern "C" esp_err_t usb_msc_mode_run(void)
             }
             if (exit_requested) {
                 const UiState state = s_state.load(std::memory_order_acquire);
-                if (state == UiState::Connected &&
+                // USB configuration can outlive the mounted volume. Recheck
+                // ownership before asking the user, even if the UI missed an event.
+                tinyusb_msc_mount_point_t owner = TINYUSB_MSC_STORAGE_MOUNT_USB;
+                const bool returned = state == UiState::Connected && s_storage &&
+                    tinyusb_msc_get_storage_mount_point(s_storage, &owner) == ESP_OK &&
+                    owner == TINYUSB_MSC_STORAGE_MOUNT_APP;
+                if (state == UiState::Connected && !returned &&
                     !s_exit_confirmation.load(std::memory_order_acquire)) {
                     s_exit_confirmation.store(true, std::memory_order_release);
                     draw_page();
@@ -288,6 +293,11 @@ extern "C" esp_err_t usb_msc_mode_run(void)
                 if (flush_ret != ESP_OK) {
                     ESP_LOGE(TAG, "Final SD write cache flush failed: %s",
                              esp_err_to_name(flush_ret));
+                    std::snprintf(s_error, sizeof(s_error), "%s: %s",
+                                  ui_locale::text(ui_locale::TextId::UsbStorageError),
+                                  esp_err_to_name(flush_ret));
+                    set_state(UiState::Error);
+                    continue;
                 }
                 usb_transfer_boot_set(false);
 #if CONFIG_IDF_TARGET_ESP32S31

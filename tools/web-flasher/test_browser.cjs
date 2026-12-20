@@ -6,7 +6,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '../..');
-const htmlPath = path.join(root, 'firmware-release/MyPaperS31/刷机工具.html');
+const htmlPath = path.join(root, 'firmware-release/MyPaperS31/Firmware Flasher - 刷机工具.html');
 const table = fs.readFileSync(path.join(root, 'firmware-release/MyPaperS31/firmware/partition-table.bin')).toString('base64');
 const shots = path.join(root, 'tmp/flasher-tests/screenshots'); fs.mkdirSync(shots, { recursive: true });
 const executablePath = process.env.CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
@@ -14,19 +14,24 @@ async function main() {
   const browser = await chromium.launch({ headless: true, executablePath });
   const failures = [], network = [];
   async function open(config = {}, mocked = true, file = htmlPath) {
-    const page = await browser.newPage({ viewport: { width: 1280, height: 1120 } });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 1120 }, locale: config.locale || 'zh-CN' });
     page.on('pageerror', error => failures.push(error.message));
     page.on('request', request => { if (/^https?:/.test(request.url())) network.push(request.url()); });
     if (mocked) await page.addInitScript(({ config, table }) => {
-      globalThis.__serialTest = { writes: [], resets: 0, reads: 0, requests: 0 };
+      globalThis.__serialTest = { writes: [], signals: [], reads: 0, requests: 0 };
       const state = globalThis.__serialTest;
       const bytes = Uint8Array.from(atob(table), ch => ch.charCodeAt(0));
-      const fakePort = { getInfo() { return { usbVendorId: 0x303a, usbProductId: 0x1001 }; } };
+      const fakePort = {
+        async setSignals({ dataTerminalReady, requestToSend }) {
+          state.signals.push([dataTerminalReady, requestToSend]);
+          if (config.resetFailure) throw new Error('USB disconnected during reset');
+        },
+        getInfo() { return { usbVendorId: 0x303a, usbProductId: 0x1001 }; } };
       Object.defineProperty(navigator, 'serial', { configurable: true, value: {
         async requestPort() { state.requests++; return fakePort; }
       } });
       Object.defineProperty(globalThis, 'MyPaperEspTool', { configurable: true, set(value) {
-        class MockTransport { async disconnect() { state.disconnected = true; } }
+        class MockTransport extends value.Transport { async disconnect() { state.disconnected = true; } }
         class MockLoader {
           constructor(options) {
             this.baudrate = options.baudrate; this.romBaudrate = options.romBaudrate;
@@ -40,6 +45,10 @@ async function main() {
           async detectFlashSize() { return config.flashSize || '16MB'; }
           async readFlash() { state.reads++; return config.blankTable ? new Uint8Array(4096).fill(255) : bytes; }
           async writeFlash(options) {
+            if (config.pauseWrite) {
+              options.reportProgress(0, 1, 2);
+              await new Promise(resolve => { globalThis.resumeWrite = resolve; });
+            }
             state.writes.push({ addresses: options.fileArray.map(x => x.address), eraseAll: options.eraseAll });
             for (let i = 0; i < options.fileArray.length; ++i) {
               const file = options.fileArray[i];
@@ -49,14 +58,13 @@ async function main() {
               options.reportProgress(i, file.data.length, file.data.length);
             }
           }
-          async after() { state.resets++; if (config.resetFailure) throw new Error('USB disconnected during reset'); }
         }
         Object.defineProperty(globalThis, 'MyPaperEspTool', { configurable: true, writable: true,
           value: { ...value, ESPLoader: MockLoader, Transport: MockTransport } });
       } });
     }, { config, table });
     await page.goto(pathToFileURL(file).href);
-    await page.locator('#status').filter({ hasText: /固件包校验(通过|失败)/ }).waitFor();
+    await page.locator('#status').filter({ hasText: /固件包校验(通过|失败)|韌體包驗證通過|Firmware verified|Прошивка проверена/ }).waitFor();
     return page;
   }
   async function connect(page) { await page.locator('#connect').click(); await page.locator('#status').filter({ hasText: /设备已连接|连接未完成/ }).waitFor(); }
@@ -74,7 +82,7 @@ async function main() {
     await page.locator('#status').filter({ hasText: '烧录成功' }).waitFor();
     let state = await page.evaluate(() => __serialTest);
     assert.deepEqual(state.writes[0], { addresses: [0x10000], eraseAll: false });
-    assert.equal(state.reads, 2); assert.equal(state.resets, 1); await page.close();
+    assert.equal(state.reads, 2); assert.deepEqual(state.signals, [[false, true], [false, false]]); await page.close();
 
     page = await open(); await connect(page); await page.locator('input[value="emulator"]').check(); await page.locator('#flash').click();
     await page.locator('#status').filter({ hasText: '烧录成功' }).waitFor();
@@ -96,10 +104,49 @@ async function main() {
     for (const config of [{ writeFailure: true }, { verifyFailure: true }]) {
       page = await open(config); await connect(page); await page.locator('#flash').click();
       await page.locator('#status').filter({ hasText: '烧录未完成' }).waitFor();
-      assert.equal((await page.evaluate(() => __serialTest)).resets, 0); await page.close();
+      assert.equal((await page.evaluate(() => __serialTest)).signals.length, 0); await page.close();
     }
     page = await open({ resetFailure: true }); await connect(page); await page.locator('#flash').click();
     await page.locator('#status').filter({ hasText: '烧录成功 · 请手动重启' }).waitFor(); await page.close();
+
+    for (const [locale, expected] of [['zh-HK', 'zh-TW'], ['fr-FR', 'en'], ['ru-RU', 'ru']]) {
+      page = await open({ locale });
+      assert.equal(await page.locator('#language').inputValue(), expected);
+      await page.close();
+    }
+    page = await open({ pauseWrite: true });
+    await connect(page);
+    const choose = lang => page.locator('#language').selectOption(lang);
+    for (const [lang, label] of [['zh-TW', '裝置已連接'], ['en', 'Connected'], ['ru', 'Подключено']]) {
+      await choose(lang);
+      assert.equal(await page.locator('#status').textContent(), label);
+      await page.setViewportSize({ width: 390, height: 844 });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, lang);
+      if (lang !== 'zh-TW') {
+        const visible = await page.evaluate(() => document.body.innerText.replace(document.querySelector('#language').innerText, ''));
+        assert.doesNotMatch(visible, /[一-龥]/);
+      }
+    }
+    await page.locator('input[value="install"]').check();
+    await page.locator('#include-emulator').uncheck();
+    let confirmation;
+    page.once('dialog', dialog => { confirmation = dialog.message(); return dialog.dismiss(); });
+    await page.locator('#flash').click();
+    assert.match(confirmation, /Записать загрузчик/);
+    assert.doesNotMatch(confirmation, /эмулятор|[一-龥]/);
+    await page.locator('input[value="update"]').check();
+    await page.locator('#flash').click();
+    await page.waitForFunction(() => !!globalThis.resumeWrite);
+    await choose('en');
+    assert.equal(await page.locator('#percent').textContent(), '50%');
+    assert.match(await page.locator('#detail').textContent(), /Main system/);
+    assert.equal(await page.locator('#flash').isDisabled(), true);
+    await page.evaluate(() => globalThis.resumeWrite());
+    await page.locator('#status').filter({ hasText: 'Flash successful' }).waitFor();
+    assert.equal(await page.evaluate(() => __serialTest.requests), 1);
+    await page.reload();
+    await page.locator('#status').filter({ hasText: 'Firmware verified' }).waitFor();
+    await page.close();
 
     const html = fs.readFileSync(htmlPath, 'utf8');
     const match = html.match(/(<script id="firmware-package" type="application\/json">)([\s\S]*?)(<\/script>)/);
