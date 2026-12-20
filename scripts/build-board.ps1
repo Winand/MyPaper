@@ -79,6 +79,12 @@ if ($Board -eq 'MyPaperS31' -and $Action -in @('build', 'reconfigure') -and
     # NT26 owns GPIO58/59. Migrate older S31 configurations that still route
     # the console UART0 onto the modem pins; USB Serial/JTAG is independent.
     $consoleConfig = [System.IO.File]::ReadAllText($configPath)
+    # Migrate only IDF's old bring-up default, keeping explicit menuconfig overrides.
+    $oldStubDefault = '(?m)^# default:\r?\nCONFIG_ESPTOOLPY_NO_STUB=y\r?$'
+    if ($consoleConfig -match $oldStubDefault) {
+        $consoleConfig = $consoleConfig -replace $oldStubDefault, '# CONFIG_ESPTOOLPY_NO_STUB is not set'
+        [System.IO.File]::WriteAllText($configPath, $consoleConfig, (New-Object System.Text.UTF8Encoding($false)))
+    }
     if ($consoleConfig -match '(?m)^CONFIG_ESP_CONSOLE_UART(?:_DEFAULT|_CUSTOM)?=y\r?$') {
         $consoleConfig = $consoleConfig -replace '(?m)^(?:# )?CONFIG_(?:ESP_CONSOLE_|CONSOLE_)[^\r\n]*\r?\n', ''
         $consoleConfig += "`nCONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`nCONFIG_ESP_CONSOLE_SECONDARY_NONE=y`n"
@@ -111,8 +117,13 @@ try {
         }
         $resetArgs = $manifest.extra_esptool_args
         $writeOptions = @($manifest.write_flash_args)
+        $writeCommand = 'write_flash'
+        if ($Board -eq 'MyPaperS31') {
+            $writeCommand = 'write-flash'
+            $writeOptions += '--compress'
+        }
         & python -m esptool --chip $target --port $Port --baud $Baud `
-            --before $resetArgs.before --after $resetArgs.after write_flash @writeOptions @flashArgs
+            --before $resetArgs.before --after $resetArgs.after $writeCommand @writeOptions @flashArgs
         if ($LASTEXITCODE -ne 0) { throw "Flash failed (exit $LASTEXITCODE)." }
         return
     }

@@ -2,6 +2,8 @@
 # Optional modules are detected on demand; disable either on fixed variants.
 CONFIG_MYPAPER_S31_CAMERA=y
 CONFIG_MYPAPER_S31_CELLULAR=y
+# Enable compressed stub flashing even on IDF bring-up targets.
+CONFIG_ESPTOOLPY_NO_STUB=n
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
