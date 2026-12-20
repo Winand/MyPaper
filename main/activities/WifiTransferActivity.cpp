@@ -343,7 +343,7 @@ static const char *upload_dir_for_name(const std::string &name)
     if (has_ext_ci(name, ".txt") || has_ext_ci(name, ".md") ||
         has_ext_ci(name, ".markdown") || has_ext_ci(name, ".epub") ||
         has_ext_ci(name, ".mobi") || has_ext_ci(name, ".prc") || has_ext_ci(name, ".azw") ||
-        has_ext_ci(name, ".azw3") || has_ext_ci(name, ".fb2") || has_ext_ci(name, ".docx") ||
+        has_ext_ci(name, ".azw3") || has_ext_ci(name, ".fb2") || has_ext_ci(name, ".fbz") || has_ext_ci(name, ".docx") ||
         has_ext_ci(name, ".zip") || has_ext_ci(name, ".cbz")) {
         return "/sdcard/books";
     }

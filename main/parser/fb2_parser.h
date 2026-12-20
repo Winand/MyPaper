@@ -30,8 +30,13 @@ public:
     std::string title;
     std::string author;
 
+    // Opens a plain .fb2 file, or a ZIP container (.fb2.zip / .fbz / .zip)
+    // holding one. For a ZIP the first .fb2 entry is extracted into an LRU
+    // cache under app_paths::fb2_cache_dir() and parsed from there.
     bool open(const char *path);
     void close();
+    // True when `path` is a ZIP archive with at least one .fb2 entry.
+    static bool archive_contains_fb2(const char *path);
 
     int section_count() const { return static_cast<int>(_spine_indices.size()); }
     const Fb2SectionItem &section_item(int index) const {
@@ -67,6 +72,7 @@ private:
     metadata_memory::Map<metadata_memory::String> _anchor_hrefs;
     metadata_memory::Map<metadata_memory::String> _binary_hrefs;
 
+    bool open_file(const char *path);
     bool read_range(uint64_t start, uint64_t end, std::string *out) const;
     bool decode_resource(const std::string &href, std::vector<uint8_t> *out,
                          size_t max_bytes, bool allow_prefix) const;

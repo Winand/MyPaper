@@ -73,7 +73,7 @@ void open_book(const std::string &path,const std::string &ext) {
     if(ext=="mobi" || ext=="azw3" || ext=="azw") launch_mobi_reader(path.c_str());
     else if(ext=="txt") launch_reader(path.c_str());
     else if(ext=="md") launch_markdown_reader(path.c_str());
-    else if(ext=="fb2") launch_fb2_reader(path.c_str());
+    else if(ext=="fb2" || ext=="fbz") launch_fb2_reader(path.c_str());
     else launch_epub_reader(path.c_str());
 }
 std::string size_label(uint64_t bytes) {

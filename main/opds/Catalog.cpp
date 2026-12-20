@@ -92,12 +92,14 @@ static std::string extension(std::string type, const std::string &url) {
     if(type=="application/epub+zip") return "epub";
     if(type=="application/x-mobipocket-ebook") return "mobi";
     if(type=="application/x-fictionbook+xml" || type=="application/fb2+xml") return "fb2";
+    if(type=="application/fb2+zip" || type=="application/x-zip-compressed-fb2") return "fbz";
     if(type=="text/plain") return "txt";
     if(type=="text/markdown") return "md";
     if(type=="application/vnd.openxmlformats-officedocument.wordprocessingml.document") return "docx";
     auto path=lower(url.substr(0,url.find('?')));
+    if(path.size()>=8 && path.compare(path.size()-8,8,".fb2.zip")==0) return "fbz";
     auto ext=path.substr(path.find_last_of("./")+1);
-    for(auto v:{"epub","mobi","azw3","azw","fb2","txt","md","docx","cbz"})
+    for(auto v:{"epub","mobi","azw3","azw","fb2","fbz","txt","md","docx","cbz"})
         if(ext==v) return ext;
     return {};
 }

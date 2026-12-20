@@ -33,11 +33,25 @@ const char *recent_book_base_name(const char *path)
     return slash ? slash + 1 : path;
 }
 
+static bool recent_book_is_fb2_zip(const char *path)
+{
+    static const char suffix[] = ".fb2.zip";
+    const size_t length = path ? strlen(path) : 0;
+    return length >= sizeof(suffix) - 1 &&
+           strcasecmp(path + length - (sizeof(suffix) - 1), suffix) == 0;
+}
+
 static std::string recent_book_file_stem(const char *path)
 {
     std::string name = recent_book_base_name(path);
+    const bool fb2_zip = recent_book_is_fb2_zip(path);
     size_t dot = name.find_last_of('.');
     if (dot != std::string::npos && dot > 0) name.erase(dot);
+    // "Book.fb2.zip" -> "Book": drop the inner .fb2 as well.
+    if (fb2_zip) {
+        dot = name.find_last_of('.');
+        if (dot != std::string::npos && dot > 0) name.erase(dot);
+    }
     return name;
 }
 
@@ -414,7 +428,8 @@ static void normalize_book(RecentBook *book)
         if (dot && strcasecmp(dot, ".epub") == 0) book->type = "epub";
         else if (dot && (strcasecmp(dot, ".mobi") == 0 || strcasecmp(dot, ".prc") == 0 ||
                          strcasecmp(dot, ".azw") == 0 || strcasecmp(dot, ".azw3") == 0)) book->type = "mobi";
-        else if (dot && strcasecmp(dot, ".fb2") == 0) book->type = "fb2";
+        else if (dot && (strcasecmp(dot, ".fb2") == 0 || strcasecmp(dot, ".fbz") == 0 ||
+                         recent_book_is_fb2_zip(book->path.c_str()))) book->type = "fb2";
         else if (dot && strcasecmp(dot, ".docx") == 0) book->type = "docx";
         else if (dot && (strcasecmp(dot, ".zip") == 0 || strcasecmp(dot, ".cbz") == 0)) book->type = "comic";
         else if (dot && (strcasecmp(dot, ".md") == 0 || strcasecmp(dot, ".markdown") == 0)) book->type = "markdown";

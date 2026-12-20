@@ -5,10 +5,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <dirent.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <sys/stat.h>
+#include <utime.h>
+
+#include "parser/epub_zip.h"
+#include "storage/app_paths.h"
 
 namespace {
 
@@ -158,7 +164,246 @@ int base64_value(unsigned char c)
 
 } // namespace
 
+namespace {
+
+// .fb2 files extracted from ZIP containers live in fb2_cache_dir() as an LRU
+// cache (least recently opened is evicted first, by file mtime). The limit is
+// twice MAX_FB2_BYTES, so the largest supported book always fits and the
+// previous book usually stays cached too.
+constexpr uint64_t ZIP_CACHE_LIMIT_BYTES = 2 * MAX_FB2_BYTES;
+constexpr const char *ZIP_CACHE_PREFIX = "zip-";
+constexpr const char *ZIP_CACHE_SUFFIX = ".fb2";
+constexpr const char *ZIP_PART_SUFFIX = ".part";
+
+bool has_suffix(const std::string &value, const char *suffix)
+{
+    const size_t length = std::strlen(suffix);
+    return value.size() >= length && value.compare(value.size() - length, length, suffix) == 0;
+}
+
+bool has_zip_magic(const char *path)
+{
+    FILE *file = std::fopen(path, "rb");
+    if (!file) return false;
+    unsigned char magic[4] = {};
+    const bool read = std::fread(magic, 1, sizeof(magic), file) == sizeof(magic);
+    std::fclose(file);
+    return read && magic[0] == 'P' && magic[1] == 'K' && magic[2] == 3 && magic[3] == 4;
+}
+
+bool hidden_zip_entry(const std::string &name)
+{
+    for (size_t pos = 0; pos < name.size();) {
+        const size_t end = name.find('/', pos);
+        const std::string part = name.substr(pos, end == std::string::npos ? end : end - pos);
+        if (part.empty() || part[0] == '.' || part == "__MACOSX") return true;
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    return false;
+}
+
+// The "first" .fb2 entry: the lexicographically smallest visible one, so the
+// choice is stable even for multi-book archives.
+bool first_fb2_entry(const EpubZip &zip, std::string *out)
+{
+    bool found = false;
+    for (const auto &name : zip.entry_names()) {
+        if (hidden_zip_entry(name) || !has_suffix(lower_ascii(name), ".fb2")) continue;
+        if (!found || name < *out) *out = name;
+        found = true;
+    }
+    return found;
+}
+
+uint64_t fnv1a64(const std::string &value)
+{
+    uint64_t hash = 1469598103934665603ULL;
+    for (unsigned char c : value) {
+        hash ^= c;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+struct CacheFile {
+    std::string path;
+    uint64_t size = 0;
+    time_t mtime = 0;
+};
+
+// Lists complete cache entries. Leftovers of interrupted extractions (.part)
+// are deleted on the way.
+std::vector<CacheFile> list_zip_cache(const std::string &dir)
+{
+    std::vector<CacheFile> files;
+    std::vector<std::string> stale;
+    DIR *handle = opendir(dir.c_str());
+    if (!handle) return files;
+    while (const dirent *entry = readdir(handle)) {
+        const std::string name = entry->d_name;
+        if (name.rfind(ZIP_CACHE_PREFIX, 0) != 0) continue;
+        const bool part = has_suffix(name, ZIP_PART_SUFFIX);
+        if (!part && !has_suffix(name, ZIP_CACHE_SUFFIX)) continue;
+        CacheFile file;
+        file.path = dir + "/" + name;
+        struct stat info = {};
+        if (stat(file.path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) continue;
+        if (part) {
+            stale.push_back(file.path);
+            continue;
+        }
+        file.size = static_cast<uint64_t>(info.st_size);
+        file.mtime = info.st_mtime;
+        files.push_back(std::move(file));
+    }
+    closedir(handle);
+    for (const auto &path : stale) std::remove(path.c_str());
+    return files;
+}
+
+// Makes room for `incoming` bytes by deleting the least recently used files
+// until the cache fits ZIP_CACHE_LIMIT_BYTES (or everything when purge_all).
+void evict_zip_cache(const std::string &dir, uint64_t incoming, bool purge_all)
+{
+    auto files = list_zip_cache(dir);
+    uint64_t total = incoming;
+    for (const auto &file : files) total += file.size;
+    std::sort(files.begin(), files.end(), [](const CacheFile &a, const CacheFile &b) {
+        return a.mtime != b.mtime ? a.mtime < b.mtime : a.path < b.path;
+    });
+    for (const auto &file : files) {
+        if (!purge_all && total <= ZIP_CACHE_LIMIT_BYTES) break;
+        if (std::remove(file.path.c_str()) != 0) continue;
+        total -= file.size;
+        ESP_LOGI(TAG, "evicted cached FB2 %s (%llu bytes)", file.path.c_str(),
+                 static_cast<unsigned long long>(file.size));
+    }
+}
+
+struct ZipCloser {
+    EpubZip &zip;
+    ~ZipCloser() { zip.close(); }
+};
+
+// Maps `path` to a file Fb2Book can parse directly. Plain files are returned
+// unchanged; ZIP containers are extracted (or found) in the LRU cache.
+bool resolve_fb2_source(const char *path, std::string *resolved, std::string *error)
+{
+    *resolved = path;
+    if (!has_zip_magic(path)) return true;
+
+    struct stat source = {};
+    if (stat(path, &source) != 0 || source.st_size <= 0) {
+        *error = "Could not open FB2 ZIP";
+        return false;
+    }
+    // Source size and mtime are part of the name, so a replaced archive never
+    // hits a stale entry; the old one just ages out of the LRU.
+    const std::string dir = app_paths::fb2_cache_dir();
+    char name[64];
+    std::snprintf(name, sizeof(name), "%s%016llx-%08x-%08x%s", ZIP_CACHE_PREFIX,
+                  static_cast<unsigned long long>(fnv1a64(path)),
+                  static_cast<unsigned>(source.st_size), static_cast<unsigned>(source.st_mtime),
+                  ZIP_CACHE_SUFFIX);
+    const std::string target = dir + "/" + name;
+
+    struct stat cached = {};
+    if (stat(target.c_str(), &cached) == 0 && S_ISREG(cached.st_mode) && cached.st_size > 0) {
+        utime(target.c_str(), nullptr);  // mark as most recently used
+        *resolved = target;
+        ESP_LOGI(TAG, "FB2 ZIP cache hit: %s", target.c_str());
+        return true;
+    }
+
+    EpubZip zip;
+    if (!zip.open(path)) {
+        *error = "Could not open FB2 ZIP (ZIP64 is unsupported)";
+        return false;
+    }
+    ZipCloser closer{zip};
+    std::string entry_name;
+    if (!first_fb2_entry(zip, &entry_name)) {
+        *error = "ZIP archive contains no .fb2 file";
+        return false;
+    }
+    EpubZip::Entry entry;
+    if (!zip.entry_info(entry_name, &entry)) {
+        *error = "Could not read FB2 ZIP entry";
+        return false;
+    }
+    if (entry.flags & 1) {
+        *error = "Encrypted FB2 ZIP is not supported";
+        return false;
+    }
+    if (entry.method != 0 && entry.method != 8) {
+        *error = "FB2 ZIP uses an unsupported compression method";
+        return false;
+    }
+    if (!entry.uncompressed_size || entry.uncompressed_size > MAX_FB2_BYTES) {
+        *error = "FB2 inside ZIP is empty or too large";
+        return false;
+    }
+
+    app_paths::ensure_dir(dir.c_str());
+    const std::string part = target + ZIP_PART_SUFFIX;
+    bool ok = false;
+    // Second attempt purges the whole cache, in case the card was simply full.
+    for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
+        evict_zip_cache(dir, entry.uncompressed_size, attempt > 0);
+        std::remove(part.c_str());
+        ok = zip.extract_entry_to_file(entry_name, part, static_cast<uint32_t>(MAX_FB2_BYTES));
+        if (ok) {
+            struct stat done = {};
+            ok = stat(part.c_str(), &done) == 0 &&
+                 static_cast<uint64_t>(done.st_size) == entry.uncompressed_size;
+        }
+        // Rename only complete files, so a cache entry is never partial.
+        if (ok) {
+            std::remove(target.c_str());
+            ok = std::rename(part.c_str(), target.c_str()) == 0;
+        }
+        if (!ok) std::remove(part.c_str());
+    }
+    if (!ok) {
+        *error = "Could not extract FB2 from ZIP (SD card full?)";
+        return false;
+    }
+    ESP_LOGI(TAG, "FB2 ZIP extracted: %s -> %s (%u bytes)", entry_name.c_str(), target.c_str(),
+             static_cast<unsigned>(entry.uncompressed_size));
+    *resolved = target;
+    return true;
+}
+
+} // namespace
+
+bool Fb2Book::archive_contains_fb2(const char *path)
+{
+    if (!path || !path[0] || !has_zip_magic(path)) return false;
+    EpubZip zip;
+    if (!zip.open(path)) return false;
+    ZipCloser closer{zip};
+    std::string name;
+    return first_fb2_entry(zip, &name);
+}
+
 bool Fb2Book::open(const char *path)
+{
+    close();
+    if (!path || !path[0]) return false;
+    std::string resolved, error;
+    if (!resolve_fb2_source(path, &resolved, &error)) {
+        _last_error = error;
+        return false;
+    }
+    if (open_file(resolved.c_str())) return true;
+    // Do not keep an unparsable extraction: it would fail the same way on
+    // every reopen until it aged out of the cache.
+    if (resolved != path) std::remove(resolved.c_str());
+    return false;
+}
+
+bool Fb2Book::open_file(const char *path)
 {
     metadata_memory::Budget budget;
     const int64_t open_started = esp_timer_get_time();

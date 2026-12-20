@@ -28,6 +28,17 @@ std::string lower_extension(const char *path)
     return value;
 }
 
+bool ends_with_ci(const std::string &value, const char *suffix)
+{
+    const size_t length = std::strlen(suffix);
+    if (value.size() < length) return false;
+    for (size_t i = 0; i < length; ++i) {
+        if (std::tolower(static_cast<unsigned char>(value[value.size() - length + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) return false;
+    }
+    return true;
+}
+
 std::string file_stem(const std::string &path)
 {
     size_t slash = path.find_last_of("/\\");
@@ -82,6 +93,10 @@ bool ReflowBook::open(const char *path)
     if (!path || !path[0]) return false;
     _path = path;
     std::string ext = lower_extension(path);
+    // .fb2.zip and .fbz are FB2 containers. A bare .zip is probed for an .fb2
+    // entry first and otherwise treated as a comic archive.
+    const bool fb2_source = ext == ".fb2" || ext == ".fbz" || ends_with_ci(path, ".fb2.zip") ||
+                            (ext == ".zip" && Fb2Book::archive_contains_fb2(path));
     if (ext == ".mobi" || ext == ".prc" || ext == ".azw" || ext == ".azw3") {
         if (!_mobi.open(path)) {
             _last_error = _mobi.last_error();
@@ -107,7 +122,7 @@ bool ReflowBook::open(const char *path)
         }
         return true;
     }
-    if (ext == ".zip" || ext == ".cbz") {
+    if (!fb2_source && (ext == ".zip" || ext == ".cbz")) {
         if (!_comic.open(path)) { _last_error = _comic.last_error(); return false; }
         _format = Format::ComicZip;
         title = file_stem(path);
@@ -137,7 +152,7 @@ bool ReflowBook::open(const char *path)
         }
         return !_sections.empty();
     }
-    if (ext == ".fb2") {
+    if (fb2_source) {
         if (!_fb2.open(path)) {
             _last_error = _fb2.last_error();
             return false;

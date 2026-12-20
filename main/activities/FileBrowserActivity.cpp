@@ -208,7 +208,12 @@ static bool is_mobi_file(const char *n) {
 
 static bool is_fb2_file(const char *n) {
     const char *ext = strrchr(n, '.');
-    return ext && strcasecmp(ext, ".fb2") == 0;
+    if (!ext) return false;
+    if (strcasecmp(ext, ".fb2") == 0 || strcasecmp(ext, ".fbz") == 0) return true;
+    static const char kFb2Zip[] = ".fb2.zip";
+    const size_t len = strlen(n);
+    const size_t suffix = sizeof(kFb2Zip) - 1;
+    return len >= suffix && strcasecmp(n + len - suffix, kFb2Zip) == 0;
 }
 
 static bool is_markdown_file(const char *n) {
@@ -550,15 +555,16 @@ public:
         if (full.size() > 4 && strcasecmp(full.c_str() + full.size() - 4, ".txt") == 0) {
             extern void launch_reader(const char*);
             launch_reader(full.c_str());
+        } else if (is_fb2_file(full.c_str())) {
+            // Before the generic ZIP check: .fb2.zip must not be taken for a comic.
+            extern void launch_fb2_reader(const char*);
+            launch_fb2_reader(full.c_str());
         } else if (is_zip_reflow_file(full.c_str())) {
             extern void launch_epub_reader(const char*);
             launch_epub_reader(full.c_str());
         } else if (is_mobi_file(full.c_str())) {
             extern void launch_mobi_reader(const char*);
             launch_mobi_reader(full.c_str());
-        } else if (is_fb2_file(full.c_str())) {
-            extern void launch_fb2_reader(const char*);
-            launch_fb2_reader(full.c_str());
         } else if (is_markdown_file(full.c_str())) {
             extern void launch_markdown_reader(const char*);
             launch_markdown_reader(full.c_str());
