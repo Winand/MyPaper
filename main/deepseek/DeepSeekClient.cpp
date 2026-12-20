@@ -763,6 +763,43 @@ bool tencent_request_id(std::string_view value)
     return true;
 }
 
+// DashScope native and OpenAI-compatible APIs return different error envelopes.
+// Keep only the short error identifier, never the raw body or message.
+std::string alibaba_error_code(std::string_view json)
+{
+    std::string code;
+    std::string_view nested;
+    if (!json_member_string(json, "code", &code) && app_json::member(json, "error", &nested))
+        json_member_string(nested, "code", &code);
+    if (code.size() > 64 || code.starts_with("sk-") ||
+        code.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") !=
+            std::string::npos) return {};
+    return code;
+}
+
+void read_alibaba_error(esp_http_client_handle_t client, const std::atomic_bool *cancel,
+                        DeepSeekClientResult *result)
+{
+    result->error = "HTTP " + std::to_string(result->http_status);
+    esp_http_client_set_timeout_ms(client, 1500);
+    std::string json;
+    char buffer[512];
+    while (json.size() < 4096 && (!cancel || !*cancel)) {
+        const int n = esp_http_client_read(client, buffer, std::min(sizeof(buffer), 4096 - json.size()));
+        if (n <= 0) break;
+        json.append(buffer, n);
+        if (esp_http_client_is_complete_data_received(client)) break;
+    }
+    if (cancel && *cancel) {
+        result->canceled = true;
+        result->error = "Canceled";
+        return;
+    }
+    const auto code = alibaba_error_code(json);
+    if (!code.empty()) result->error += " " + code;
+    ESP_LOGW(TAG, "Alibaba HTTP %d code=%s", result->http_status, code.empty() ? "-" : code.c_str());
+}
+
 void read_tencent_auth_error(esp_http_client_handle_t client, AiProtocol protocol,
                              const std::atomic_bool *cancel, DeepSeekClientResult *result)
 {
@@ -826,7 +863,8 @@ void read_cloud_reply(esp_http_client_handle_t client, const AiModelConfig &mode
         return;
     }
     if (result->http_status < 200 || result->http_status >= 300) {
-        result->error = "HTTP " + std::to_string(result->http_status);
+        if (model.provider == AiProvider::Alibaba) read_alibaba_error(client, cancel, result);
+        else result->error = "HTTP " + std::to_string(result->http_status);
         return;
     }
     std::string json;
@@ -1118,33 +1156,68 @@ DeepSeekClientResult DeepSeekClient::transcribe(const DeepSeekConfig &config,
         result.error = "Canceled";
         return true;
     };
+    size_t sent = 0;
+    bool write_failed = false;
+#if CONFIG_IDF_TARGET_ESP32S31
+    const auto host = ipv4_https_host(url);
+    ESP_LOGI(TAG, "ASR upload host=%.*s model=%.96s rate=%u samples=%u body=%u",
+             int(host.size()), host.empty() ? "" : host.data(), model->id.c_str(),
+             sample_rate, unsigned(sample_count), unsigned(body_bytes));
+    const int fd = esp_http_client_get_socket(client);
+#endif
     const auto write = [&](const char *data, size_t bytes) {
         while (bytes) {
             if (canceled()) return false;
+#if CONFIG_IDF_TARGET_ESP32S31
+            // TLS 1.2, no Expect: 100-continue. A gateway may reject the request
+            // before the body finishes. Let esp_http_client consume the reply
+            // before more writes cause a reset. Never read raw TLS bytes here.
+            if (fd >= LWIP_SOCKET_OFFSET && fd < LWIP_SELECT_MAXNFDS) {
+                fd_set readable;
+                FD_ZERO(&readable);
+                FD_SET(fd, &readable);
+                timeval poll{};
+                if (::select(fd + 1, &readable, nullptr, nullptr, &poll) > 0) return false;
+            }
+#endif
             const int written = esp_http_client_write(client, data, bytes);
             if (written <= 0) {
                 log_transport_failure(client, ESP_FAIL, trace, "request-body");
-                result.error = "Speech transcription upload failed";
+                write_failed = true;
                 return false;
             }
+            sent += written;
             data += written;
             bytes -= written;
         }
         return true;
     };
-    if (!write(prefix.data(), prefix.size()) || !upload_wav_base64(pcm, sample_count, sample_rate, write) ||
-        !write(suffix.data(), suffix.size()) || canceled()) return result;
+    const bool complete = write(prefix.data(), prefix.size()) &&
+        upload_wav_base64(pcm, sample_count, sample_rate, write) &&
+        write(suffix.data(), suffix.size()) && sent == body_bytes;
+    if (canceled()) return result;
+    if (!complete) {
+        ESP_LOGW(TAG, "ASR upload interrupted: sent=%u/%u reason=%s",
+                 unsigned(sent), unsigned(body_bytes), write_failed ? "write" : "socket-readable");
+        esp_http_client_set_timeout_ms(client, 1500);
+    }
 
     if (esp_http_client_fetch_headers(client) < 0) {
-        log_transport_failure(client, ESP_FAIL, trace, "response-headers");
-        result.error = "Speech transcription response was interrupted";
+        if (!write_failed) log_transport_failure(client, ESP_FAIL, trace, "response-headers");
+        result.error = complete ? "Speech transcription response was interrupted"
+                                : "Speech transcription upload failed";
         return result;
     }
     result.http_status = esp_http_client_get_status_code(client);
-    ESP_LOGI(TAG, "speech transcription status=%d model=%s bytes=%u",
-             result.http_status, model->id.c_str(), unsigned(body_bytes));
-    if (result.http_status < 200 || result.http_status >= 300) {
-        result.error = "HTTP " + std::to_string(result.http_status);
+    ESP_LOGI(TAG, "speech transcription status=%d model=%s sent=%u/%u",
+             result.http_status, model->id.c_str(), unsigned(sent), unsigned(body_bytes));
+    const bool http_error = result.http_status < 200 || result.http_status >= 300;
+    if (!complete && !http_error) {
+        result.error = "Speech transcription upload failed";
+        return result;
+    }
+    if (http_error) {
+        read_alibaba_error(client, cancel, &result);
         return result;
     }
     std::string json;
@@ -1157,6 +1230,7 @@ DeepSeekClientResult DeepSeekClient::transcribe(const DeepSeekConfig &config,
             return result;
         }
         json.append(buffer, count);
+        if (esp_http_client_is_complete_data_received(client)) break;
     }
     if (canceled()) return result;
     if (!esp_http_client_is_complete_data_received(client)) {
@@ -1167,11 +1241,9 @@ DeepSeekClientResult DeepSeekClient::transcribe(const DeepSeekConfig &config,
     std::string_view output;
     if (!app_json::member(json, "output", &output) ||
         !json_member_string(output, "text", &result.content)) {
-        std::string code;
-        if (json_member_string(json, "code", &code) &&
-            !code.empty() && code.size() <= 64 &&
-            code.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") ==
-                std::string::npos) {
+        const auto code = alibaba_error_code(json);
+        if (!code.empty()) {
+            ESP_LOGW(TAG, "ASR HTTP %d code=%s", result.http_status, code.c_str());
             result.error = "Speech transcription failed: " + code;
             return result;
         }
