@@ -4,6 +4,7 @@ namespace app_paths {
 
 const char *data_dir();
 const char *recent_books_file();
+const char *shelf_library_file();
 const char *reader_style_file();
 const char *reader_font_file();
 const char *txt_progress_dir();

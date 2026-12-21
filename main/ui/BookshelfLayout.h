@@ -18,7 +18,28 @@ constexpr int ui_font_pixels(int base, int system_pixels) {
     const int px = base + 2;
     return px < 46 ? (px * system_pixels + 12) / 24 : px;
 }
-constexpr Rect import{551, 94, 97, 54};
+constexpr Rect menu{550,80,100,88};
+constexpr Rect search(bool has_switch) { return {has_switch?264:454,80,90,100}; }
+constexpr int menu_inset=16, menu_icon_center=31, menu_text_start=70;
+constexpr int menu_edge=menu_icon_center-36/2; // widest icon is 36px
+constexpr int menu_row_padding=menu_text_start+menu_edge;
+template<class Measure>
+constexpr Rect dropdown(int &px,Measure widest,int rows) {
+    constexpr int padding=2*menu_inset+menu_row_padding;
+    constexpr int max_width=width-24;
+    int needed=widest(px)+padding;
+    while(needed>max_width && px>21) {
+        px=px*(max_width-padding)/(needed-padding);
+        if(px<21) px=21;
+        needed=widest(px)+padding;
+    }
+    const int w=needed>max_width?max_width:needed;
+    const int x=width-w-36;
+    return {x<12?12:x,168,w,28+84*rows};
+}
+constexpr int move_page_size=6;
+// Destination zero is always the root. The create action sits outside pagination.
+constexpr int move_pages(int groups) { return groups/move_page_size+1; }
 constexpr Rect previous{194, 1032, 64, 60}, next{426, 1032, 64, 60};
 constexpr int capacity(Style s) { return s == Style::List ? 4 : 9; }
 constexpr Rect card(Style s, int slot) {

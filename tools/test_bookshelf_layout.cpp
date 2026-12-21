@@ -17,6 +17,27 @@ constexpr bool check(b::Style s) {
     }
     return true;
 }
+static_assert(b::move_pages(0)==1 && b::move_pages(5)==1);
+static_assert(b::move_pages(6)==2 && b::move_pages(11)==2 && b::move_pages(12)==3);
+constexpr bool check_menu() {
+    for(int size=24;size<=48;++size) {
+        for(int length=4;length<=28;++length) {
+            int px=size;
+            auto r=b::dropdown(px,[=](int font){return length*font;},5);
+            if(r.h!=448) return false;
+            if(!valid(r) || r.x<12 || r.x+r.w>672 || px>size || px<21) return false;
+            const int padding=2*b::menu_inset+b::menu_row_padding;
+            if(length*size+padding<=660 && px!=size) return false;
+            if(length*px+padding<=660 && r.w!=length*px+padding) return false;
+            if(length*px>r.w-2*b::menu_inset-b::menu_row_padding && px!=21) return false;
+        }
+    }
+    return true;
+}
+static_assert(check_menu());
+static_assert(b::search(true).contains(303,116) && !b::search(true).contains(354,121));
+static_assert(b::search(false).contains(493,116) && !b::search(false).contains(b::menu.x,121));
+static_assert(valid(b::menu) && b::menu.contains(600,121) && !b::menu.contains(539,121));
 static_assert(check(b::Style::Acrylic));
 static_assert(check(b::Style::DarkRail));
 static_assert(check(b::Style::List));

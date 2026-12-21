@@ -5,6 +5,7 @@
 #include "time/time_basis.h"
 #include <ctime>
 #include <cerrno>
+#include "activities/ShelfLibrary.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -457,9 +458,9 @@ static FILE *open_shelf_index()
     return std::fopen(index, "rb");
 }
 
-bool recent_book_remove(const char *path)
+bool recent_books_remove(const std::set<std::string> &paths)
 {
-    if (!path || !*path) return false;
+    if (paths.empty()) return false;
     const char *index = app_paths::recent_books_file();
     const std::string temp = std::string(index) + ".remove.tmp";
     const std::string backup = std::string(index) + ".remove.bak";
@@ -472,13 +473,14 @@ bool recent_book_remove(const char *path)
     }
 
     // Copy complete raw records, including any not visible in the current UI.
-    bool found = false, ok = true;
+    bool ok = true;
+    std::set<std::string> found;
     std::string line;
     while (ok && read_line(src, &line)) {
         std::string key = line;
         trim_line(&key);
-        const bool skip = key == path;
-        found |= skip;
+        const bool skip = paths.count(key) != 0;
+        if (skip) found.insert(key);
         for (int field = 0; field < 4; ++field) {
             if ((field && !read_line(src, &line)) ||
                 (!skip && std::fwrite(line.data(), 1, line.size(), dst) != line.size())) {
@@ -487,7 +489,7 @@ bool recent_book_remove(const char *path)
             }
         }
     }
-    ok = ok && found && std::feof(src) && !std::ferror(src) && !std::ferror(dst);
+    ok = ok && found.size() == paths.size() && std::feof(src) && !std::ferror(src) && !std::ferror(dst);
     if (std::fclose(src) != 0) ok = false;
     if (std::fclose(dst) != 0) ok = false;
     if (ok && std::remove(backup.c_str()) != 0 && errno != ENOENT) ok = false;
@@ -675,6 +677,11 @@ bool recent_books_rename_path(const char *old_path, const char *new_path)
         return false;
     }
 
+    shelf::Library library;
+    if (library.load(app_paths::shelf_library_file()) && library.entries.count(old_path)) {
+        library.rename_path(old_path,new_path);
+        if (!library.save(app_paths::shelf_library_file())) ESP_LOGW("BOOKSHELF","Failed to migrate shelf metadata");
+    }
     const std::string old_key = recent_book_progress_key(old_path);
     const std::string new_key = recent_book_progress_key(new_path);
     const char *dirs[] = {app_paths::txt_progress_dir(), app_paths::epub_progress_dir(),

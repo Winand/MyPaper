@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MyPaper S31 · 书架管理预览</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eeede7;color:#252b27;font:15px/1.55 "Microsoft YaHei",sans-serif}button,input{font:inherit;color:inherit}button{cursor:pointer;border:0;background:none;padding:0}button:disabled{color:#aaa;cursor:default}button:focus-visible{outline:3px dashed #666;outline-offset:-5px}svg{vertical-align:middle;flex:none}
+main{min-height:100vh;display:flex;align-items:center;justify-content:center;gap:clamp(54px,9vw,175px);padding:22px}
+aside{width:307px}aside header{display:flex;align-items:center;gap:10px;font:bold 14px Arial;letter-spacing:2px}aside h1{font:600 38px "Microsoft YaHei";margin:28px 0 8px;letter-spacing:2px}aside p{color:#61675f;margin:0 0 26px}aside h3{font:600 13px "Microsoft YaHei";color:#676c64;margin:25px 0 12px}aside section{display:flex;gap:7px}aside button{border:1px solid #c8cdc4;background:#f9f9f6;border-radius:8px;padding:10px 0;flex:1}aside .on,aside button:hover{background:#283b33;color:white;border-color:#283b33}aside nav{display:grid;grid-template-columns:1fr 1fr;gap:8px}aside footer{margin-top:24px;border-top:1px solid #cccfc5;padding-top:18px;font-size:13px;color:#676c64}aside footer button{border:none;background:none;color:#284f42;text-decoration:underline;text-underline-offset:4px;padding:6px}
+#frame{flex:none;position:relative;box-shadow:0 14px 40px #252b2726,0 2px 4px #0001;outline:1px solid #c5c6be}
+#screen{position:absolute;transform-origin:0 0;width:684px;height:1216px;background:white;color:#101010;font-size:28px;line-height:1.35;overflow:hidden;user-select:none;touch-action:manipulation}
+.flex,.bar,.row,.btn,.tabs,.pages,.field{display:flex;align-items:center;justify-content:center;gap:16px}
+.bar{height:68px;justify-content:space-between;padding:0 36px;font:600 29px Arial}.bar span{display:flex;align-items:center;gap:12px}
+.head{height:129px;margin:0 36px;border-bottom:2px solid #777;display:flex;align-items:center;padding-bottom:14px;gap:16px}
+.head strong{font-size:52px;letter-spacing:1px;font-weight:600}.stretch{flex:1;min-width:0}.cut{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.head button{min-width:72px;height:76px}.head .switch{border:2px solid;border-radius:30px;overflow:hidden;height:56px;display:flex;align-items:center;margin-right:15px;font-size:23px}.switch span{padding:13px 20px}.black,.switch span:first-child{background:#101010;color:white}
+.stage{position:relative;height:836px}.book{position:absolute;width:193px;height:260px;display:flex;flex-direction:column;align-items:center;touch-action:none;-webkit-touch-callout:none}
+.cover{width:164px;height:214px;flex:none;position:relative;background:white;border:1px solid #333;box-shadow:3px 4px #ddd;overflow:hidden}
+.cover>svg{width:100%;height:100%}.cover:after{content:"";position:absolute;inset:0;box-shadow:inset 5px 0 0 #0002,inset 7px 0 0 #fff4;pointer-events:none}
+.rail{position:absolute;left:20px;width:644px;height:90px;background:#292929;border-bottom:9px solid #000;border-radius:7px}.rail.light{background:linear-gradient(#f6f6f6,#e1e1e1);border:1px solid #ccc;border-bottom:6px double #999}
+.ledge{position:absolute;left:36px;width:612px;height:12px;background:#333;border-bottom:3px solid #111;pointer-events:none}
+.folder{width:164px;height:204px;margin-top:10px;position:relative;flex:none}.folder>svg{position:absolute;inset:0;width:100%;height:100%}.folder strong{position:absolute;left:12px;right:12px;top:66px;line-height:1.25;font-size:29px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}.folder small{position:absolute;top:151px;left:0;right:0;font-size:22px;color:#444}
+.badge{position:absolute;top:-10px;right:0;border-radius:50%;border:3px solid black;width:48px;height:48px;background:white;display:grid;place-items:center;z-index:1}.badge.checked{background:black;color:white;box-shadow:0 0 0 3px white}
+.list{position:absolute;inset:19px 36px auto;height:788px;border:2px solid #555;border-radius:20px}
+.line{position:relative;width:580px;height:196px;margin:0 auto;display:flex;align-items:center;text-align:left;gap:32px;padding:0 14px;border-bottom:1px solid #aaa;touch-action:none;-webkit-touch-callout:none}.line:last-child{border:none}.line .cover,.line .folder{width:120px;height:156px;margin:0}.line .folder{text-align:center}.line .folder strong,.line .folder small{display:none}.line .badge{top:74px;right:6px}.line .stretch{padding-right:46px}.line small{display:block;font-size:22px;color:#555;margin:13px 0}.track{height:11px;border:2px solid #555;border-radius:10px;overflow:hidden}.track div{height:100%;background:#333}
+.pages{height:64px;font-size:23px;gap:27px}.pages button{width:64px;height:64px}.tabs{border-top:2px solid #bbb;height:119px;gap:0}.tabs button{flex:1;height:100%;position:relative;font-size:25px;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:5px}.tabs .active:before{content:"";position:absolute;top:0;width:60px;height:7px;background:black;border-radius:4px}.batch{padding:14px 36px;border-top:2px solid #777;height:119px;display:flex;gap:18px}.batch button{flex:1}
+.layer{position:absolute;inset:0;display:grid;place-items:center;background:#fff7;z-index:3}.layer.dropdown{background:none;display:block}
+.dialog,.menu{background:white;border:3px solid #141414;border-radius:22px;width:576px;padding:28px 32px;box-shadow:6px 7px #111}.menu{position:absolute;right:35px;top:170px;width:323px;padding:5px 22px;border-radius:17px}
+.dialog h2{font-size:34px;margin:0 0 22px;text-align:center}.row{width:100%;text-align:left;height:89px;justify-content:flex-start;border-bottom:1px solid #aaa;gap:19px;padding:0 10px}.row:last-child{border:0}.row small{margin-left:auto;font-size:23px;color:#555;white-space:nowrap}.btn{border:2px solid #111;min-height:80px;border-radius:13px;flex:1}.btn:disabled{background:white;color:#aaa;border-color:#aaa}.actions{display:flex;gap:20px;margin-top:25px}.muted{font-size:24px;color:#555;text-align:center}.names{text-align:center;margin:14px 0;overflow-wrap:anywhere;max-height:192px;overflow:auto}.field{border:2px solid #222;width:100%;padding:14px 18px;border-radius:10px;text-align:left;min-height:80px;user-select:text}.box{border:3px solid;width:38px;height:38px;border-radius:6px;display:grid;place-items:center}.choices{max-height:550px;overflow:auto}.empty{text-align:center;padding:260px 0 0;color:#666}.note{position:absolute;bottom:196px;left:50%;transform:translateX(-50%);background:black;color:white;padding:18px 28px;border-radius:10px;white-space:nowrap;z-index:6}.error{color:#333;font-size:23px}.row:active,.btn:active,.book:active .cover{filter:invert(1)}.book:active .folder{transform:translateY(-4px)}
+@media(max-width:760px){main{flex-direction:column-reverse;gap:24px;padding:12px}aside{width:min(100%,410px)}aside h1,aside header{display:none}aside p{margin:0}aside h3{margin:14px 0 8px}}
+</style>
+<main><aside><header id="brand"></header><h1>书架管理</h1><p>轻点文件夹进入分组，长按书封或右键打开管理。点击右上角的三横线展开选项。</p>
+<h3>书架皮肤</h3><section id="skins"></section>
+<h3>快速体验</h3><nav><button data-a="demo:menu">选项菜单</button><button data-a="demo:create">新建分组</button><button data-a="demo:manage">单书管理</button><button data-a="demo:batch">批量管理</button><button data-a="demo:move">移动到…</button><button data-a="demo:delete">删除确认</button></nav>
+<footer>684 × 1216　·　S31 竖屏预览<br>仅使用示例数据，不会读写 SD 卡。<br><button data-a="reset">重置示例</button> <button data-a="back">返回上一步</button></footer></aside>
+<div id="frame"><div id="screen"></div></div></main>
+<script>
+const $=id=>document.getElementById(id), screenEl=$('screen'), names=['亚克力书架','深色书轨','列表书架'];
+const paths={
+menu:'M3 5H21M3 12H21M3 19H21',folder:'M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18Z',plus:'M4 12H20M12 4V20',add:'M2 6Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18ZM9 13H15M12 10V16',check:'M4 12L10 18L21 6',batch:'M3 4H21V21H3ZM7 12L11 16L17 9',skin:'M9 3Q12 9 15 3L22 7L19 12L17 11V21H7V11L5 12L2 7Z',import:'M12 2V15M7 10L12 15L17 10M3 15V20H21V15',edit:'M4 16L17 3L21 7L8 20L3 21ZM14 6L18 10',trash:'M3 6H21M9 6V3H15V6M5 6L6 21H18L19 6M10 10V17M14 10V17',move:'M3 6V4H10L12 7H21V20H4V18M2 13H14M10 9L14 13L10 17',left:'M15 4L7 12L15 20',right:'M9 4L17 12L9 20',home:'M2 11L12 2L22 11M5 9V21H10V14H14V21H19V9',shelf:'M3 4H7V21H3ZM9 4H13V21H9ZM15 5L19 4L23 20L19 21Z',wifi:'M2 8Q12 0 22 8M5 12Q12 6 19 12M8 16Q12 12 16 16M12 20h.1',battery:'M2 7H20V17H2ZM22 10V14M5 10H15V14H5Z'};
+const icon=(id,w=34)=>'<svg width="'+w+'" height="'+w+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+paths[id]+'"/></svg>';
+const esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const btn=(a,t,c='',off=false)=>'<button class="'+c+'" data-a="'+a+'" '+(off?'disabled':'')+'>'+t+'</button>';
+const row=(a,i,t,s='')=>btn(a,icon(i)+'<span class="cut">'+esc(t)+'</span><small>'+s+'</small>','row');
+$('brand').innerHTML=icon('shelf',26)+' MYPAPER　/　S31';
+let books,groups,skin=0,group=0,page=0,batch=false,sel=new Set(),modal='',single=0,erase=false,seq,toastTimer;
+function reset(){groups=[{id:1,name:'历史人文'},{id:2,name:'文学'}];seq=3;
+books=['山茶文具店','万历十五年','月亮与六便士','小王子','乡土中国','瓦尔登湖','飞鸟集','朝花夕拾','额尔古纳河右岸','夜航西飞','沉默的大多数','局外人','翦商','史记','中国大历史','平凡的世界','围城','边城','城南旧事','呼兰河传','儒林外史','山海经','时间简史','红楼梦'].map((name,i)=>({id:i+1,name,g:i>=21?0:i>=15?2:i>=12?1:0,p:(i*27+13)%101,listed:i<21}));home()}
+function home(){group=page=single=0;batch=false;sel.clear();modal='';erase=false;render()}
+function all(g){return books.filter(b=>b.listed&&b.g===g)}
+function items(){return [...(group?[]:groups.map(g=>({...g,folder:true}))),...all(group)]}
+const cap=()=>skin===2?4:9, pick=()=>books.filter(b=>sel.has(b.id)), book=id=>books.find(b=>b.id===id);
+function art(b){
+let k=b.id%6,dark=k===3||k===5,fg=dark?'white':'#151515',bg=dark?'#1c1c1c':['#eee','#fafafa','#ddd','#f7f7f7','#fff'][k];
+let a=['<circle cx="85" cy="133" r="51" fill="none" stroke="#222" stroke-width="2"/><path d="M85 79Q10 146 86 185Q161 146 85 79M85 79Q136 145 85 185Q31 145 85 79" fill="#555"/>',
+'<path d="M77 214Q84 138 107 110M81 187Q30 182 30 138Q66 133 81 187M86 161Q148 161 142 128Q106 124 86 161" fill="#333" stroke="#111" stroke-width="3"/>'+Array.from({length:7},(_,i)=>'<ellipse cx="108" cy="86" rx="17" ry="27" transform="rotate('+i*51+' 108 110)" fill="#aaa" stroke="#222"/>').join('')+'<circle cx="108" cy="110" r="13" fill="#222"/>',
+'<path fill="#333" d="M0 164L32 149V132L67 120L72 96H92L97 120L132 132V149L164 164V214H0Z"/><path d="M18 139L82 107L146 139M3 168L82 135L161 168" stroke="#eee" stroke-width="5" fill="none"/><circle cx="82" cy="182" r="17" fill="#ddd"/>',
+'<circle cx="85" cy="123" r="47" fill="#eee"/><circle cx="105" cy="110" r="42" fill="#1c1c1c"/><path d="M0 176L72 155L164 192V214H0" fill="#777"/>',
+'<circle cx="80" cy="220" r="82" fill="#555"/><path d="M79 137V116M70 125L79 120L96 118M73 111L80 102L89 113Z" stroke="#111" stroke-width="4"/><path d="M115 73l4 9 9 4-9 4-4 9-4-9-9-4 9-4Z" fill="#333"/>',
+Array.from({length:10},(_,i)=>'<path d="M-2 '+(105+i*12)+'L40 '+(75+i*14)+'L120 '+(132+i*7)+'L167 '+(92+i*13)+'" fill="none" stroke="white" stroke-width="2"/>').join('')];
+return '<div class="cover"><svg viewBox="0 0 164 214"><rect width="164" height="214" fill="'+bg+'"/>'+a[k]+'<g text-anchor="middle" fill="'+fg+'"><text x="82" y="41" font-family="SimSun,serif" font-weight="bold" font-size="'+Math.min(25,143/Math.min(10,b.name.length))+'">'+esc(b.name.slice(0,10))+'</text><text x="82" y="61" font-size="8" letter-spacing="2">文 库 · '+String(b.id).padStart(2,'0')+'</text></g></svg></div>'}
+function tile(b,i){
+let folder=b.folder,count=folder?all(b.id).length:0;
+let pic=folder?'<div class="folder"><svg viewBox="0 0 164 204"><path d="M2 14Q2 3 13 3H66L84 21H150Q162 21 162 34V190Q162 201 150 201H14Q2 201 2 190Z" fill="#ccc" stroke="#111" stroke-width="3"/><rect x="12" y="29" width="140" height="60" fill="white" stroke="#333" stroke-width="2"/><rect x="2" y="40" width="160" height="162" rx="10" fill="#fafafa" stroke="black" stroke-width="3"/></svg><strong>'+esc(b.name)+'</strong><small>'+count+' 本</small></div>':art(b);
+let badge=batch&&!folder?'<span class="badge '+(sel.has(b.id)?'checked':'')+'">'+(sel.has(b.id)?icon('check',32):'')+'</span>':'';
+let desc=folder?'<small>分组　·　'+count+' 本</small>':'<small>阅读时长　'+Math.floor(b.p/9)+' 小时 '+b.p%60+' 分</small><small>已读 '+b.p+'%</small><div class="track"><div style="width:'+b.p+'%"></div></div>';
+let data=' data-a="'+(folder?'group':'book')+':'+b.id+'" aria-label="'+esc(b.name)+'"';
+if(skin===2)return '<button class="line"'+data+'>'+pic+'<div class="stretch"><div class="cut">'+esc(b.name)+'</div>'+desc+'</div>'+(folder?icon('right'):badge)+'</button>';
+return '<button class="book" style="left:'+(40+i%3*205)+'px;top:'+(27+Math.floor(i/3)*282)+'px"'+data+'>'+pic+badge+'</button>'}
+function render(){
+$('skins').innerHTML=names.map((s,i)=>btn('skin:'+i,s.replace("书架",""),skin===i?'on':'')).join('');
+const arr=items(),n=Math.max(1,Math.ceil(arr.length/cap()));page=Math.min(page,n-1);
+let title=group?groups.find(g=>g.id===group).name:'书架';
+let html='<div class="bar">09:41<span>'+icon('wifi',35)+'4G '+icon('battery',47)+'</span></div><div class="head">'+(group?btn('up',icon('left',44)):'')+'<strong class="stretch cut">'+esc(title)+'</strong>'+
+(batch?btn('exit','退出管理'):(!group?btn('opds','<span>本地</span><span>OPDS</span>','switch'):'')+btn('menu',icon('menu',50)))+'</div><div class="stage">';
+if(skin!==2)for(let i=0;i<3;i++)html+='<div class="rail '+(skin?'':'light')+'" style="top:'+(163+i*282)+'px"></div>';
+if(!arr.length)html+='<div class="empty">暂无书籍</div>';
+let tiles=arr.slice(page*cap(),page*cap()+cap()).map(tile).join('');
+html+=skin===2?'<div class="list">'+tiles+'</div>':tiles;
+if(skin===1)for(let i=0;i<3;i++)html+='<div class="ledge" style="top:'+(242+i*282)+'px"></div>';
+html+='</div><div class="pages">'+btn('prev',icon('left',26),'',!page)+'<span>'+(batch?'已选 '+sel.size+' 本':(group?all(group).length:books.filter(b=>b.listed).length)+' 本')+'　'+(page+1)+' / '+n+'</span>'+btn('next',icon('right',26),'',page+1>=n)+'</div>';
+html+=batch?'<div class="batch">'+btn('exit','退出','btn')+btn('move',icon('move')+'移动','btn black',!sel.size)+btn('delete',icon('trash')+'删除','btn',!sel.size)+'</div>':'<div class="tabs">'+['首页','书架','文件'].map((t,i)=>btn(i===1?'root':'other',icon(['home','shelf','folder'][i],45)+t,i===1?'active':'')).join('')+'</div>';
+screenEl.innerHTML=html+dialog();
+const input=$('name');if(input){input.focus({preventScroll:true});input.select()}
+}
+const actions=(label='',a='')=>'<div class="actions">'+btn('cancel','取消','btn')+(label?btn(a,label,'btn black'):'')+'</div>';
+const summary=()=>'<div class="names">'+pick().slice(0,3).map(b=>esc(b.name)).join('、')+(sel.size>3?' 等 '+sel.size+' 本':'')+'</div>';
+function dialog(){
+if(!modal)return '';
+if(modal==='menu')return '<div class="layer dropdown"><div class="menu">'+row('import','import','导入')+row('create','add','新建分组')+row('batch','batch','批量管理')+row('skins','skin','皮肤选择')+'</div></div>';
+let title='',body='';
+if(modal==='manage'){title='管理';body=summary()+row('rename','edit','修改名称')+row('move','move','移动')+row('delete','trash','删除')+actions()}
+if(modal==='skins'){title='皮肤选择';body=names.map((n,i)=>row('skin:'+i,i===skin?'check':'skin',n,i===skin?'当前':'')).join('')+actions()}
+if(['rename','create','newmove'].includes(modal)){
+const rename=modal==='rename';title=rename?'修改名称':'新建分组';
+body=(modal==='newmove'?'<p class="muted">将选中的 '+sel.size+' 本书移入新分组</p>':'')+'<input id="name" class="field" maxlength="'+(rename?40:12)+'" placeholder="'+(rename?'书籍显示名称':'输入分组名称')+'" value="'+(rename?esc(book(single).name):'')+'"><div id="err" class="error"></div><p class="muted">'+(rename?'仅修改书架名称，保留原文件名':'分组创建在书架首页')+'</p>'+actions(rename?'保存':modal==='newmove'?'创建并移入':'创建','save')}
+if(modal==='move'){title='移动到';body='<p class="muted">已选 '+sel.size+' 本书</p>'+btn('newmove',icon('add')+'新建分组','btn field')+'<div class="choices">'+[{id:0,name:'书架'},...groups].map(g=>row('dest:'+g.id,g.id?'folder':'shelf',g.name,pick().every(b=>b.g===g.id)?'当前位置':icon('right',24))).join('')+'</div>'+actions()}
+if(modal==='delete'){title=sel.size===1?'删除这本书？':'删除选中的 '+sel.size+' 本书？';body=summary()+btn('erase','<span class="box '+(erase?'black':'')+'">'+(erase?icon('check',29):'')+'</span>同时删除源文件','row')+'<p class="muted">'+(erase?'将同时删除 SD 卡中的源文件，无法撤销。':'仅从书架移除，SD 卡中的源文件将保留。')+'</p>'+actions(erase?'删除文件':'移出书架','remove')}
+if(modal==='import'){title='导入书籍';body='<p class="muted">示例 SD 卡　/　books</p><div class="choices">'+(books.filter(b=>!b.listed).map(b=>row('load:'+b.id,'shelf',b.file||b.name,'导入')).join('')||'暂无可导入书籍')+'</div>'+actions()}
+return '<div class="layer"><div class="dialog" role="dialog"><h2>'+title+'</h2>'+body+'</div></div>'}
+function note(t){clearTimeout(toastTimer);$('note')?.remove();let el=document.createElement('div');el.className='note';el.id='note';el.textContent=t;screenEl.append(el);toastTimer=setTimeout(()=>el.remove(),1800)}
+function cancel(){
+if(modal==='newmove')modal='move';
+else if(single&&['rename','move','delete'].includes(modal))modal='manage';
+else if(modal){modal='';if(!batch){sel.clear();single=0}}
+else if(group){group=page=0}
+else if(batch){batch=false;sel.clear()}
+else if(page)page=0;
+render()}
+function manage(id){if(!id)return note('请先导入书籍');if(batch)return;single=id;sel=new Set([id]);modal='manage';render()}
+function finish(msg){modal='';single=0;sel.clear();batch=false;render();note(msg)}
+function run(action){
+let [a,v]=action.split(':'),id=Number(v);
+if(a==='reset')return reset();
+if(a==='demo'){home();if(v==='manage')return manage(all(0)[0]?.id||books.find(b=>b.listed)?.id||0);
+if(v==='move'||v==='delete'){batch=true;sel=new Set(books.filter(b=>b.listed).slice(0,2).map(b=>b.id));if(!sel.size)return note('请先导入书籍')}
+return run(v)}
+if(a==='cancel'||a==='back')return cancel();
+if(a==='root')return home();
+if(a==='opds'||a==='other')return note('本次预览仅演示本地书架');
+if(a==='skin'){skin=id;page=0;modal='';if(!batch){sel.clear();single=0}}
+if(a==='group'){group=id;page=0}
+if(a==='up'){group=page=0}
+if(a==='book'){if(!batch)return note('长按书封或右键进入管理');sel.has(id)?sel.delete(id):sel.add(id)}
+if(a==='prev')page=Math.max(0,page-1);
+if(a==='next')page++;
+if(a==='batch'||a==='exit'){batch=a==='batch';single=0;sel.clear();modal=''}
+if(['menu','import','create','manage','skins','rename','move','newmove','delete'].includes(a)){modal=a;erase=false}
+if(a==='erase')erase=!erase;
+if(a==='dest'){const count=sel.size;pick().forEach(b=>b.g=id);return finish('已移动 '+count+' 本书至'+(id?'分组':'书架'))}
+if(a==='load'){book(id).g=group;book(id).listed=true;return finish('已导入书籍')}
+if(a==='save'){
+let t=$('name').value.trim();if(!t)return $('err').textContent='请输入名称';
+if(modal==='rename'){const b=book(single);b.file=b.file||b.name;b.name=t;return finish('已更新显示名称')}
+if(groups.some(g=>g.name===t)||t==='书架')return $('err').textContent='分组名称已存在';
+groups.unshift({id:seq,name:t});seq++;
+if(modal==='newmove')return run('dest:'+(seq-1));
+group=page=0;return finish('分组已创建')}
+if(a==='remove'){let count=sel.size;if(erase)books=books.filter(b=>!sel.has(b.id));else pick().forEach(b=>{b.listed=false;b.g=0});return finish((erase?'已模拟删除源文件 ':'已从书架移除 ')+count+' 本')}
+render()}
+let hold,press,ignore=false;
+function stop(){clearTimeout(hold);press=null}
+screenEl.onpointerdown=e=>{ignore=false;stop();let b=e.target.closest('[data-a^="book:"]');if(!b||batch||modal||e.button!==0)return;press=[e.clientX,e.clientY];hold=setTimeout(()=>{ignore=true;manage(+b.dataset.a.split(':')[1]);stop()},560)};
+screenEl.onpointermove=e=>{if(press&&Math.hypot(e.clientX-press[0],e.clientY-press[1])>12)stop()};
+window.onpointerup=window.onpointercancel=stop;
+screenEl.oncontextmenu=e=>{e.preventDefault();let b=e.target.closest('[data-a^="book:"]');if(b&&!modal&&!batch){stop();manage(+b.dataset.a.split(':')[1])}};
+document.onclick=e=>{if(ignore){ignore=false;return}const b=e.target.closest('[data-a]');if(b&&!b.disabled)run(b.dataset.a);else if(e.target.classList.contains('layer'))cancel()};
+document.onkeydown=e=>{if(e.key==='Escape')cancel();if(e.key==='Enter'&&e.target.id==='name')run('save');if(!modal&&e.key==='ArrowRight')run('next');if(!modal&&e.key==='ArrowLeft')run('prev')};
+function resize(){let z=Math.min(1,(innerHeight-46)/1216,(innerWidth-(innerWidth>760?425:26))/684);$('frame').style.width=684*z+'px';$('frame').style.height=1216*z+'px';screenEl.style.transform='scale('+z+')'}
+window.onresize=resize;resize();reset();
+</script></html>

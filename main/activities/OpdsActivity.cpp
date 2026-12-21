@@ -1,4 +1,5 @@
 #include "activities/OpdsActivity.h"
+#include "ui/UiIconData.h"
 #include "activities/ActivityManager.h"
 #include "activities/FileBrowserActivity.h"
 #include "activities/ReadingHomeActivity.h"
@@ -7,6 +8,7 @@
 #include "activities/recent_books.h"
 #include "opds/Client.h"
 #include "ui/BookshelfLayout.h"
+#include "ui/ShelfSearchIcon.h"
 #include "ui/BatteryStatus.h"
 #include "ui/ReadingNavigation.h"
 #include "ui/ShelfStatusBar.h"
@@ -209,9 +211,7 @@ class OpdsActivity final : public StatusBarActivity {
             charging=battery_status::charging();
             clock=shelf_status_bar::draw(indicators);
             draw_opds_switch(true);
-            const auto r=bookshelf_layout::import;
-            d.drawRoundRect(r.x,r.y,r.w,r.h,18,TFT_DARKGRAY);
-            center(text(Id::ShelfImport),599,121,r.w-12,20);
+            draw_icon_1bpp(d,ui_icons::shelf_menu,600,121);
             d.drawFastHLine(36,195,612,TFT_DARKGRAY);
             reading_navigation::draw(reading_navigation::Tab::Bookshelf);
         }
@@ -221,12 +221,7 @@ class OpdsActivity final : public StatusBarActivity {
         if(view==View::Confirm) title=text(summaryPage>=0?Id::OpdsSummary:Id::OpdsDetails);
         else if(view==View::Catalog && !current.query.empty()) title=current.query;
         label(title,36,121,settings?612:can_search()?230:312,34);
-        if(can_search()) {
-            for(int i=0;i<4;++i) {
-                d.drawCircle(303,116,15-i,TFT_BLACK);
-                d.drawLine(314+i,126,327+i,139,TFT_BLACK);
-            }
-        }
+        if(can_search()) bookshelf_layout::draw_search(true);
         if(view==View::Confirm) {
             const auto &book=selected();
             if(summaryPage>=0) {
@@ -525,6 +520,7 @@ class OpdsActivity final : public StatusBarActivity {
         draw();
     }
 public:
+    std::function<void()> shelfMenu;
     explicit OpdsActivity(bool config):settings(config) {}
     ~OpdsActivity() override { stop_cover(); if(job) job->cancel=true; }
     bool can_standby() const override { return !job && !artwork; }
@@ -647,8 +643,12 @@ public:
             if(tab==0) { launch_reading_home(); return true; }
             if(tab==2) { switch_to_reading_files(); return true; }
             if(opds_switch_hit(e.x,e.y)) { ActivityManager::instance().pop(); return true; }
-            if(bookshelf_layout::import.contains(e.x,e.y)) { launch_file_browser("/sdcard/books",true); return true; }
-            if(can_search() && e.y>=80 && e.y<180 && e.x>=264 && e.x<354) { input_search(); return true; }
+            if(bookshelf_layout::menu.contains(e.x,e.y)) {
+                if(shelfMenu) shelfMenu();
+                ActivityManager::instance().pop();
+                return true;
+            }
+            if(can_search() && bookshelf_layout::search(true).contains(e.x,e.y)) { input_search(); return true; }
             if(e.y>=90 && e.y<190 && e.x<350) { back(); return true; }
         }
         if(view==View::Confirm) {
@@ -700,4 +700,8 @@ void draw_opds_switch(bool online) {
     d.fillCircle(online?515:487,121,12,online?TFT_WHITE:TFT_BLACK);
 }
 void launch_opds_settings() { ActivityManager::instance().push(new OpdsActivity(true)); }
-void launch_opds_browser() { ActivityManager::instance().push(new OpdsActivity(false)); }
+void launch_opds_browser(std::function<void()> menu) {
+    auto *browser=new OpdsActivity(false);
+    browser->shelfMenu=std::move(menu);
+    ActivityManager::instance().push(browser);
+}

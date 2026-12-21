@@ -20,6 +20,16 @@ PADDING = 2 * SCALE
 
 # Name, source, output width, output height
 ICONS = (
+    ("shelf_menu", "menu", 44, 32),
+    ("shelf_download", "download", 32, 32),
+    ("shelf_folder_plus", "folder-plus", 36, 32),
+    ("shelf_check_square", "check-square", 32, 32),
+    ("shelf_layers", "layers", 34, 34),
+    ("shelf_edit_2", "edit-2", 32, 32),
+    ("shelf_trash_2", "trash-2", 30, 34),
+    ("shelf_folder", "folder", 36, 31),
+    ("shelf_check", "check", 26, 20),
+    ("shelf_corner_up_right", "corner-up-right", 34, 30),
     ("charging", "zap", 12, 20),
     ("bluetooth", "bluetooth", 24, 42),
     ("bluetooth_status", "bluetooth", 14, 24),

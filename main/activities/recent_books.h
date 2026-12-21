@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <set>
 #include "activities/ReadingDays.h"
 
 // Optional trailer appended to reflow-reader progress files. It keeps the
@@ -46,7 +47,7 @@ bool recent_reading_days(std::array<uint64_t,7> *seconds,int64_t *today);
 bool recent_book_load(RecentBook *book);
 size_t recent_books_load(std::vector<RecentBook> *books);
 // Remove only the shelf record, preserving the book and its sidecars.
-bool recent_book_remove(const char *path);
+bool recent_books_remove(const std::set<std::string> &paths);
 bool recent_book_save(const char *path, const char *type, const char *title = nullptr, const char *cover_path = nullptr);
 bool recent_books_rename_path(const char *old_path, const char *new_path);
 RecentBookProgress recent_book_progress(const RecentBook &book);

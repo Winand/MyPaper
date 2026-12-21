@@ -28,6 +28,7 @@ static const char *PINYIN_DICTIONARY_FILE = "/sdcard/.reader/system/ime/pinyin.b
 static const char *PINYIN_TEXT_FILE = "/sdcard/.reader/system/ime/pinyin.txt";
 
 const char *data_dir() { return APP_DATA_DIR; }
+const char *shelf_library_file() { return "/sdcard/.reader/shelf_library"; }
 const char *recent_books_file() { return RECENT_BOOKS_FILE; }
 const char *reader_style_file() { return READER_STYLE_FILE; }
 const char *reader_font_file() { return READER_FONT_FILE; }

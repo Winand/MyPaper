@@ -66,6 +66,7 @@ set(srcs
     "audio/phone_ringtone.cpp"
     "activities/HomeActivity.cpp"
     "activities/BookshelfActivity.cpp"
+    "activities/ShelfLibrary.cpp"
     "activities/OpdsActivity.cpp"
     "opds/Catalog.cpp"
     "opds/Client.cpp"

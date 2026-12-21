@@ -216,6 +216,19 @@ static bool is_markdown_file(const char *n) {
     return ext && (strcasecmp(ext, ".md") == 0 || strcasecmp(ext, ".markdown") == 0);
 }
 
+bool can_delete_book_file(const std::string &path) {
+    if (path.compare(0,8,"/sdcard/") || path.find_first_of("\\:")!=std::string::npos ||
+        path.find("/.")!=std::string::npos || path.find("//")!=std::string::npos) return false;
+    const char *p=path.c_str();
+    const char *ext=strrchr(p,'.');
+    if (!ext || (strcasecmp(ext,".txt") && !is_zip_reflow_file(p) && !is_mobi_file(p) &&
+        !is_fb2_file(p) && !is_markdown_file(p))) return false;
+    const auto fat=fat_path(path);
+    FILINFO info{};
+    return !system_directory(path,fat) && f_stat(fat.c_str(),&info)==FR_OK &&
+           !(info.fattrib & (AM_SYS|AM_DIR|AM_RDO));
+}
+
 static bool is_image_file(const char *n) {
     const char *ext = strrchr(n, '.');
     return ext && (strcasecmp(ext, ".bmp") == 0 || strcasecmp(ext, ".png") == 0 ||

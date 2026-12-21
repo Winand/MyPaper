@@ -7,6 +7,7 @@ using bookshelf_layout::Style;
 struct Preferences {
     Style style = Style::Acrylic;
     bool animation = true;
+    bool by_name = false;
 };
 
 inline Preferences load() {
@@ -20,6 +21,7 @@ inline Preferences load() {
             result.style = style;
     }
     if (nvs_get_u8(handle, "open_anim", &value) == ESP_OK) result.animation = value != 0;
+    if (nvs_get_u8(handle, "by_name", &value) == ESP_OK) result.by_name = value == 1;
     nvs_close(handle);
     return result;
 }

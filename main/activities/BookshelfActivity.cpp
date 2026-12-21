@@ -3,6 +3,11 @@
 // Local activity integration and localization: MyPaper contributors.
 #include "activities/BookshelfActivity.h"
 #include "activities/OpdsActivity.h"
+#include "activities/TextInputActivity.h"
+#include "activities/ShelfLibrary.h"
+#include "storage/app_paths.h"
+#include "ui/UiIconData.h"
+#include <unistd.h>
 #include "ui/BatteryStatus.h"
 #include "ui/ShelfStatusBar.h"
 #include "ui/ReadingNavigation.h"
@@ -13,6 +18,7 @@
 #include "activities/HomeActivity.h"
 #include "activities/recent_books.h"
 #include "ui/BookshelfLayout.h"
+#include "ui/ShelfSearchIcon.h"
 #include "ui/BookshelfPress.h"
 #include "renderer/ReaderPageBuffer.h"
 #include "ui/BookshelfFontFit.h"
@@ -153,10 +159,52 @@ class BookshelfActivity final : public Activity {
     std::vector<bool> progress_loaded;
     Style style = Style::Acrylic;
     int focus = 0;
-    int remove_index = -1;
-    bool remove_selected = false;
-    bool remove_failed = false;
-    layout::Rect remove_button{};
+    using Id = ui_locale::TextId;
+    enum class Panel { None, Menu, Manage, Create, Rename, Move, CreateMove, Delete, Skin, Sort, Notice };
+    enum class Action { Cancel, Import, New, Batch, Skins, Rename, Move, Delete, Edit,
+                        Save, Check, Remove, Destination, NewMove, Prev, Next, Skin, Sort, SetSort };
+    struct Button { layout::Rect area; Action action; int index; };
+    std::vector<Button> buttons;
+    Panel panel=Panel::None;
+    int highlight=-1, destination_page=0;
+    static constexpr int destinations=layout::move_page_size;
+    shelf::Library library;
+    shelf::Paths selected;
+    std::string group, draft, notice, single_title;
+    bool by_name=false;
+    std::vector<shelf::Folder> folders;
+    const std::string &folder_name(int i) const { return library.groups[folders[i].index]; }
+    int total=0, root_focus=0;
+    bool managing_group=false;
+    bool batch=false, erase_source=false, keyboard=false, metadata_ok=true;
+    static constexpr layout::Rect back_area{20,80,74,88};
+    static constexpr layout::Rect exit_area{440,80,212,88};
+    static constexpr layout::Rect batch_button(int i) { return {36+209*i,1115,194,80}; }
+    static std::string count_text(Id id,int n) {
+        char buf[96];
+        std::snprintf(buf,sizeof(buf),ui_locale::text(id),n);
+        return buf;
+    }
+    std::string query;
+    int before_search=0;
+    bool root_view() const { return query.empty() && group.empty(); }
+    void input_search() {
+        TextInputOptions options;
+        options.title=ui_locale::text(Id::ShelfSearch);
+        options.initial_text=query;
+        options.max_bytes=180;
+        options.text_refresh=options.unified_status_bar=true;
+        launch_text_input(options,[this](const std::string &s) {
+            if(query.empty()) before_search=focus;
+            const auto first=s.find_first_not_of(" \t\r\n");
+            query=first==s.npos?"":s.substr(first,s.find_last_not_of(" \t\r\n")-first+1);
+            focus=query.empty()?before_search:0;
+            apply_search=true;
+        });
+    }
+    bool apply_search=false;
+    bool folder(int i) const { return root_view() && i>=0 && i<int(library.groups.size()); }
+    bool animate() const { return opening_animation && !batch && panel==Panel::None; }
     bool shown = false;
     bool has_opds = false;
     bool opening_animation = true;
@@ -183,7 +231,7 @@ class BookshelfActivity final : public Activity {
         feedback_canvas.reset(); feedback_crop.reset();
     }
     void capture_cover(int slot, layout::Rect r) {
-        if(!opening_animation || style==Style::List) return;
+        if(!animate() || style==Style::List) return;
         auto& pixels=cover_pixels[slot];
         if(!pixels) pixels.reset(static_cast<uint8_t*>(heap_caps_malloc(
             bookshelf_press::cover_bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)));
@@ -248,16 +296,54 @@ class BookshelfActivity final : public Activity {
     int capacity() const { return layout::capacity(style); }
     int page() const { return focus / capacity(); }
     int pages() const { return std::max(1,(int(books.size())+capacity()-1)/capacity()); }
-    void reload() {
-        has_opds = opds_configured();
-        std::string path = focus < int(books.size()) ? books[focus].path : "";
+    void reload(bool keep=true) {
+        has_opds=opds_configured();
+        const std::string prior=keep && focus<int(books.size()) ? books[focus].path : "";
+        library={};
+        metadata_ok=library.load(app_paths::shelf_library_file());
+        if(!library.has(group)) group.clear();
         recent_books_load(&books);
+        total=int(books.size());
+        folders.clear();
+        if(root_view()) for(size_t i=0;i<library.groups.size();++i) folders.push_back({i});
+        const auto key=shelf::search_key(query);
+        const shelf::Entry empty;
+        size_t visible=0;
+        for(size_t rank=0;rank<books.size();++rank) {
+            auto &b=books[rank];
+            const auto found=library.entries.find(b.path);
+            const auto &entry=found==library.entries.end()?empty:found->second;
+            if(!key.empty()) {
+                if(!shelf::matches(key,b.title,entry.alias,b.path)) continue;
+            } else if(entry.group!=group) {
+                if(group.empty()) {
+                    auto pos=std::find(library.groups.begin(),library.groups.end(),entry.group);
+                    if(pos!=library.groups.end()) {
+                        auto &folder=folders[pos-library.groups.begin()];
+                        if(folder.count++==0) folder.first=rank;
+                    }
+                }
+                continue;
+            }
+            if(!entry.alias.empty()) b.title=entry.alias;
+            if(&books[visible]!=&b) books[visible]=std::move(b);
+            ++visible;
+        }
+        books.resize(visible);
+        shelf::order_books(books,by_name);
+        shelf::order_folders(folders,library.groups,by_name);
+        // Folder placeholders exist only in the UI, never in the recently read index.
+        if(root_view()) books.insert(books.begin(),library.groups.size(),RecentBook{});
         progress.assign(books.size(), RecentBookProgress{});
         progress_loaded.assign(books.size(), false);
-        focus=0;
-        for (size_t i=0;i<books.size();++i) {
-            if(books[i].path==path) focus=i;
-        }
+        focus=std::clamp(focus,0,std::max(0,int(books.size())-1));
+        if(!prior.empty()) for(size_t i=0;i<books.size();++i)
+            if(books[i].path==prior) { focus=int(i); break; }
+    }
+    void up() {
+        if(!query.empty()) { query.clear(); focus=before_search; }
+        else { group.clear(); focus=root_focus; }
+        reload(false); draw();
     }
     void turn(int delta) {
         int p=std::max(0,std::min(pages()-1,page()+delta));
@@ -265,12 +351,80 @@ class BookshelfActivity final : public Activity {
     }
     void open(int i) {
         if(i<0 || i>=int(books.size())) return;
+        if(folder(i)) {
+            root_focus=i; group=folder_name(i); focus=0;
+            reload(false); draw(); return;
+        }
         focus=i; const auto &b=books[i];
+        if(batch) {
+            if(!selected.erase(b.path)) selected.insert(b.path);
+            refresh_selection(i);
+            return;
+        }
         if(b.type=="epub" || b.type=="docx" || b.type=="comic") launch_epub_reader(b.path.c_str());
         else if(b.type=="mobi") launch_mobi_reader(b.path.c_str());
         else if(b.type=="fb2") launch_fb2_reader(b.path.c_str());
         else if(b.type=="markdown") launch_markdown_reader(b.path.c_str());
         else launch_reader(b.path.c_str());
+    }
+    void draw_group(int slot,int i) {
+        auto &d=M5.Display;
+        const auto r=layout::cover(style,slot);
+        const bool list=style==Style::List;
+        const int x=r.x,y=r.y+8,w=r.w,h=r.h-8;
+        d.fillRoundRect(x,y,w/2,55,10,gray(192));
+        d.drawRoundRect(x,y,w/2,55,10,TFT_BLACK);
+        d.fillRoundRect(x,y+18,w,h-18,10,gray(192));
+        d.drawRoundRect(x,y+18,w,h-18,10,TFT_BLACK);
+        d.fillRect(x+2,y+15,w/2-4,9,gray(192));
+        d.fillRect(x+10,y+26,w-20,30,TFT_WHITE);
+        d.drawRect(x+10,y+26,w-20,30,TFT_BLACK);
+        d.fillRoundRect(x,y+38,w,h-38,10,TFT_WHITE);
+        d.drawRoundRect(x,y+38,w,h-38,10,TFT_BLACK);
+        d.drawRoundRect(x+1,y+39,w-2,h-40,9,TFT_BLACK);
+        const auto count=count_text(Id::ShelfGroupCount,folders[i].count);
+        if(list) {
+            const auto card=layout::card(style,slot);
+            const auto name=system_font::ellipsize(folder_name(i),325,30);
+            text(name,232,card.y+52,30);
+            text(count,232,card.y+111,24,72);
+            draw_icon_1bpp(d,ui_icons::chevron_right,598,card.y+98);
+            if(slot<3) d.drawFastHLine(50,card.y+196,584,gray(96));
+        } else {
+            const int px=std::clamp(system_font::pixel_size(),24,26);
+            const auto lines=wrap(folder_name(i),px,w-16,2);
+            for(int j=0;j<int(lines.size());++j)
+                centered(lines[j],x+w/2,y+70+28*j-(lines.size()==2?14:0),px);
+            centered(count,x+w/2,y+112,fit_px(count,20,w-18));
+            capture_cover(slot,r);
+        }
+    }
+    void checkbox(int cx,int cy,bool checked) {
+        auto &d=M5.Display;
+        d.fillCircle(cx,cy,24,TFT_WHITE);
+        d.fillCircle(cx,cy,21,TFT_BLACK);
+        if(checked) draw_icon_1bpp(d,ui_icons::shelf_check,cx,cy,TFT_WHITE,TFT_BLACK);
+        else d.fillCircle(cx,cy,18,TFT_WHITE);
+    }
+    void draw_selection(int index) {
+        const auto r=layout::cover(style,index%capacity());
+        const bool list=style==Style::List;
+        checkbox(list?600:r.x+r.w-5,list?r.y+64:r.y+12,selected.count(books[index].path));
+    }
+    void refresh_selection(int index) {
+        // The opaque badge has the same footprint in either state. No cover decode needed.
+        auto &d=M5.Display;
+        const auto mode=d.getEpdMode();
+        d.startWrite();
+        d.setEpdMode(epd_mode_t::epd_text);
+        draw_selection(index);
+        d.fillRect(0,1030,684,186,TFT_WHITE);
+        footer();
+        d.getPanel()->setNextRefreshChangedPixelsOnly(true);
+        const int y=layout::cover(style,index%capacity()).y-12;
+        d.display(0,y,684,1216-y);
+        d.endWrite();
+        d.setEpdMode(mode);
     }
     void cover(int slot,int i) {
         auto r=layout::cover(style,slot);
@@ -300,7 +454,7 @@ class BookshelfActivity final : public Activity {
             draw_timing.progress_us += esp_timer_get_time() - begin;
         }
         auto r=layout::card(style,slot); cover(slot,i);
-        auto lines=wrap(books[i].title,27,378,2);
+        auto lines=wrap(books[i].title,27,batch?322:378,2);
         for(size_t j=0;j<lines.size();++j)
             text(lines[j],244,system_font::centered_y(lines[j],r.y+42+int(j)*35,27),27,0,255);
         char duration[128];
@@ -330,74 +484,401 @@ class BookshelfActivity final : public Activity {
     }
     void header() {
         status();
-        const std::string title=ui_locale::text(ui_locale::TextId::Bookshelf);
-        text(title,36,90,has_opds ? fit_px(title,ui_px(52),310) : ui_px(52));
-        if(has_opds) draw_opds_switch(false);
-        const auto button = layout::import;
-        M5.Display.fillRoundRect(button.x,button.y,button.w,button.h,18,TFT_WHITE);
-        M5.Display.drawRoundRect(button.x,button.y,button.w,button.h,18,gray(112));
-        ui_centered(ui_locale::text(ui_locale::TextId::ShelfImport),599,121,20,layout::import.w-12,0,255);
+        const bool root=root_view();
+        const int x=root?36:102;
+        if(!root) draw_icon_1bpp(M5.Display,ui_icons::chevron_left,57,121);
+        const int limit=(batch?430:layout::search(root && has_opds).x-6)-x;
+        const int px=root ? fit_px(ui_locale::text(Id::Bookshelf),54,limit) : 40;
+        const auto title=root?std::string(ui_locale::text(Id::Bookshelf)):system_font::ellipsize(query.empty()?group:query,limit,px);
+        text(title,x,system_font::centered_y(title,121,px),px);
+        if(batch) ui_centered(ui_locale::text(Id::ShelfExit),546,121,24,196);
+        else {
+            layout::draw_search(root && has_opds);
+            if(root && has_opds) draw_opds_switch(false);
+            draw_icon_1bpp(M5.Display,ui_icons::shelf_menu,600,121);
+        }
         M5.Display.drawFastHLine(36,195,612,gray(104));
         M5.Display.drawFastHLine(36,196,612,gray(104));
     }
     void footer() {
         char s[96]; std::snprintf(s,sizeof(s),ui_locale::text(ui_locale::TextId::ShelfCount),
-            int(books.size()),page()+1,pages());
+            root_view()?total:int(books.size()),page()+1,pages());
         const int pager_px=fit_px(s,ui_px(17),180);
-        centered(s,342,1065,pager_px);
+        if(batch) {
+            const auto label=count_text(Id::ShelfChosen,int(selected.size()))+"   "+
+                std::to_string(page()+1)+"/"+std::to_string(pages());
+            centered(label,342,1065,fit_px(label,23,182));
+        } else centered(s,342,1065,pager_px);
         icon(pico_shelf_icons::chevron_left,226,1065,22,page()?0:144);
         icon(pico_shelf_icons::chevron_right,458,1065,22,page()+1<pages()?0:144);
-        reading_navigation::draw(reading_navigation::Tab::Bookshelf);
-    }
-    void paint_remove_dialog() {
-        using ui_locale::TextId;
-        using ui_locale::text;
-        auto &d = M5.Display;
-        const int px = system_font::pixel_size();
-        const int step = std::clamp(system_font::line_height(px),px+6,px+14);
-        const auto lines = wrap(books[remove_index].title,px,508,2);
-        const auto hint = wrap(text(remove_failed ? TextId::ShelfRemoveFailed : TextId::ShelfRemoveHint),px,510,3);
-        const int height = 390 + 4*(px-24) + step*(int(hint.size())-1);
-        const int top = 608-height/2;
-        remove_button = {356,top+height-108,236,76};
-        d.fillRoundRect(60,top,564,height,22,TFT_WHITE);
-        d.drawRoundRect(60,top,564,height,22,TFT_BLACK);
-        d.drawRoundRect(61,top+1,562,height-2,21,TFT_BLACK);
-        const auto label = [&](TextId id, int cx, int cy, int size, int width, bool inverse=false) {
-            const std::string s = text(id);
-            centered(s,cx,cy,fit_px(s,size,width),inverse?255:0,inverse?0:255);
-        };
-        label(TextId::ShelfRemoveQuestion,342,top+54,px,510);
-        const int hintY = remove_button.y-54-(int(hint.size())-1)*step;
-        const int titleY = (top+54+hintY)/2;
-        for (int i=0; i<int(lines.size()); ++i)
-            centered(lines[i],342,titleY + step*i - (lines.size()==2 ? step/2 : 0),px);
-        for (int i=0; i<int(hint.size()); ++i)
-            centered(hint[i],342,hintY+i*step,px);
-        for (bool confirm : {false,true}) {
-            const auto &r = remove_button;
-            const int x = confirm ? r.x : 684-r.x-r.w;
-            const bool active = confirm == remove_selected;
-            if(active) d.fillRoundRect(x,r.y,r.w,r.h,12,TFT_BLACK);
-            else d.drawRoundRect(x,r.y,r.w,r.h,12,TFT_BLACK);
-            label(confirm ? TextId::ShelfRemove : TextId::Cancel,
-                  x+r.w/2,r.y+r.h/2,px,r.w-20,active);
-        }
-    }
-    void finish_remove(bool confirm) {
-        if (confirm) {
-            if (!recent_book_remove(books[remove_index].path.c_str())) {
-                remove_failed = true;
-                remove_selected = false;
-                draw(false);
-                return;
+        if(!batch) reading_navigation::draw(reading_navigation::Tab::Bookshelf);
+        else {
+            M5.Display.drawFastHLine(0,1097,684,gray(144));
+            for(int i=0;i<3;++i) {
+                auto r=batch_button(i);
+                const bool disabled=i && selected.empty(), active=i==1 && !disabled;
+                const int ink=disabled?144:active?255:0;
+                if(active) M5.Display.fillRoundRect(r.x,r.y,r.w,r.h,14,TFT_BLACK);
+                else M5.Display.drawRoundRect(r.x,r.y,r.w,r.h,14,gray(ink));
+                if(i) draw_icon_1bpp(M5.Display,i==1?ui_icons::shelf_corner_up_right:ui_icons::shelf_trash_2,
+                                    r.x+30,r.y+40,gray(ink),active?TFT_BLACK:TFT_WHITE);
+                ui_centered(ui_locale::text(i==0?Id::ShelfExit:i==1?Id::ShelfMove:Id::Delete),
+                            r.x+(i?117:97),r.y+40,23,i?138:172,ink,active?0:255);
             }
-            reload();
-            focus = std::min(remove_index,std::max(0,int(books.size())-1));
-            keyboard_focus = false;
         }
-        remove_index = -1;
-        draw(false);
+    }
+    void show(Panel next) {
+        panel=next; highlight=-1; erase_source=false; keyboard_focus=false;
+        draw();
+    }
+    void fail(const std::string &reason) {
+        notice=reason; show(Panel::Notice);
+    }
+    void manage(int index) {
+        selected.clear();
+        managing_group=folder(index);
+        if(managing_group) {
+            single_title=folder_name(index);
+            // The visible shelf contains only ungrouped books. Use the complete live
+            // index so that stale metadata can never authorize deleting a file.
+            std::vector<RecentBook> live;
+            recent_books_load(&live);
+            for(const auto &b:live) {
+                auto it=library.entries.find(b.path);
+                if(it!=library.entries.end() && it->second.group==single_title)
+                    selected.insert(b.path);
+            }
+            if(int(selected.size())!=folders[index].count) {
+                finish(ui_locale::text(Id::ShelfRemoveFailed)); return;
+            }
+        } else {
+            selected.insert(books[index].path);
+            single_title=books[index].title;
+        }
+        show(Panel::Manage);
+    }
+    void cancel() {
+        if(panel==Panel::CreateMove) { show(Panel::Move); return; }
+        if(!batch && (panel==Panel::Rename || panel==Panel::Move || panel==Panel::Delete)) {
+            show(Panel::Manage); return;
+        }
+        if(!batch) selected.clear();
+        managing_group=false;
+        show(Panel::None);
+    }
+    void finish(const std::string &error={}) {
+        selected.clear(); batch=false; managing_group=false; panel=Panel::None; keyboard_focus=false;
+        reload(false);
+        if(!error.empty()) { fail(error); return; }
+        draw();
+    }
+    void name_input() {
+        TextInputOptions options;
+        options.title=ui_locale::text(panel==Panel::Rename?(managing_group?Id::ShelfRenameGroup:Id::ShelfRename):Id::ShelfGroupName);
+        options.initial_text=draft;
+        options.max_bytes=panel==Panel::Rename && !managing_group?192:72;
+        options.text_refresh=options.unified_status_bar=true;
+        options.validate=[this](const std::string &v)->std::string {
+            const auto start=v.find_first_not_of(" \t");
+            if(start!=v.npos && v.find_first_of("\r\n")==v.npos) {
+                auto name=v.substr(start,v.find_last_not_of(" \t")-start+1);
+                if((panel==Panel::Rename && (!managing_group || name==single_title)) || (!library.has(name) && name!=ui_locale::text(Id::Bookshelf))) return {};
+            }
+            return ui_locale::text(Id::ShelfNameError);
+        };
+        keyboard=true;
+        launch_text_input(options,[this](const std::string &v){
+            const auto start=v.find_first_not_of(" \t");
+            if(start!=v.npos) draft=v.substr(start,v.find_last_not_of(" \t")-start+1);
+        });
+    }
+    void update_library(int destination=-1) {
+        if(!metadata_ok || (panel!=Panel::Create && selected.empty() && !(panel==Panel::Rename && managing_group))) {
+            fail(ui_locale::text(Id::ShelfRemoveFailed)); return;
+        }
+        app_paths::ensure_data_dir();
+        bool ok=true;
+        if(panel==Panel::Rename && managing_group) ok=library.rename_group(single_title,draft);
+        else if(panel==Panel::Rename) library.entries[*selected.begin()].alias=draft;
+        else if(panel==Panel::Move) {
+            const std::string to=destination?library.groups[destination-1]:"";
+            ok=library.move(selected,to);
+        } else {
+            ok=library.create(draft);
+            if(ok && panel==Panel::CreateMove) ok=library.move(selected,draft);
+        }
+        if(!ok || !library.save(app_paths::shelf_library_file())) {
+            reload(); fail(ui_locale::text(Id::ShelfRemoveFailed)); return;
+        }
+        if(panel==Panel::Create) {
+            query.clear(); group.clear(); focus=0;
+            reload(false);
+            // A new empty folder may be on a later page in either sort mode.
+            for(int i=0;i<int(folders.size());++i)
+                if(folder_name(i)==draft) { focus=i; break; }
+            show(Panel::None);
+            return;
+        }
+        finish();
+    }
+    void remove_selected() {
+        if(selected.empty() && !managing_group) { cancel(); return; }
+        if(managing_group && (!metadata_ok || single_title.empty() || !library.has(single_title))) {
+            finish(ui_locale::text(Id::ShelfRemoveFailed)); return;
+        }
+        if(erase_source) for(const auto &path:selected) {
+            if(!can_delete_book_file(path)) { fail(ui_locale::text(Id::ShelfProtected)); return; }
+        }
+        if(!selected.empty() && !recent_books_remove(selected)) { fail(ui_locale::text(Id::ShelfRemoveFailed)); return; }
+        int failed=0;
+        bool changed=managing_group && library.remove_group(single_title);
+        for(const auto &path:selected) {
+            if(library.entries.erase(path)) changed=true;
+            if(erase_source && (!can_delete_book_file(path) || unlink(path.c_str())!=0)) ++failed;
+        }
+        const bool saved=!changed || library.save(app_paths::shelf_library_file());
+        if(failed) finish(count_text(Id::ShelfPartial,failed));
+        else if(!saved) finish(ui_locale::text(Id::ShelfRemoveFailed));
+        else finish();
+    }
+    void exit_batch() {
+        selected.clear(); batch=false; show(Panel::None);
+    }
+    static constexpr Style skins[]={Style::Acrylic,Style::DarkRail,Style::List};
+    void execute(Button b) {
+        switch(b.action) {
+        case Action::Cancel: cancel(); break;
+        case Action::Import:
+            panel=Panel::None; query.clear(); group.clear(); focus=0;
+            launch_file_browser("/sdcard/books",true); break;
+        case Action::Batch: batch=true; selected.clear(); show(Panel::None); break;
+        case Action::Skins: show(Panel::Skin); break;
+        case Action::Sort: show(Panel::Sort); break;
+        case Action::SetSort:
+            if(bookshelf_preferences::save("by_name",uint8_t(b.index))!=ESP_OK) {
+                fail(ui_locale::text(Id::ShelfRemoveFailed)); return;
+            }
+            by_name=b.index!=0;
+            focus=0;
+            reload(false);
+            show(Panel::None); break;
+        case Action::New: draft.clear(); show(Panel::Create); break;
+        case Action::NewMove: draft.clear(); show(Panel::CreateMove); break;
+        case Action::Rename: draft=single_title; show(Panel::Rename); break;
+        case Action::Edit: name_input(); break;
+        case Action::Save: if(draft.empty()) name_input(); else update_library(); break;
+        case Action::Move: destination_page=0; show(Panel::Move); break;
+        case Action::Destination: update_library(b.index); break;
+        case Action::Prev: --destination_page; show(Panel::Move); break;
+        case Action::Next: ++destination_page; show(Panel::Move); break;
+        case Action::Delete: show(Panel::Delete); break;
+        case Action::Check: erase_source=!erase_source; refresh_delete_options(); break;
+        case Action::Remove: remove_selected(); break;
+        case Action::Skin:
+            if(bookshelf_preferences::save("style",uint8_t(skins[b.index]))!=ESP_OK) {
+                fail(ui_locale::text(Id::ShelfRemoveFailed)); break;
+            }
+            style=skins[b.index]; show(Panel::None); break;
+        }
+    }
+    // Checkbox row, explanation and both buttons (their shared font size can change).
+    static constexpr layout::Rect delete_options{80,526,524,276+80};
+    void refresh_delete_options() {
+        auto &d=M5.Display;
+        const auto mode=d.getEpdMode();
+        const auto &r=delete_options;
+        int32_t x,y,w,h;
+        d.startWrite();
+        d.getClipRect(&x,&y,&w,&h);
+        d.setEpdMode(epd_mode_t::epd_text);
+        d.setClipRect(r.x,r.y,r.w,r.h);
+        d.fillRect(r.x,r.y,r.w,r.h,TFT_WHITE);
+        panel_draw(true);
+        d.setClipRect(x,y,w,h);
+        d.getPanel()->setNextRefreshChangedPixelsOnly(true);
+        d.display(r.x,r.y,r.w,r.h);
+        d.endWrite();
+        d.setEpdMode(mode);
+    }
+    void panel_draw(bool options_only=false) {
+        using namespace ui_icons;
+        using ui_locale::text;
+        auto &d=M5.Display;
+        buttons.clear();
+        const int px=system_font::pixel_size();
+        auto box=[&](int y,int h,int x=54,int w=576) {
+            d.fillRoundRect(x,y,w,h,20,TFT_WHITE);
+            d.drawRoundRect(x,y,w,h,20,TFT_BLACK);
+            d.drawRoundRect(x+1,y+1,w-2,h-2,19,TFT_BLACK);
+        };
+        auto hit=[&](layout::Rect r,Action action,int i=0) {
+            if(highlight==int(buttons.size())) d.drawRoundRect(r.x+4,r.y+4,r.w-8,r.h-8,10,TFT_BLACK);
+            buttons.push_back({r,action,i});
+        };
+        auto title=[&](Id id,int y) {
+            const std::string s=text(id);
+            centered(s,342,y,fit_px(s,px,514));
+        };
+        int rowX=delete_options.x, rowWidth=delete_options.w, menuPx=std::min(px,36);
+        auto line=[&](int y,Action action,const IconBitmap1bpp &art,const std::string &s,int i=0,bool mark=false) {
+            const int x=rowX, w=rowWidth;
+            draw_icon_1bpp(d,art,x+layout::menu_icon_center,y+42);
+            const bool menu=panel==Panel::Menu;
+            const int available=w-(menu?layout::menu_row_padding:119);
+            const int size=menu?menuPx:std::max(21,fit_px(s,std::min(px,34),available));
+            const auto value=system_font::ellipsize(s,available,size);
+            ::text(value,x+layout::menu_text_start,system_font::centered_y(value,y+42,size),size);
+            if(mark) draw_icon_1bpp(d,shelf_check,x+w-28,y+42);
+            d.drawFastHLine(x+5,y+83,w-10,gray(165));
+            hit({x,y,w,84},action,i);
+        };
+        auto button=[&](int x,int y,int w,Id id,Action action,bool dark=false,int size=0) {
+            if(dark) d.fillRoundRect(x,y,w,80,12,TFT_BLACK);
+            else d.drawRoundRect(x,y,w,80,12,TFT_BLACK);
+            centered(text(id),x+w/2,y+40,size?size:fit_px(text(id),px,w-20),dark?255:0,dark?0:255);
+            hit({x,y,w,80},action);
+            if(dark && highlight==int(buttons.size())-1) d.drawRoundRect(x+4,y+4,w-8,72,10,TFT_WHITE);
+        };
+        auto actions=[&](int y,Id id,Action a) {
+            const int size=std::min(fit_px(text(Id::Cancel),px,224),fit_px(text(id),px,224));
+            button(84,y,244,Id::Cancel,Action::Cancel,false,size);
+            button(356,y,244,id,a,true,size);
+        };
+        auto paragraph=[&](const std::string &s,int cy,int n=2,int size=0) {
+            if(!size) size=px;
+            const int step=size+8;
+            const auto lines=wrap(s,size,510,n);
+            for(int i=0;i<int(lines.size());++i)
+                centered(lines[i],342,cy+step*i-(int(lines.size())-1)*step/2,size);
+        };
+        auto group_summary=[&](int cy) {
+            const auto count=count_text(Id::ShelfGroupCount,int(selected.size()));
+            const int size=std::min(px,28);
+            const auto name=system_font::ellipsize(single_title,474-system_font::measure(count,size),size);
+            centered(name+"  /  "+count,342,cy,size);
+        };
+        if(panel==Panel::Menu) {
+            struct Item { Action action; const IconBitmap1bpp &art; Id label; };
+            const Item items[]={
+                {Action::Import,shelf_download,Id::ShelfImport},
+                {Action::New,shelf_folder_plus,Id::ShelfCreate},
+                {Action::Batch,shelf_check_square,Id::ShelfBatch},
+                {Action::Skins,shelf_layers,Id::ShelfSkin},
+                {Action::Sort,reader_lines,Id::ShelfSort}
+            };
+            // Use the same face and size for measurement, drawing and all rows.
+            const auto bounds=layout::dropdown(menuPx,[&](int size) {
+                int widest=0;
+                for(const auto &item:items)
+                    widest=std::max(widest,system_font::measure(text(item.label),size));
+                return widest;
+            },int(std::size(items)));
+            box(bounds.y,bounds.h,bounds.x,bounds.w);
+            rowX=bounds.x+layout::menu_inset;
+            rowWidth=bounds.w-2*layout::menu_inset;
+            int y=bounds.y+13;
+            for(const auto &item:items) {
+                line(y,item.action,item.art,text(item.label));
+                y+=84;
+            }
+        } else if(panel==Panel::Sort) {
+            box(406,404);
+            title(Id::ShelfSort,458);
+            line(504,Action::SetSort,reader_clock,text(Id::ShelfRecentFirst),0,!by_name);
+            line(588,Action::SetSort,reader_letters,text(Id::ShelfByName),1,by_name);
+            button(84,700,516,Id::Cancel,Action::Cancel);
+        } else if(panel==Panel::Skin) {
+            box(366,492);
+            title(Id::ShelfSkin,422);
+            const Id ids[]={Id::ShelfAcrylic,Id::ShelfDarkRail,Id::ShelfList};
+            for(int i=0;i<3;++i) line(470+i*84,Action::Skin,shelf_layers,text(ids[i]),i,style==skins[i]);
+            button(84,746,516,Id::Cancel,Action::Cancel);
+        } else if(panel==Panel::Manage || panel==Panel::Delete) {
+            const bool deleting=panel==Panel::Delete;
+            const bool empty=managing_group && selected.empty();
+            const int y=empty?568:delete_options.y;
+            const int footer=y+(empty?192:delete_options.h-80);
+            if(!options_only) {
+                box(y-220,footer-y+332);
+                title(!deleting?Id::ShelfManage:empty?Id::ShelfEmptyGroup:
+                      managing_group?Id::ShelfDeleteGroup:Id::ShelfDeleteAsk,y-166);
+                if(managing_group) group_summary(y-67);
+                else if(deleting && batch) {
+                    const int size=std::min(px,34);
+                    centered(count_text(Id::ShelfChosen,int(selected.size())),342,y-91,size);
+                    std::string summary;
+                    int shown_count=0;
+                    for(const auto &path:selected) {
+                        if(shown_count++==3) { summary+=" ..."; break; }
+                        auto it=library.entries.find(path);
+                        if(!summary.empty()) summary+=" / ";
+                        summary+=it!=library.entries.end() && !it->second.alias.empty() ?
+                            it->second.alias : recent_book_base_name(path.c_str());
+                    }
+                    centered(system_font::ellipsize(summary,502,size),342,y-43,size);
+                } else paragraph(single_title,y-67);
+            }
+
+            if(!deleting) {
+                line(y,Action::Rename,shelf_edit_2,text(managing_group?Id::ShelfRenameGroup:Id::ShelfRename));
+                if(!empty) line(y+84,Action::Move,shelf_corner_up_right,text(Id::ShelfMove));
+                line(y+(empty?84:168),Action::Delete,shelf_trash_2,text(Id::Delete));
+                button(84,footer,516,Id::Cancel,Action::Cancel);
+            } else if(empty) {
+                actions(footer,Id::Delete,Action::Remove);
+            } else {
+                const std::string label=text(Id::ShelfDeleteSource);
+                const int size=fit_px(label,std::min(px,34),rowWidth-layout::menu_text_start-10);
+                checkbox(rowX+layout::menu_icon_center,y+42,erase_source);
+                ::text(label,rowX+layout::menu_text_start,system_font::centered_y(label,y+42,size),size);
+                d.drawFastHLine(rowX+5,y+83,rowWidth-10,gray(165));
+                hit({rowX,y,rowWidth,84},Action::Check);
+                paragraph(text(erase_source?Id::ShelfIrreversible:Id::ShelfRemoveHint),y+168,3,std::min(px,34));
+                actions(footer,erase_source?Id::ShelfFileDelete:Id::ShelfRemove,Action::Remove);
+            }
+        } else if(panel==Panel::Move) {
+            const int count=int(library.groups.size())+1;
+            const int pages=layout::move_pages(int(library.groups.size()));
+            const int start=destination_page*destinations;
+            const int height=358+std::min(destinations,count)*84+(pages>1?72:0);
+            int y=(1216-height)/2;
+            box(y,height); title(Id::ShelfMoveTo,y+48);
+            if(managing_group) group_summary(y+109);
+            else centered(count_text(Id::ShelfChosen,int(selected.size())),342,y+109,std::min(28,px));
+            line(y+150,Action::NewMove,shelf_folder_plus,text(Id::ShelfCreate));
+            y+=234;
+            for(int j=0;j<destinations && j+start<count;++j) {
+                int i=start+j;
+                const std::string dest=i?library.groups[i-1]:std::string();
+                bool current=std::all_of(selected.begin(),selected.end(),[&](const auto &p) {
+                    auto it=library.entries.find(p);
+                    return it==library.entries.end()?dest.empty():it->second.group==dest;
+                });
+                line(y+84*j,Action::Destination,i?shelf_folder:grid,i?dest:text(Id::Bookshelf),i,current);
+            }
+            y+=std::min(destinations,count)*84;
+            if(pages>1) {
+                centered(std::to_string(destination_page+1)+" / "+std::to_string(pages),342,y+36,25);
+                if(start) { draw_icon_1bpp(d,chevron_left,166,y+36); hit({80,y,170,72},Action::Prev); }
+                if(destination_page+1<pages) { draw_icon_1bpp(d,chevron_right,518,y+36); hit({434,y,170,72},Action::Next); }
+                y+=72;
+            }
+            button(84,y+16,516,Id::Cancel,Action::Cancel);
+        } else if(panel==Panel::Notice) {
+            box(392,432); paragraph(notice,545,4);
+            button(84,710,516,Id::Done,Action::Cancel);
+        } else {
+            box(370,476); const bool rename=panel==Panel::Rename;
+            title(rename?(managing_group?Id::ShelfRenameGroup:Id::ShelfRename):Id::ShelfCreate,432);
+            d.drawRoundRect(84,498,516,90,12,TFT_BLACK);
+            const auto value=system_font::ellipsize(draft.empty()?text(Id::ShelfGroupName):draft,434,px);
+            ::text(value,104,system_font::centered_y(value,543,px),px,draft.empty()?112:0);
+            draw_icon_1bpp(d,shelf_edit_2,565,543); hit({84,498,516,90},Action::Edit);
+            if(managing_group) group_summary(662);
+            else paragraph(panel==Panel::CreateMove?count_text(Id::ShelfChosen,int(selected.size())):
+                      std::string(text(rename?Id::ShelfAliasHint:Id::ShelfRootHint)),662);
+            actions(736,rename?Id::ShelfSave:panel==Panel::CreateMove?Id::ShelfNewMove:Id::ShelfCreateAction,Action::Save);
+        }
     }
     void draw(bool full = true) {
         press_tracker.cancel(); feedback_slot=-1;
@@ -409,7 +890,7 @@ class BookshelfActivity final : public Activity {
         int32_t clip_x, clip_y, clip_w, clip_h;
         M5.Display.getClipRect(&clip_x,&clip_y,&clip_w,&clip_h);
         const int top = full ? 0 : 197;
-        const int height = full ? 1216 : 899;
+        const int height = full || batch ? 1216-top : 899;
         M5.Display.setClipRect(0,top,684,height);
         const int64_t setup_end = esp_timer_get_time();
         M5.Display.fillRect(0,top,684,height,TFT_WHITE);
@@ -423,7 +904,9 @@ class BookshelfActivity final : public Activity {
         int first=page()*capacity();
         for(int slot=0;slot<capacity() && first+slot<int(books.size());++slot) {
             const int64_t slot_begin = esp_timer_get_time();
-            if(style==Style::List) list_row(slot,first+slot); else cover(slot,first+slot);
+            if(folder(first+slot)) draw_group(slot,first+slot);
+            else if(style==Style::List) list_row(slot,first+slot);
+            else cover(slot,first+slot);
             draw_timing.slot_us[slot] = esp_timer_get_time() - slot_begin;
         }
         const int64_t items_end = esp_timer_get_time();
@@ -437,13 +920,17 @@ class BookshelfActivity final : public Activity {
             }
         }
         const int64_t rails_end = esp_timer_get_time();
-        if(books.empty()) ui_centered(ui_locale::text(ui_locale::TextId::BookshelfEmpty),342,270,28,600,0,255);
+        if(books.empty()) ui_centered(ui_locale::text(query.empty()?Id::BookshelfEmpty:Id::ShelfNoMatch),342,270,28,600,0,255);
         if(keyboard_focus && !books.empty()) {
             auto r=layout::cover(style,focus%capacity());
             M5.Display.drawRect(r.x-3,r.y-3,r.w+6,r.h+6,TFT_BLACK);
         }
+        if(batch) for(int slot=0;slot<capacity() && first+slot<int(books.size());++slot) {
+            if(folder(first+slot)) continue;
+            draw_selection(first+slot);
+        }
         footer();
-        if(remove_index>=0) paint_remove_dialog();
+        if(panel!=Panel::None) panel_draw();
         M5.Display.setClipRect(clip_x,clip_y,clip_w,clip_h);
         const int64_t footer_end = esp_timer_get_time();
         M5.Display.display(0,top,684,height); M5.Display.endWrite();
@@ -470,12 +957,13 @@ public:
     ~BookshelfActivity() override {
         request_home_quality_refresh();
     }
-    void on_hide() override { remove_index=-1; release_feedback(); }
+    void on_hide() override { release_feedback(); }
     void on_standby_enter() override {} // Keep cover feedback caches for the restored page.
     void on_create() override {
         const int64_t begin = esp_timer_get_time();
         const auto preferences = bookshelf_preferences::load();
         style = preferences.style;
+        by_name = preferences.by_name;
         opening_animation = preferences.animation;
         const int64_t settings_end = esp_timer_get_time();
         reload();
@@ -485,15 +973,20 @@ public:
             (long long)(settings_end-begin),(long long)(reload_end-settings_end),
             (long long)(reload_end-begin),unsigned(books.size()));
     }
-    void on_show() override { if(shown) { remove_index=-1; reload(); draw(); } else shown=true; }
+    void on_show() override {
+        if(!shown) { shown=true; return; }
+        if(keyboard) { keyboard=false; draw(); return; }
+        if(apply_search) { apply_search=false; reload(false); draw(); return; }
+        reload(); draw();
+    }
     void loop() override {
         if(M5.Display.displayBusy()) return;
         if(deferred_touch) {
             const auto event=deferred_event;deferred_touch=false;
             on_touch(event);return; // May open another activity or delete this one.
         }
-        if(remove_index>=0) return;
-        const int wanted=opening_animation
+        if(panel!=Panel::None) return;
+        const int wanted=animate()
             ? press_tracker.update(touch_input_contact(),style,page()*capacity(),int(books.size())) : -1;
         if(feedback_slot>=0 && wanted!=feedback_slot) {
             if(paint_press(feedback_slot,false)) return;
@@ -524,15 +1017,25 @@ public:
         M5.Display.setEpdMode(previous_mode);
     }
     bool on_touch(const TouchEvent &e) override {
-        if(remove_index>=0) {
-            if(e.type==TouchEventType::Back) finish_remove(false);
-            else if(e.type==TouchEventType::Tap && !M5.Display.displayBusy())
-                finish_remove(remove_button.contains(e.start_x,e.start_y) && remove_button.contains(e.x,e.y));
+        if(panel!=Panel::None) {
+            if(e.type==TouchEventType::Back) { cancel(); return true; }
+            if(e.type==TouchEventType::Tap && !M5.Display.displayBusy()) {
+                for(auto b:buttons) if(b.area.contains(e.x,e.y) && b.area.contains(e.start_x,e.start_y)) {
+                    execute(b); return true;
+                }
+                if(panel==Panel::Menu || e.x<54 || e.x>=630) cancel();
+            } else if(panel==Panel::Move) {
+                if((e.type==TouchEventType::SwipeLeft || e.type==TouchEventType::SwipeUp) &&
+                   destination_page+1<layout::move_pages(int(library.groups.size()))) {
+                    ++destination_page; show(Panel::Move);
+                } else if((e.type==TouchEventType::SwipeRight || e.type==TouchEventType::SwipeDown) &&
+                          destination_page>0) { --destination_page; show(Panel::Move); }
+            }
             return true;
         }
         // Let the press refresh finish before a turn/open mutates framebuffer
         // contents. Existing release gestures are retained, not regenerated.
-        if(style!=Style::List && M5.Display.displayBusy()) {
+        if((batch || style!=Style::List) && M5.Display.displayBusy()) {
             if(!deferred_touch) {deferred_event=e;deferred_touch=true;}
             return true;
         }
@@ -546,7 +1049,9 @@ public:
         }
         press_tracker.cancel();
         if(e.type==TouchEventType::Back) {
-            ActivityManager::instance().pop();
+            if(!root_view()) up();
+            else if(batch) exit_batch();
+            else ActivityManager::instance().pop();
             return true;
         }
         if(e.type==TouchEventType::SwipeLeft || e.type==TouchEventType::SwipeUp) { turn(1); return true; }
@@ -557,9 +1062,7 @@ public:
                 if(index>=int(books.size())) break;
                 const auto card=layout::card(style,slot);
                 if(card.contains(e.start_x,e.start_y) && card.contains(e.x,e.y)) {
-                    remove_index=index;
-                    remove_selected=remove_failed=false;
-                    draw(false);
+                    if(!batch) manage(index);
                     break;
                 }
             }
@@ -567,14 +1070,30 @@ public:
         }
         if(e.type!=TouchEventType::Tap) return false;
         keyboard_focus=false;
+        if(!root_view() && back_area.contains(e.x,e.y)) { up(); return true; }
+        if(batch && exit_area.contains(e.x,e.y)) { exit_batch(); return true; }
+        if(batch && e.y>=1097) {
+            if(batch_button(0).contains(e.x,e.y)) exit_batch();
+            else if(!selected.empty()) {
+                if(batch_button(1).contains(e.x,e.y)) { destination_page=0; show(Panel::Move); }
+                else if(batch_button(2).contains(e.x,e.y)) show(Panel::Delete);
+            }
+            return true;
+        }
         const int tab=reading_navigation_layout::tab_at(e.x,e.y);
         if(tab>=0) {
             if(tab==0) launch_reading_home();
             else if(tab==2) switch_to_reading_files();
             return true;
         }
-        if(has_opds && opds_switch_hit(e.x,e.y)) { launch_opds_browser(); return true; }
-        if(layout::import.contains(e.x,e.y)) { launch_file_browser("/sdcard/books", true); return true; }
+        if(!batch && layout::search(root_view() && has_opds).contains(e.x,e.y)) {
+            input_search(); return true;
+        }
+        if(!batch && root_view() && has_opds && opds_switch_hit(e.x,e.y)) {
+            launch_opds_browser([this] { panel=Panel::Menu; highlight=-1; });
+            return true;
+        }
+        if(!batch && layout::menu.contains(e.x,e.y)) { show(Panel::Menu); return true; }
         if(layout::previous.contains(e.x,e.y)) { turn(-1); return true; }
         if(layout::next.contains(e.x,e.y)) { turn(1); return true; }
         for(int slot=0;slot<capacity();++slot)
@@ -587,11 +1106,12 @@ public:
     bool on_navigation_key(int direction) override { return on_key(direction < 0 ? APP_KEY_UP : APP_KEY_DOWN); }
     bool on_key(int key) override {
         if(key==APP_KEY_BACK) { TouchEvent e; e.type=TouchEventType::Back; return on_touch(e); }
-        if(remove_index>=0) {
-            if(key==APP_KEY_OK) finish_remove(remove_selected);
-            else if(key==APP_KEY_UP || key==APP_KEY_DOWN) {
-                remove_selected = !remove_selected;
-                draw(false);
+        if(panel!=Panel::None) {
+            if(key==APP_KEY_OK && highlight>=0 && highlight<int(buttons.size())) execute(buttons[highlight]);
+            else if((key==APP_KEY_UP || key==APP_KEY_DOWN) && !buttons.empty()) {
+                const int count=int(buttons.size());
+                highlight=highlight<0?(key==APP_KEY_UP?count-1:0):(highlight+(key==APP_KEY_UP?-1:1)+count)%count;
+                draw();
             }
             return true;
         }
