@@ -88,6 +88,8 @@ class OpdsActivity final : public StatusBarActivity {
     Server server;
     View view=View::Servers;
     bool existing=false, deleting=false;
+    bool httpWarning=false, proceed=false;
+    static constexpr bookshelf_layout::Rect httpContinue{354,666,244,82};
     int focus=0,page=0;
     Catalog catalog;
     std::vector<Parent> history;
@@ -298,6 +300,20 @@ class OpdsActivity final : public StatusBarActivity {
             if(page+1<pages() || !catalog.next.empty()) center(">",486,1054,56);
             if(!catalog.last.empty() || (catalog.next.empty() && page+1<pages())) center(">>",599,1054,80);
         } else if(summaryPage<0 || job) center(message,342,1065,630,25);
+        if(httpWarning) {
+            d.fillRoundRect(52,416,580,366,20,TFT_WHITE);
+            d.drawRoundRect(52,416,580,366,20,TFT_BLACK);
+            center(origin(server.url),342,470,520,28);
+            const auto lines=wrap_text(text(Id::OpdsSecurity),518,26);
+            for(int i=0;i<int(lines.size());++i) center(lines[i],342,536+i*36,522,26);
+            for(int i=0;i<2;++i) {
+                const auto &r=httpContinue;
+                int x=i?r.x:684-r.x-r.w;
+                d.drawRoundRect(x,r.y,r.w,r.h,14,TFT_BLACK);
+                if(proceed==bool(i)) d.drawRoundRect(x+3,r.y+3,r.w-6,r.h-6,12,TFT_BLACK);
+                center(text(i?Id::OpdsProceed:Id::Cancel),x+r.w/2,r.y+r.h/2,r.w-16,28);
+            }
+        }
         d.display();
         d.endWrite();
     }
@@ -384,6 +400,16 @@ class OpdsActivity final : public StatusBarActivity {
         }
         draw();
     }
+    void verify_server() {
+        Entry request;
+        request.url=server.url;
+        submit(request);
+    }
+    void answer_http(bool accept) {
+        httpWarning=false;
+        if(accept) verify_server();
+        else draw();
+    }
     void edit(int i) {
         deleting=false;
         std::string *values[]={&server.name,&server.url,&server.user,&server.password};
@@ -400,11 +426,22 @@ class OpdsActivity final : public StatusBarActivity {
         }
         if(origin(server.url).empty() || server.user.find(':')!=std::string::npos ||
            (server.user.empty() && !server.password.empty())) message=text(Id::OpdsConfigError);
-        else if(!server.user.empty() && server.url.find("https://")!=0) message=text(Id::OpdsSecurity);
         else {
-            Entry request;
-            request.url=server.url;
-            submit(request);
+            if(!server.user.empty() && server.url.find("http://")==0) {
+                // A saved HTTP login already has consent for this origin and credentials.
+                bool approved=false;
+                for(const auto &saved:list) {
+                    if(saved.slot==server.slot && origin(saved.url)==origin(server.url) &&
+                       saved.user==server.user && saved.password==server.password) approved=true;
+                }
+                if(!approved) {
+                    httpWarning=true;
+                    proceed=false;
+                    draw();
+                    return;
+                }
+            }
+            verify_server();
             return;
         }
         draw();
@@ -563,6 +600,12 @@ public:
         }
     }
     bool on_key(int key) override {
+        if(httpWarning) {
+            if(key==APP_KEY_BACK) answer_http(false);
+            else if(key==APP_KEY_OK) answer_http(proceed);
+            else if(key==APP_KEY_UP || key==APP_KEY_DOWN) { proceed=!proceed; draw(); }
+            return true;
+        }
         if(key==APP_KEY_BACK) back();
         else if(job) return true;
         else if(summaryPage>=0) {
@@ -582,8 +625,14 @@ public:
         } else return false;
         return true;
     }
-    bool on_navigation_key(int dir) override { turn(dir); return true; }
+    bool on_navigation_key(int dir) override { if(httpWarning) return on_key(dir<0?APP_KEY_UP:APP_KEY_DOWN); turn(dir); return true; }
     bool on_touch(const TouchEvent &e) override {
+        if(httpWarning) {
+            if(e.type==TouchEventType::Back) answer_http(false);
+            else if(e.type==TouchEventType::Tap && !M5.Display.displayBusy())
+                answer_http(httpContinue.contains(e.start_x,e.start_y) && httpContinue.contains(e.x,e.y));
+            return true;
+        }
         if(e.type==TouchEventType::Back) { back(); return true; }
         if(job) {
             if(e.type==TouchEventType::Tap && view==View::Confirm && e.y>=945 && e.y<1025 &&

@@ -16,7 +16,7 @@
 namespace ui {
 namespace {
 constexpr int HANDLE_SIZE = 16;
-constexpr int TOOLBAR_HEIGHT = 56;
+constexpr int TOOLBAR_HEIGHT = 96;
 constexpr int DRAG_SLOP = 8;
 
 bool word_character(unsigned char c)
@@ -141,9 +141,17 @@ ReaderTextSelection::Rect ReaderTextSelection::handle(Position position, bool la
 
 ReaderTextSelection::Rect ReaderTextSelection::toolbar() const
 {
-    const int width = std::min(toolbar_buttons() * 146, static_cast<int>(M5.Display.width()) - 28);
-    return {(M5.Display.width() - width) / 2, M5.Display.height() - TOOLBAR_HEIGHT - 5,
-            width, TOOLBAR_HEIGHT};
+    const int width = std::min(toolbar_buttons() * 224, static_cast<int>(M5.Display.width()) - 24);
+    const int bottom = M5.Display.height() - TOOLBAR_HEIGHT - 18;
+    const auto first = handle(_first, false);
+    const auto last = handle(_last, true);
+    int y = bottom;
+    if (std::max(first.y, last.y) + HANDLE_SIZE + 12 > bottom) {
+        // Keep the grips accessible, even for selections spanning an entire page.
+        const int upper = std::min(first.y, last.y);
+        y = upper >= 18 + TOOLBAR_HEIGHT + 12 ? 18 : upper + HANDLE_SIZE + 12;
+    }
+    return {(M5.Display.width() - width) / 2, y, width, TOOLBAR_HEIGHT};
 }
 
 void ReaderTextSelection::update_drag(const TouchContact &contact)
@@ -322,16 +330,27 @@ void ReaderTextSelection::paint()
             M5.Display.drawRect(bar.x, bar.y, bar.w, bar.h, TFT_BLACK);
             using ui_locale::TextId;
             const int buttons = toolbar_buttons();
-            const int px = std::min(28, system_font::pixel_size());
+            const int preferred = std::clamp(system_font::pixel_size()+6, 34, 40);
             for (int i = 0; i < buttons; ++i) {
                 if (i) M5.Display.drawFastVLine(bar.x + i * bar.w / buttons, bar.y, bar.h, TFT_BLACK);
                 const TextId label = i == 0 ? (_copy_failed ? TextId::TextTooLong : TextId::ClipboardCopySelection)
                     : i == 1 ? TextId::AiTranslate
                     : i == buttons - 1 ? TextId::Cancel : TextId::ClipboardCopyPage;
-                const auto text = app_status_bar::fit(ui_locale::text(label), bar.w / buttons - 16, px);
-                const int x = bar.x + (2 * i + 1) * bar.w / (2 * buttons) - system_font::measure(text, px) / 2;
-                system_font::draw_left_sized(M5.Display, text, x,
-                    system_font::centered_y(text, bar.y + bar.h / 2, px), px, TFT_BLACK);
+                const int available = bar.w / buttons - 12;
+                const std::string caption = ui_locale::text(label);
+                const auto space = caption.find(' ');
+                const bool split = space != std::string::npos && system_font::measure(caption, preferred) > available;
+                const int rows = split ? 2 : 1;
+                int px = split ? 32 : preferred;
+                for (int row=0; row<rows; ++row) {
+                    const auto part = !split ? caption : row ? caption.substr(space+1) : caption.substr(0,space);
+                    while (px > 22 && system_font::measure(part, px) > available) px -= 2;
+                    const auto text = app_status_bar::fit(part, available, px);
+                    const int x = bar.x + (2 * i + 1) * bar.w / (2 * buttons) - system_font::measure(text, px) / 2;
+                    const int cy = bar.y + bar.h / 2 + (split ? (row ? 20 : -20) : 0);
+                    system_font::draw_left_sized(M5.Display, text, x,
+                        system_font::centered_y(text, cy, px), px, TFT_BLACK);
+                }
             }
         }
     }

@@ -49,6 +49,7 @@ enum class TextId : uint16_t {
     OpdsEmpty,
     OpdsDownload,
     OpdsSecurity,
+    OpdsProceed,
     OpdsAddress,
     OpdsSearch,
     OpdsSearchFailed,

@@ -156,7 +156,7 @@ class BookshelfActivity final : public Activity {
     int remove_index = -1;
     bool remove_selected = false;
     bool remove_failed = false;
-    static constexpr layout::Rect remove_button{356, 694, 236, 76};
+    layout::Rect remove_button{};
     bool shown = false;
     bool has_opds = false;
     bool opening_animation = true;
@@ -353,21 +353,27 @@ class BookshelfActivity final : public Activity {
         using ui_locale::TextId;
         using ui_locale::text;
         auto &d = M5.Display;
-        d.fillRoundRect(60, 412, 564, 390, 22, TFT_WHITE);
-        d.drawRoundRect(60, 412, 564, 390, 22, TFT_BLACK);
-        d.drawRoundRect(61, 413, 562, 388, 21, TFT_BLACK);
-        const int px = std::clamp(system_font::pixel_size()+2, 26, 30);
-        const int step = std::clamp(system_font::line_height(px),px+6,44);
+        const int px = system_font::pixel_size();
+        const int step = std::clamp(system_font::line_height(px),px+6,px+14);
+        const auto lines = wrap(books[remove_index].title,px,508,2);
+        const auto hint = wrap(text(remove_failed ? TextId::ShelfRemoveFailed : TextId::ShelfRemoveHint),px,510,3);
+        const int height = 390 + 4*(px-24) + step*(int(hint.size())-1);
+        const int top = 608-height/2;
+        remove_button = {356,top+height-108,236,76};
+        d.fillRoundRect(60,top,564,height,22,TFT_WHITE);
+        d.drawRoundRect(60,top,564,height,22,TFT_BLACK);
+        d.drawRoundRect(61,top+1,562,height-2,21,TFT_BLACK);
         const auto label = [&](TextId id, int cx, int cy, int size, int width, bool inverse=false) {
             const std::string s = text(id);
             centered(s,cx,cy,fit_px(s,size,width),inverse?255:0,inverse?0:255);
         };
-        label(TextId::ShelfRemoveQuestion,342,465,px,510);
-        const auto lines = wrap(books[remove_index].title,px,508,2);
+        label(TextId::ShelfRemoveQuestion,342,top+54,px,510);
+        const int hintY = remove_button.y-54-(int(hint.size())-1)*step;
+        const int titleY = (top+54+hintY)/2;
         for (int i=0; i<int(lines.size()); ++i)
-            centered(lines[i],342,555 + step*i - (lines.size()==2 ? step/2 : 0),px);
-        label(remove_failed ? TextId::ShelfRemoveFailed : TextId::ShelfRemoveHint,
-              342,647,px-4,510);
+            centered(lines[i],342,titleY + step*i - (lines.size()==2 ? step/2 : 0),px);
+        for (int i=0; i<int(hint.size()); ++i)
+            centered(hint[i],342,hintY+i*step,px);
         for (bool confirm : {false,true}) {
             const auto &r = remove_button;
             const int x = confirm ? r.x : 684-r.x-r.w;

@@ -177,7 +177,6 @@ Id transfer(Job &job,std::string url,bool description=false) {
         cfg.buffer_size_tx=2048;
         // Never forward saved Basic credentials to a CDN or redirect on another origin.
         if(!s.user.empty() && origin(url)==origin(s.url)) {
-            if(url.find("https://")!=0) return Id::OpdsSecurity;
             cfg.username=s.user.c_str();
             cfg.password=s.password.c_str();
             cfg.auth_type=HTTP_AUTH_TYPE_BASIC;
