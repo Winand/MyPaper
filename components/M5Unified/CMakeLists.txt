@@ -4,7 +4,7 @@ if(IDF_TARGET STREQUAL "esp32s31")
     idf_component_register(SRCS "src/M5UnifiedS31.cpp" "src/utility/Button_Class.cpp"
                            "src/utility/I2C_Class.cpp" "src/utility/power/BQ27220_Class.cpp"
                            "src/utility/rtc/RTC_Base.cpp" "src/utility/rtc/PCF8563_Class.cpp"
-                           INCLUDE_DIRS src REQUIRES M5GFX esp_timer)
+                           INCLUDE_DIRS src REQUIRES M5GFX esp_timer PRIV_REQUIRES nvs_flash)
     return()
 endif()
 

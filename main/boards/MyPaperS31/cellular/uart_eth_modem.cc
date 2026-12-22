@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "uart_eth_modem.h"
+#include "../BootProbe.h"
 #include "CellularWakeS31.h"
 #include "PhoneCallS31.h"
 #include "SmsS31.h"
@@ -56,10 +57,10 @@ esp_err_t UartEthModem::Start() {
     return StartTransport(true);
 }
 
-esp_err_t UartEthModem::Probe(esp_err_t *radio_off_result) {
+esp_err_t UartEthModem::Probe(esp_err_t *radio_off_result, bool quick) {
     if (event_queue_ || initialized_.load()) return ESP_ERR_INVALID_STATE;
     auto result = StartTransport(false);
-    if (result == ESP_OK) result = AtDetect();
+    if (result == ESP_OK) result = AtDetect(quick);
     if (radio_off_result) {
         std::string response;
         *radio_off_result = result == ESP_OK ? SendAt("AT+CFUN=0", response, 8000) : result;
@@ -69,6 +70,7 @@ esp_err_t UartEthModem::Probe(esp_err_t *radio_off_result) {
     // at idle so a fitted module is not left awake by a floating MRDY pin.
     gpio_set_level(config_.mrdy_pin, 1);
     gpio_set_direction(config_.mrdy_pin, GPIO_MODE_OUTPUT);
+    if (cleanup != ESP_OK) silent_probe_ = false;
     return result != ESP_OK ? result : cleanup;
 }
 
@@ -548,6 +550,9 @@ esp_err_t UartEthModem::SendAtPayloadLocked(const std::string& payload, std::str
                  esp_err_to_name(wire), long((written - started) / 1000),
                  long((esp_timer_get_time() - written) / 1000), response.size());
     }
+    // Discovery treats an unanswered, successfully transmitted AT as
+    // absence evidence. A local TX timeout is not a response timeout.
+    if (wire == ESP_ERR_TIMEOUT && payload == "AT\r") return ESP_FAIL;
     if (wire != ESP_OK) return wire;
     if (bits & kEventStop) return ESP_ERR_INVALID_STATE;
     if (!(bits & kEventAtResponse)) return ESP_ERR_TIMEOUT;
@@ -649,7 +654,7 @@ int UartEthModem::GetSignalStrength() {
     if (!initialized_.load()) {
         return 99;
     }
-    if (cell_info_.stat == 2) {
+    if (!registered_.load()) {
         return 99;
     }
 
@@ -1202,6 +1207,7 @@ void UartEthModem::HandleRxData(UartUhci::RxBuffer* buffer) {
 
 // Handle SRDY low event: Slave wants to send data or is ready to receive
 void UartEthModem::HandleSrdyLow() {
+    srdy_seen_.store(true);
     WorkingState state = working_state_.load();
 
     if (state == WorkingState::PendingActive) {
@@ -1610,9 +1616,13 @@ void UartEthModem::ParseAtResponse(const std::string& response) {
             cell_info_.stat = stat;
         }
 
+        else {
+            return;
+        }
         // Check registration status (mirrored from at_modem.cc HandleUrc logic)
         bool new_network_ready = cell_info_.stat == 1 || cell_info_.stat == 5;
-        registered_.store(new_network_ready);
+        if (registered_.exchange(new_network_ready) && !new_network_ready)
+            data_stale_.store(true);
         if (cell_info_.stat == 2) {
             SetNetworkEvent(UartEthModemEvent::Connecting);
         } else if (cell_info_.stat == 3) {
@@ -1620,30 +1630,45 @@ void UartEthModem::ParseAtResponse(const std::string& response) {
         } else if (!new_network_ready && initialized_.load() && handshake_done_.load()) {
             SetNetworkEvent(UartEthModemEvent::Disconnected);
         }
-    } else if (response.find("+ECNETDEVCTL: 1") != std::string::npos) {
-        // Network device ready (link up)
-    } else if (response.find("+ECNETDEVCTL: 0") != std::string::npos) {
-        // Network device down (link down)
+    }
+    // Do not tear down a netif from the RX task. Distinguish a single
+    // link-down indication from the multi-field status reply.
+    const auto device = response.find("+ECNETDEVCTL:");
+    if (device != std::string::npos && data_enabled_.load()) {
+        int first, second, third, link;
+        const int fields = sscanf(response.c_str() + device, "+ECNETDEVCTL: %d,%d,%d,%d",
+                                  &first, &second, &third, &link);
+        if ((fields == 1 && first == 0) || (fields == 4 && link == 0))
+            data_stale_.store(true);
     }
 }
 
-esp_err_t UartEthModem::AtDetect() {
-    std::string resp;
-    esp_err_t ret;
-    int baud_rates[] = {2000000, 3000000};
-    ret = SendAtWithRetry("AT", resp, 500, 4);
-    if (ret == ESP_OK) {
-        detect_baud_rate_ = config_.baud_rate;
-        return ESP_OK;
-    }
-    for (size_t i = 0; i < sizeof(baud_rates) / sizeof(baud_rates[0]); i++){
-        uart_set_baudrate(config_.uart_num, baud_rates[i]);
-        ESP_LOGI(kTag, "Trying baud rate: %d", baud_rates[i]);
-        ret = SendAtWithRetry("AT", resp, 500, 4);
-        if (ret == ESP_OK) {
-            detect_baud_rate_ = baud_rates[i];
-            ESP_LOGI(kTag, "Detected baud rate: %d", detect_baud_rate_);
-            return ESP_OK;
+esp_err_t UartEthModem::AtDetect(bool quick) {
+    const int rates[] = {config_.baud_rate, s31_probe::alternate(config_.baud_rate)};
+    int current = config_.baud_rate;
+    silent_probe_ = false;
+    // A floating SRDY is pulled high. Only shorten a silent discovery, never
+    // registration, radio shutdown or a module that showed handshake activity.
+    for (int pass = quick ? 0 : 1; pass <= 1; ++pass) {
+        bool silent = true;
+        for (int rate : rates) {
+            if (current != rate) {
+                const auto err = uart_set_baudrate(config_.uart_num, rate);
+                if (err != ESP_OK) return err;
+                current = rate;
+            }
+            std::string response;
+            const auto err = SendAtWithRetry("AT", response, pass ? 500 : 250, pass ? 4 : 1);
+            if (err == ESP_OK) {
+                detect_baud_rate_ = rate;
+                return ESP_OK;
+            }
+            if (err != ESP_ERR_TIMEOUT || !response.empty()) silent = false;
+            if (err == ESP_ERR_NO_MEM || err == ESP_ERR_INVALID_STATE) return err;
+        }
+        if (silent && !srdy_seen_.load() && !IsSrdyLow()) {
+            silent_probe_ = true;
+            return ESP_ERR_NOT_FOUND;
         }
     }
     return ESP_FAIL;
@@ -1706,8 +1731,19 @@ esp_err_t UartEthModem::RunNormalModeInitSequence() {
         return ret;
     }
 
+    // Last resort only. Verify that the modem is still unregistered on
+    // the original SIM after the transport restart, before cycling RF.
+    if (config_.recover_radio && !stop_flag_.load() && !wifi_setting_airplane_mode() &&
+        RefreshRegistration() == ESP_OK && !registered_.load() &&
+        !mypaper::board::s31::phone::busy() && !mypaper::board::s31::phone::incoming_check_pending() &&
+        !mypaper::board::s31::sms::has_pending_work() && !stop_flag_.load() &&
+        !wifi_setting_airplane_mode()) {
+        const auto off = SendAt("AT+CFUN=0", resp, 8000);
+        ESP_LOGW(kTag, "recovery: radio off=%s", esp_err_to_name(off));
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
     // Enter full functionality mode (CFUN=1)
-    ret = SendAt("AT+CFUN=1", resp, 3000);
+    ret = SendAt("AT+CFUN=1", resp, config_.recover_radio ? 15000 : 3000);
     if (ret != ESP_OK) {
         ESP_LOGE(kTag, "Failed to enter full functionality mode");
         SetNetworkEvent(UartEthModemEvent::ErrorInitFailed, "Failed to enter full functionality mode (CFUN=1)");
@@ -1727,6 +1763,7 @@ esp_err_t UartEthModem::RunNormalModeInitSequence() {
     ESP_LOGI(kTag, "Querying modem info...");
     QueryModemInfo();
 
+    sim_ready_.store(true);
     ESP_LOGI(kTag, "Waiting for network registration...");
     SetNetworkEvent(UartEthModemEvent::Connecting);
 
@@ -1798,6 +1835,27 @@ esp_err_t UartEthModem::StartDataDevice() {
     return ESP_OK;
 }
 
+esp_err_t UartEthModem::RefreshRegistration() {
+    std::string response;
+    const auto result = SendAt("AT+CEREG?", response, 1000);
+    if (result != ESP_OK) return result;
+    // HandleAtResponse already updated registered_ before waking SendAt.
+    const auto p = response.find("+CEREG:");
+    int mode, status;
+    if (p == std::string::npos ||
+        sscanf(response.c_str() + p, "+CEREG: %d,%d", &mode, &status) != 2)
+        return ESP_ERR_INVALID_RESPONSE;
+    if (status == 3) return ESP_ERR_INVALID_STATE; // Explicit denial, not a signal outage.
+    return status >= 0 && status <= 5 ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+}
+
+void UartEthModem::InvalidateData() {
+    (void)SetDataEnabled(false);
+    handshake_done_.store(false);
+    xEventGroupClearBits(event_group_, kEventHandshakeDone);
+    data_stale_.store(false);
+}
+
 esp_err_t UartEthModem::SetDataEnabled(bool enabled) {
     if (data_enabled_.load() == enabled) return ESP_OK;
     if (!enabled) {
@@ -1813,11 +1871,13 @@ esp_err_t UartEthModem::SetDataEnabled(bool enabled) {
         return ESP_OK;
     }
     if (!registered_.load() || !initialized_.load() || stop_flag_.load()) return ESP_ERR_INVALID_STATE;
+    if (data_stale_.load()) InvalidateData();
+    if (!handshake_done_.load()) {
+        const auto result = StartDataDevice();
+        if (result != ESP_OK) return result;
+    }
+    if (!registered_.load() || data_stale_.load()) return ESP_ERR_INVALID_STATE;
     if (!eth_netif_) {
-        if (!handshake_done_.load()) {
-            const auto result = StartDataDevice();
-            if (result != ESP_OK) return result;
-        }
         const auto result = InitDataNetif();
         if (result != ESP_OK) return result;
     }
@@ -1935,7 +1995,9 @@ void UartEthModem::SetMrdy(MrdyLevel level) {
 
 // Check if SRDY is low (slave is busy/has data)
 bool UartEthModem::IsSrdyLow() {
-    return gpio_get_level(config_.srdy_pin) == 0;
+    const bool low = gpio_get_level(config_.srdy_pin) == 0;
+    if (low) srdy_seen_.store(true);
+    return low;
 }
 
 // Send ACK pulse: MRDY high for 50us
@@ -2008,7 +2070,7 @@ void UartEthModem::SetNetworkEvent(UartEthModemEvent event, const std::string& d
 
 bool UartEthModem::HasDataLink() const {
     esp_netif_ip_info_t ip{};
-    return data_enabled_.load() && data_link_configured_.load() && registered_.load() && eth_netif_ &&
+    return !data_stale_.load() && data_enabled_.load() && data_link_configured_.load() && registered_.load() && eth_netif_ &&
         esp_netif_is_netif_up(eth_netif_) && esp_netif_get_ip_info(eth_netif_, &ip) == ESP_OK && ip.ip.addr != 0;
 }
 
@@ -2046,7 +2108,8 @@ void UartEthModem::IpEventHandler(void* arg, esp_event_base_t event_base,
 
     if (event_base == IP_EVENT && event_id == IP_EVENT_ETH_GOT_IP) {
         const auto *event = static_cast<ip_event_got_ip_t *>(event_data);
-        if (self->stop_flag_.load() || !self->data_enabled_.load() ||
+        if (self->stop_flag_.load() || !self->data_enabled_.load() || self->data_stale_.load() ||
+            !self->registered_.load() ||
             wifi_setting_get_network_mode() != WIFI_SETTING_NETWORK_CELLULAR ||
             !event || event->esp_netif != self->eth_netif_ ||
             !event->ip_info.ip.addr) return;

@@ -102,9 +102,7 @@ private:
     off_t _saved_bytes = 0;
     std::string _path;
     State _state = State::Ready;
-    int _voltage = 0;
-    int _current = 0;
-    int _level = -1;
+    m5::s31_battery::Sample _gauge;
     int64_t _started_us = 0;
     int64_t _next_sample_us = 0;
     int64_t _elapsed_s = 0;
@@ -113,9 +111,7 @@ private:
 
     void read_gauge()
     {
-        _level = M5.Power.getBatteryLevel();
-        _voltage = M5.Power.getBatteryVoltage();
-        _current = M5.Power.getBatteryCurrent();
+        _gauge = M5.Power.sample();
     }
 
     void adjust(int delta)
@@ -183,20 +179,19 @@ private:
 
     void take_sample(bool stopping = false)
     {
-        // getBatteryLevel()/getBatteryVoltage() share the cached gauge sample.
-        const int level = M5.Power.getBatteryLevel();
-        const int voltage = M5.Power.getBatteryVoltage();
-        const int current = M5.Power.getBatteryCurrent();
+        const auto sample = M5.Power.sample();
+        const int level = sample.level, voltage = sample.mv, current = sample.ma;
         const time_t timestamp = std::time(nullptr);
         _elapsed_s = (esp_timer_get_time() - _started_us) / 1000000;
         char iso[24] = {};
         tm utc{};
         if (gmtime_r(&timestamp, &utc))
             std::strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &utc);
-        char row[128];
-        const int size = std::snprintf(row, sizeof(row), "%lld,%s,%lld,%d,%d,%d\n",
+        char row[192];
+        const int size = std::snprintf(row, sizeof(row), "%lld,%s,%lld,%d,%d,%d,%s,%s,%d,%d,%d,%d,%d\n",
             static_cast<long long>(timestamp), iso, static_cast<long long>(_elapsed_s),
-            voltage, current, level);
+            voltage, current, level, sample.model, level < 0 ? "unknown" : sample.chip ? "chip" : "voltage",
+            sample.soc, sample.estimated, sample.design, sample.fcc, sample.remaining);
         const char *stage = "format";
         int failure = EOVERFLOW;
         if (size > 0 && size < int(sizeof(row))) {
@@ -219,9 +214,7 @@ private:
             return;
         }
         if (!_sample_count) ESP_LOGI(TAG, "battery test log: %s", _path.c_str());
-        _level = level;
-        _voltage = voltage;
-        _current = current;
+        _gauge = sample;
         ++_sample_count;
         ESP_LOGI(TAG,
                  "sample=%u elapsed_s=%lld voltage=%d mV current=%d mA level=%d%%",
@@ -288,13 +281,20 @@ private:
             _state == State::Completed ? TextId::BatteryTestCompleted :
             _state == State::Stopped ? TextId::Stopped :
             _state == State::Error ? TextId::BatteryTestError : TextId::BatteryTestReady;
-        item(TextId::BatteryTestState, tr(state), 424);
-        item(TextId::BatteryLevel, _level >= 0 ? std::to_string(_level) + "%" : "--", 502);
-        item(TextId::BatteryVoltage, _level >= 0 ? std::to_string(_voltage) + " mV" : "--", 580);
-        item(TextId::BatteryCurrent, _level >= 0 ? std::to_string(_current) + " mA" : "--", 658);
-        item(TextId::BatteryTestSamples, std::to_string(_sample_count), 736);
-        if (!running) item(TextId::BatteryTestElapsed, duration_text(_elapsed_s), 814);
-        else center(tr(TextId::BatteryTestInterval), width/2, 814, px, width-2*PAD);
+        const auto &g = _gauge;
+        auto pct = [](int n) { return n < 0 ? std::string("--") : std::to_string(n) + "%"; };
+        item(TextId::BatteryTestState, tr(state), 402);
+        item(TextId::BatteryGauge, g.level < 0 ? "--" : std::string(g.model) + " / " +
+            (g.chip ? "SOC" : tr(TextId::BatteryEstimateMode)), 455);
+        item(TextId::BatteryLevel, pct(g.level), 508);
+        item(TextId::BatterySoc, pct(g.soc) + " / " + pct(g.estimated), 561);
+        item(TextId::BatteryCapacityPair, g.fcc > 0 && g.remaining >= 0 ?
+            std::to_string(g.remaining) + " / " + std::to_string(g.fcc) + " mAh" : "--", 614);
+        item(TextId::BatteryVoltage, g.level >= 0 ? std::to_string(g.mv) + " mV" : "--", 667);
+        item(TextId::BatteryCurrent, g.level >= 0 ? std::to_string(g.ma) + " mA" : "--", 720);
+        item(TextId::BatteryTestSamples, std::to_string(_sample_count), 773);
+        if (!running) item(TextId::BatteryTestElapsed, duration_text(_elapsed_s), 826);
+        else center(tr(TextId::BatteryTestInterval), width/2, 826, px, width-2*PAD);
         if (!_path.empty()) {
             center(LOG_DIR, width/2, 875, 24, width-2*PAD);
             center(_path.substr(_path.find_last_of('/') + 1), width/2, 918, 24, width-2*PAD);

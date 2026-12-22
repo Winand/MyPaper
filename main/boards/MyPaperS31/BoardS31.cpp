@@ -62,6 +62,9 @@ HardwareInitResult initialize_hardware(bool usb_transfer_mode) {
     const bool display_ready = s31::display().init_without_reset(false);
     if (display_ready) s31::display().setRotation(0);
     M5.Rtc.begin();
+#if CONFIG_MYPAPER_S31_CELLULAR
+    if (display_ready && !usb_transfer_mode) cellular_network_prepare_boot();
+#endif
     // CX25601N registers survive esp_restart(). Normal UI and USB Device boots
     // must restore charging before optional audio Host can take ownership.
     if (s31_charger_restore_at_boot() != ESP_OK)

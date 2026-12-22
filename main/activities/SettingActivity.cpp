@@ -2,6 +2,9 @@
 #include "ui/BookshelfPreferences.h"
 #include "activities/OpdsActivity.h"
 #include <sdkconfig.h>
+#if CONFIG_IDF_TARGET_ESP32S31
+#include "boards/MyPaperS31/BootHardware.h"
+#endif
 #include "activities/SystemFontSettingsActivity.h"
 #include "activities/ReaderBackgroundPickerActivity.h"
 #include "ui/standby_wallpaper.h"
@@ -2482,7 +2485,8 @@ private:
 
 #endif
 
-class RestoreDefaultsActivity final : public StatusBarActivity {
+template<bool Rescan>
+class RestartConfirmationActivity final : public StatusBarActivity {
 public:
     void on_create() override { draw(); }
     bool on_touch(const TouchEvent &event) override
@@ -2515,9 +2519,13 @@ private:
     void restore()
     {
         M5.Display.waitDisplay();
-        const esp_err_t result = settings_restore_defaults();
+        esp_err_t result = ESP_ERR_NOT_SUPPORTED;
+        if constexpr (!Rescan) result = settings_restore_defaults();
+#if CONFIG_IDF_TARGET_ESP32S31
+        else result = s31_probe::clear();
+#endif
         if (result == ESP_OK) esp_restart();
-        ESP_LOGE(TAG, "restore defaults failed: %s", esp_err_to_name(result));
+        ESP_LOGE(TAG, "restart preparation failed: %s", esp_err_to_name(result));
         _failed = true;
         _confirm = false;
         draw();
@@ -2530,10 +2538,10 @@ private:
         M5.Display.startWrite();
         M5.Display.setEpdMode(epd_mode_t::epd_text);
         M5.Display.fillScreen(TFT_WHITE);
-        draw_header(text(TextId::RestoreDefaults));
-        system_font::draw_center(M5.Display, text(TextId::RestoreDefaultsWarning), width / 2, 150, TFT_BLACK);
-        system_font::draw_center(M5.Display, text(TextId::RestoreDefaultsKeep), width / 2, 230, TFT_BLACK);
-        system_font::draw_center(M5.Display, text(TextId::RestoreDefaultsDetail), width / 2, 310, TFT_BLACK);
+        draw_header(text(Rescan ? TextId::HardwareRescan : TextId::RestoreDefaults));
+        system_font::draw_center(M5.Display, text(Rescan ? TextId::HardwareRescanPrompt : TextId::RestoreDefaultsWarning), width / 2, 150, TFT_BLACK);
+        system_font::draw_center(M5.Display, text(Rescan ? TextId::HardwareRescanKeep : TextId::RestoreDefaultsKeep), width / 2, 230, TFT_BLACK);
+        system_font::draw_center(M5.Display, text(Rescan ? TextId::HardwareRescanDetail : TextId::RestoreDefaultsDetail), width / 2, 310, TFT_BLACK);
         const int button_w = (width - 60) / 2;
         for (int i = 0; i < 2; ++i) {
             const int x = 20 + i * (button_w + 20);
@@ -2541,15 +2549,17 @@ private:
             M5.Display.fillRect(x, 420, button_w, 100, selected ? TFT_BLACK : TFT_WHITE);
             M5.Display.drawRect(x, 420, button_w, 100, TFT_BLACK);
             system_font::draw_center(M5.Display,
-                text(i ? TextId::RestoreDefaultsRestart : TextId::Cancel),
+                text(i ? (Rescan ? TextId::HardwareRestart : TextId::RestoreDefaultsRestart) : TextId::Cancel),
                 x + button_w / 2, 420 + (100 - system_font::line_height()) / 2,
                 selected ? TFT_WHITE : TFT_BLACK);
         }
-        if (_failed) system_font::draw_center(M5.Display, text(TextId::RestoreDefaultsFailed), width / 2, 570, TFT_BLACK);
+        if (_failed) system_font::draw_center(M5.Display, text(Rescan ? TextId::HardwareRescanFailed : TextId::RestoreDefaultsFailed), width / 2, 570, TFT_BLACK);
         M5.Display.display();
         M5.Display.endWrite();
     }
 };
+
+using RestoreDefaultsActivity = RestartConfirmationActivity<false>;
 
 #if CONFIG_IDF_TARGET_ESP32S31
 namespace standby = mypaper::board::s31::standby;
@@ -3611,6 +3621,7 @@ private:
             info(TextId::FlashSize, esp_flash_get_size(nullptr, &flash) == ESP_OK ? capacity(flash) : "--");
             info(TextId::PsramSize, capacity(esp_psram_get_size()));
             add(TextId::BtVersionQuery, _bt_version, [this] { run_audio_probe(0); }, false);
+            add(TextId::HardwareRescan, {}, push<RestartConfirmationActivity<true>>);
             break;
         }
 #endif

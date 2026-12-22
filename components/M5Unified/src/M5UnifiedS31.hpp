@@ -4,6 +4,8 @@
 #include "utility/power/BQ27220_Class.hpp"
 #include "utility/rtc/PCF8563_Class.hpp"
 #include <ctime>
+#include <atomic>
+#include "utility/power/S31Battery.hpp"
 
 namespace m5 {
 // Minimal application facade, not an emulation of the P4 hardware. Display
@@ -37,17 +39,21 @@ public:
     int getBatteryCurrent(); // mA, positive charge / negative discharge
     bool isCharging();
     void update();
+    s31_battery::Sample sample();
+    bool configuring() const { return state_.load()==State::Busy; }
+    void resume();
 private:
+    enum class State { Probe, Busy, Verify, Ready, Fallback };
+    s31_battery::CapacityCheck check_;
+    std::atomic<State> state_{State::Probe};
     BQ27220_Class gauge_;
-    bool initialized_ = false;
-    uint32_t last_attempt_ = 0, last_valid_ = 0, last_step_ = 0, full_since_ = 0;
-    uint32_t sample_interval_ = 1000;
-    uint32_t last_log_ = 0;
-    bool full_pending_ = false;
-    uint16_t voltage_ = 0;
-    int16_t current_ = 0;
-    int level_ = -1, direction_ = 0;
-    int samples_[60] = {}, sum_ = 0, sample_pos_ = 0;
+    I2C_Device cx_{0x18,100000};
+    bool initialized_=false, cx_mode_=false, have_bq_=false;
+    uint32_t last_attempt_=0, last_valid_=0, last_log_=0, sample_interval_=1000;
+    s31_battery::Filter filter_;
+    s31_battery::Sample sample_;
+    bool readCx(s31_battery::Sample &s);
+    void startConfig();
 };
 class M5Unified {
 public:

@@ -23,6 +23,7 @@ typedef struct {
 
 #if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_MYPAPER_S31_CELLULAR
 // Normal system boot only, before any network worker starts. No registration.
+void cellular_network_prepare_boot(void);
 esp_err_t cellular_network_probe_at_boot(void);
 bool cellular_network_available(void); // Cached physical detection, not SIM/IP.
 esp_err_t cellular_network_load_config(void);

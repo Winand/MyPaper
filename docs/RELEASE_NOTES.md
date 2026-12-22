@@ -8,7 +8,12 @@ Metalio-E-INK4-Plus · ESP32-S31 · 16 MB Flash
 
 ## 简体中文
 
-支持俄语界面和中英俄键盘。电量测试可手动启停、设置终止电量，每分钟保存一次 CSV 采样。改进了 USB 传输退出判断、电量显示和语音转写错误提示。
+**v1.1.0 更新**
+
+- 书架支持分组、批量管理、搜索和排序，可添加 OPDS 书库并搜索、下载书籍。
+- 支持打开 FB2.ZIP 书籍，解压内容缓存在 SD 卡。
+- 改进 BQ27220 电量显示，缓存摄像头和 4G 基带检测结果。可在「关于本机」重新检测硬件。
+- 增加 4G 断线自动恢复和短信增量同步。升级后首次打开短信可能需要完整读取一次。
 
 **首次安装建议下载两个包。** 已配置好 SD 卡、只升级系统时，通常只需要离线刷机包。
 
@@ -25,7 +30,12 @@ Metalio-E-INK4-Plus · ESP32-S31 · 16 MB Flash
 
 ## 繁體中文
 
-支援俄語介面和中英俄鍵盤。電量測試可手動啟停、設定終止電量，每分鐘儲存一次 CSV 取樣。改善了 USB 傳輸退出判斷、電量顯示和語音轉寫錯誤提示。
+**v1.1.0 更新**
+
+- 書架支援分組、批次管理、搜尋和排序，可新增 OPDS 書庫並搜尋、下載書籍。
+- 支援開啟 FB2.ZIP 書籍，解壓縮內容快取於 SD 卡。
+- 改善 BQ27220 電量顯示，快取相機與 4G 數據機的偵測結果。可在「關於本機」重新偵測硬體。
+- 新增 4G 斷線自動復原及簡訊增量同步。升級後首次開啟簡訊可能需要完整讀取一次。
 
 **首次安裝建議下載兩個壓縮檔。** 若 SD 卡已設定完成，只更新系統時，通常只需下載離線刷機包。
 
@@ -42,7 +52,12 @@ SD 卡若已有資料，請先備份並依需求合併，避免覆寫個人檔�
 
 ## English
 
-Includes a Russian interface and configurable Chinese, English and Russian keyboards. Start and stop battery tests manually or set a cutoff level. Samples are saved to CSV every minute. USB eject detection, battery indicators and transcription errors have also been improved.
+**New in v1.1.0**
+
+- Group, search, sort and manage books in batches. Add OPDS catalogs to find and download books.
+- Open FB2.ZIP books with an SD card extraction cache.
+- Improved BQ27220 battery readings and faster startup with cached camera and 4G modem detection. Rescan hardware from About Device.
+- Added automatic 4G recovery and incremental SMS sync. The first inbox refresh after upgrading may require a full scan.
 
 **Download both archives for first-time setup.** If your SD card is already set up, a system update usually requires only the offline flasher.
 
@@ -59,7 +74,12 @@ Back up an existing card and merge only the files you need. **Use `BH1098-dongle
 
 ## Русский
 
-Добавлены русский интерфейс и настраиваемые клавиатуры для китайского, английского и русского языков. Тест батареи можно запускать и останавливать вручную или задать порог заряда. Данные сохраняются в CSV каждую минуту. Улучшены определение извлечения USB-накопителя, индикатор заряда и сообщения об ошибках распознавания речи.
+**Что нового в v1.1.0**
+
+- Добавлены группы книг, массовые операции, поиск и сортировка. В каталогах OPDS можно искать и скачивать книги.
+- Книги FB2.ZIP распаковываются в кэш на SD-карте.
+- Улучшена индикация заряда BQ27220. Для ускорения запуска сохраняются результаты проверки камеры и модема 4G. Повторная проверка доступна в разделе «Об устройстве».
+- Добавлены автоматическое восстановление связи 4G и синхронизация новых SMS. При первом открытии после обновления может потребоваться полное чтение сообщений.
 
 **Для первой установки скачайте оба архива.** Если SD-карта уже подготовлена, для обновления системы обычно достаточно архива с прошивкой.
 

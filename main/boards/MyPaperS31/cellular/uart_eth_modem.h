@@ -100,6 +100,7 @@ public:
         gpio_num_t srdy_pin = GPIO_NUM_NC;   // Slave Ready (RI, low=busy)
         size_t rx_buffer_count = 4;          // Number of DMA RX buffers
         size_t rx_buffer_size = 1600;        // Size of each DMA RX buffer
+        bool recover_radio = false;
         int sim_slot = -1;                  // -1 keeps modem choice, 0 external, 1 internal
     };
 
@@ -131,7 +132,10 @@ public:
     esp_err_t Start();
     // Synchronous hardware-only probe. Uses framed AT + MRDY/SRDY, then
     // tears down transport; never configures SIM, registers or creates netif.
-    esp_err_t Probe(esp_err_t *radio_off_result = nullptr);
+    esp_err_t Probe(esp_err_t *radio_off_result = nullptr, bool quick = false);
+    int detectedBaud() const { return detect_baud_rate_; }
+    bool silentProbe() const { return silent_probe_; }
+
 
     /**
     * @brief Stop the modem
@@ -176,6 +180,10 @@ public:
     int GetSimSlot() const { return sim_slot_.load(); }
     bool IsRegistered() const { return registered_.load(); }
     bool HasDataLink() const;
+    bool DataStale() const { return data_stale_.load(); }
+    bool HasSim() const { return sim_ready_.load(); }
+    esp_err_t RefreshRegistration();
+    void InvalidateData();
     bool IsDataEnabled() const { return data_enabled_.load(); }
     // Called by the cellular worker after radio initialization.
     esp_err_t SetDataEnabled(bool enabled);
@@ -205,6 +213,7 @@ private:
     esp_err_t StartTransport(bool initialize_network);
     std::atomic<int> sim_slot_{-1};
     std::atomic<bool> registered_{false};
+    std::atomic<bool> sim_ready_{false}, data_stale_{false};
     esp_err_t ConfigureSimSlot();
     esp_err_t StartDataDevice();
     // Frame type
@@ -325,7 +334,7 @@ private:
     bool CheckSimCard();
     bool WaitForRegistration(uint32_t timeout_ms);
     void QueryModemInfo();
-    esp_err_t AtDetect();
+    esp_err_t AtDetect(bool quick = false);
 
     // GPIO control (low level = busy)
     void SetMrdy(MrdyLevel level);
@@ -352,6 +361,8 @@ private:
     Config config_;
     // ISR 只读此副本（对象在堆/DRAM）；勿在 ISR 里读 config_
     gpio_num_t srdy_pin_isr_ = GPIO_NUM_NC;
+    bool silent_probe_ = false;
+    std::atomic<bool> srdy_seen_{false};
     int detect_baud_rate_ = 0;
 
     // Network initialization flag (atomic for thread safety)

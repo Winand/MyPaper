@@ -1,5 +1,6 @@
 #include "M5UnifiedS31.hpp"
 #include <esp_log.h>
+#include "utility/power/S31GaugeConfig.hpp"
 #include <algorithm>
 #include <iterator>
 #include "utility/rtc/RtcCalendar.hpp"
@@ -74,72 +75,111 @@ bool S31SystemClock::armWakeAlarm(time_t utc) {
 
 bool S31Power::begin() {
     if (initialized_) return true;
-    // Share LGFX's existing bus/lock; never install another IDF I2C driver.
     if (!In_I2C.begin(static_cast<i2c_port_t>(1), 0, 1)) return false;
-    initialized_ = true;
-    last_attempt_ = lgfx::millis();
-    uint16_t mv = 0;
-    const bool ok = gauge_.beginReadOnly(mv);
-    if (ok) {
-        ESP_LOGI("S31_BATTERY", "BQ27220 @0x55 read-only ready: voltage=%u mV", mv);
-        // Populate level/current before the first header is drawn. Probing
-        // voltage alone leaves level_=-1 until the one-second idle poll.
-        last_attempt_ = lgfx::millis() - sample_interval_;
-        update();
-    } else {
-        sample_interval_ = 30000;
-        ESP_LOGW("S31_BATTERY", "BQ27220 unavailable; battery remains unknown, retry on status read");
-    }
-    return ok;
+    initialized_=true;
+    resume();
+    return sample_.level>=0;
 }
+
+void S31Power::resume() {
+    filter_.reset();
+    sample_interval_=1000;
+    last_attempt_=lgfx::millis()-sample_interval_;
+    update();
+}
+
+void S31Power::startConfig() {
+    state_=State::Busy;
+    if (xTaskCreate([](void *arg) {
+        auto *self=static_cast<S31Power*>(arg);
+        s31_config::GaugeConfig config(self->gauge_);
+        const bool ok=config.configure();
+        self->check_={config.seeded,0};
+        ESP_LOGI("S31_BATTERY","BQ27220 config=%s",!ok?"voltage fallback":
+                 config.verify_pending?"awaiting capacity":"verified");
+        self->state_=!ok ? State::Fallback : config.verify_pending ? State::Verify : State::Ready;
+        vTaskDelete(nullptr);
+    }, "bq_init",4096,this,2,nullptr)!=pdPASS) {
+        state_=State::Fallback;
+        ESP_LOGW("S31_BATTERY","No memory for gauge setup, using voltage");
+    }
+}
+
+bool S31Power::readCx(s31_battery::Sample &s) {
+    uint8_t id,state,v[2],i[2];
+    if (!cx_.readRegister(0,&id,1) || id!=1 || !cx_.readRegister(9,&state,1)) return false;
+    if (state==2) {
+        if (!cx_.writeRegister8(0x90,0) || !cx_.writeRegister8(0x91,0x55) ||
+            !cx_.writeRegister8(8,0x26) || !cx_.writeRegister8(8,6)) return false;
+        return false; // Recheck active state at next poll without blocking UI.
+    }
+    if ((state!=8 && state!=16) || !cx_.readRegister(2,v,2) || !cx_.readRegister(14,i,2)) return false;
+    s.model="CX2271";
+    s.mv=(((int(v[0]&63)<<8)|v[1])*73242+50000)/100000;
+    s.ma=int16_t((int(i[0])<<8)|i[1])*3662/10000; // 10 mOhm
+    return s.validVoltage();
+}
+
 void S31Power::update() {
-    if (!initialized_ || M5.Display.displayBusy()) return;
-    const uint32_t now = lgfx::millis();
-    // No polling task: idle service/status reads share one cached sample. Failed devices
-    // retry at most every 30 seconds, not on each getter/frame.
-    if (now - last_attempt_ < sample_interval_) return;
-    last_attempt_ = now;
-    uint16_t mv; int16_t ma;
-    if (!gauge_.readMeasurement(mv, ma)) {
-        full_pending_ = false;
-        sample_interval_ = 30000;
-        ESP_LOGW("S31_BATTERY", "read failed; retaining last sample for at most 120 s");
+    if (!initialized_ || configuring() || M5.Display.displayBusy()) return;
+    const uint32_t now=lgfx::millis();
+    if (now-last_attempt_<sample_interval_) return;
+    last_attempt_=now;
+    s31_battery::Sample s;
+    uint8_t data[0x3e - 8];
+    bool setup=false;
+    if (!cx_mode_ && gauge_.readRegister(8,data,sizeof(data))) {
+        have_bq_=true;
+        s.decode(data);
+        if (state_==State::Ready && s.design==s31_battery::factory_mah) state_=State::Probe;
+        setup=state_==State::Probe && s.mv>3300 && s.validVoltage() &&
+              (s.design==s31_battery::design_mah || s.design==s31_battery::factory_mah);
+    } else if (!cx_mode_) {
+        uint16_t mv; int16_t ma;
+        if (gauge_.readMeasurement(mv,ma)) {
+            have_bq_=true;
+            s.mv=mv; s.ma=ma; s.model="BQ27220";
+        }
+    }
+    if (!have_bq_ && readCx(s)) cx_mode_=true;
+    if (state_==State::Verify) {
+        if (check_.observe(s)) {
+            s31_config::GaugeConfig::saveVerified();
+            state_=State::Ready;
+            last_log_=0;
+            ESP_LOGI("S31_BATTERY","operation=gauge_config result=verified design_mah=%d fcc_mah=%d soc=%d",
+                     s.design,s.fcc,s.soc);
+        } else if (now-last_log_>=30000) {
+            ESP_LOGW("S31_BATTERY","capacity pending sealed=%d design=%d fcc=%d remaining=%d soc=%d",
+                     s.sealed,s.design,s.fcc,s.remaining,s.soc);
+            last_log_=now;
+        }
+    }
+    if (!s.validVoltage()) {
+        filter_.interrupted();
+        sample_interval_=have_bq_ || cx_mode_ ? 3000 : 10000;
+        ESP_LOGW("S31_BATTERY","Invalid measurement, retry in %u ms",unsigned(sample_interval_));
         return;
     }
-    voltage_ = mv; current_ = ma; last_valid_ = now;
-    const int raw = std::clamp((int(mv) - 3300) * 100 / 1030, 0, 100);
-    if (level_ < 0) { std::fill(std::begin(samples_), std::end(samples_), raw); sum_ = raw * 60; }
-    sum_ += raw - samples_[sample_pos_]; samples_[sample_pos_] = raw;
-    sample_pos_ = (sample_pos_ + 1) % 60;
-    int target = (sum_ + 30) / 60;
-    if (mv >= 4330) { if (!full_pending_) full_since_ = now; full_pending_ = true; }
-    else full_pending_ = false;
-    const bool full = full_pending_ && now - full_since_ >= 30000;
-    if (target == 100 && !full) target = 99;
-    if (level_ == 100 && mv >= 4280) target = 100;
-    const int dir = ma > 5 ? 1 : (ma < -5 ? -1 : 0);
-    if (level_ < 0) { level_ = target; last_step_ = now; }
-    else {
-        if (dir != direction_) last_step_ = now;
-        if (now - last_step_ >= 30000) {
-            if (dir > 0 && target > level_) ++level_;
-            else if (dir <= 0 && target < level_) --level_;
-            last_step_ = now;
-        }
-        if (full && target == 100 && level_ >= 99) level_ = 100;
+    sample_interval_=1000;
+    last_valid_=now;
+    filter_.apply(s,now,state_==State::Ready);
+    if (!last_log_ || now-last_log_>=30000 || s.chip!=sample_.chip || setup) {
+        ESP_LOGI("S31_BATTERY","voltage=%d mV current=%d mA level=%d%% source=%s gauge=%s soc=%d estimate=%d design=%d fcc=%d remaining=%d",
+                 s.mv,s.ma,s.level,s.chip?"chip":"voltage",s.model,s.soc,s.estimated,s.design,s.fcc,s.remaining);
+        last_log_=now;
     }
-    direction_ = dir; sample_interval_ = 1000;
-    if (!last_log_ || now - last_log_ >= 30000) {
-        last_log_ = now;
-        ESP_LOGI("S31_BATTERY", "voltage=%u mV current=%d mA level=%d%% source=voltage-estimate", mv, ma, level_);
-    }
+    sample_=s;
+    if (setup) startConfig();
 }
-int S31Power::getBatteryLevel() {
+
+s31_battery::Sample S31Power::sample() {
     update();
-    return level_ >= 0 && lgfx::millis() - last_valid_ <= 120000 ? level_ : -1;
+    return lgfx::millis()-last_valid_<=120000 ? sample_ : s31_battery::Sample{};
 }
-int S31Power::getBatteryVoltage() { return getBatteryLevel() >= 0 ? voltage_ : 0; }
-int S31Power::getBatteryCurrent() { return getBatteryLevel() >= 0 ? current_ : 0; }
-bool S31Power::isCharging() { return getBatteryLevel() >= 0 && current_ > 5; }
+int S31Power::getBatteryLevel() { return sample().level; }
+int S31Power::getBatteryVoltage() { return sample().mv; }
+int S31Power::getBatteryCurrent() { return sample().ma; }
+bool S31Power::isCharging() { return sample().charging(); }
 }
 m5::M5Unified M5;

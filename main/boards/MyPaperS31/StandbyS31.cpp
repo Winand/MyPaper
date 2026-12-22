@@ -977,7 +977,7 @@ bool service() {
     }
 #endif
     if (manager.is_blocked() || M5.Display.displayBusy() || touch_input_needs_fast_poll()
-        || !manager.can_standby() || control_center_radio_busy()
+        || M5.Power.configuring() || !manager.can_standby() || control_center_radio_busy()
         || wifi_setting_background_busy() || network_time_busy()) return false;
     auto* activity = manager.current();
     if (!activity) { pending = false; return false; }
@@ -1160,6 +1160,7 @@ bool service() {
     keys::resume_after_sleep(); // Swallow the wake key until its release.
     cellular_network_resume();
     restore_bluetooth();
+    M5.Power.resume();
     activity->on_standby_resume();
     if (wifi_connected || wifi_setting_get_power_mode() == WIFI_SETTING_POWER_ALWAYS_ON)
         wifi_setting_resume_saved_async();

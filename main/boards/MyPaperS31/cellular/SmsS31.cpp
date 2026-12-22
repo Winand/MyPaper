@@ -1,4 +1,8 @@
 #include "SmsS31.h"
+#include "SmsSync.h"
+#include "SmsInboxS31.h"
+#include <esp_heap_caps.h>
+#include <new>
 
 #include "PhoneCallS31.h"
 #include "NotificationsS31.h"
@@ -45,6 +49,7 @@ std::condition_variable request_changed;
 Request *pending = nullptr;
 std::atomic<bool> ready{false}, new_message{false};
 std::atomic<uint32_t> receive_revision{0}, alerted_revision{0};
+std::atomic<uint32_t> processed_revision{0};
 std::atomic<bool> mailbox_check_requested{false}, mailbox_check_running{false};
 
 struct SmsStore {
@@ -59,6 +64,55 @@ struct MailboxStatus {
     bool operator==(const MailboxStatus&) const = default;
 };
 
+namespace sync_sms = nt26::sms_sync;
+using sync_sms::Inbox;
+std::mutex inbox_mutex, indications_mutex;
+Inbox *inbox = nullptr; // The cellular worker is the only writer.
+sync_sms::Indications indications;
+bool checked = false;
+bool sync_pending = false;
+unsigned sync_retries = 0;
+
+bool bind_inbox(UartEthModem &modem, const MailboxStatus &status)
+{
+    const auto id = sync_sms::scope(modem.GetIccid(), sync_sms::store(status.read.name));
+    std::lock_guard<std::mutex> lock(inbox_mutex);
+    const bool changed = !checked || !inbox || inbox->identity != id;
+    checked = true;
+    if (!inbox) {
+        auto *memory = heap_caps_malloc(sizeof(Inbox), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!memory) return true;
+        inbox = new (memory) Inbox;
+    }
+    if (changed) {
+        inbox->identity = id;
+        sync_sms::load_inbox_cache(*inbox);
+    }
+    return changed;
+}
+
+void persist_inbox()
+{
+    if (inbox && inbox->complete && inbox->identity && !sync_sms::save_inbox_cache(*inbox))
+        ESP_LOGW("S31_SMS", "inbox SD write failed; using RAM snapshot");
+}
+
+void forget_slot(int index)
+{
+    if (!inbox) return;
+    {
+        std::lock_guard<std::mutex> lock(inbox_mutex);
+        if (inbox->used > inbox->count) inbox->complete = false;
+        auto *items = inbox->messages;
+        auto *end = std::remove_if(items, items + inbox->count,
+                                   [index](const auto &item) { return item.index == index; });
+        inbox->count = size_t(end - items);
+        if (inbox->used) --inbox->used;
+    }
+    persist_inbox();
+    new_message.store(true);
+}
+
 MailboxStatus last_mailbox;
 uint32_t last_mailbox_revision = 0;
 bool mailbox_known = false;
@@ -67,7 +121,6 @@ void notify_new_sms(unsigned count)
 {
     mypaper::board::s31::notifications::add_sms(count);
     receive_revision.fetch_add(count);
-    new_message.store(true);
 }
 
 // The cellular worker retains ownership until the caller receives the result.
@@ -130,22 +183,125 @@ void remember_mailbox(const MailboxStatus &status)
 
 void reclaim_inbox_space(UartEthModem &modem, MailboxStatus &status);
 
+bool decode_read(const std::string &response, int index, ml307_sms_message_t &message);
+
+// The UART callback only queues indices. AT reads, decoding and persistence
+// run here, never under the RX lock and never through submit() on this worker.
+void sync_inbox(UartEthModem &modem, const MailboxStatus &status, sync_sms::Indications batch)
+{
+    using namespace mypaper::board::s31;
+    const bool changed = bind_inbox(modem, status);
+    const auto area = sync_sms::store(status.read.name);
+    auto &slots = area == sync_sms::Store::SM ? batch.sm : batch.me;
+    const bool mismatch = area == sync_sms::Store::Other ||
+                          (area == sync_sms::Store::SM ? batch.me.any() : batch.sm.any());
+    const bool had_indication = !batch.empty();
+    const auto start = esp_timer_get_time();
+    unsigned read = 0, added = 0;
+    bool retry = false;
+    const bool infer = inbox && inbox->complete && !had_indication && !mismatch;
+    if (infer) slots = sync_sms::gaps(inbox->messages, inbox->count, inbox->used,
+                                      status.read.used, status.read.slots);
+    unsigned attempts = 0;
+    if (inbox && area != sync_sms::Store::Other) {
+        for (size_t pos = 0; pos < slots.size(); ++pos) {
+            const size_t index = infer ? (pos + 1) % slots.size() : pos;
+            if (!slots.test(index)) continue;
+            if (infer && (inbox->used + added >= status.read.used || attempts++ >= 4)) break;
+            if (index > status.read.slots) { batch.unknown = true; slots.reset(index); continue; }
+            if (phone::busy() || phone::incoming_check_pending() || sms::has_pending_work() ||
+                esp_timer_get_time() - start >= 1000000) break;
+            std::string response;
+            ml307_sms_message_t message{};
+            const auto err = send(modem, "AT+CMGR=" + std::to_string(index), response,
+                                  area == sync_sms::Store::SM ? 2500 : 500);
+            if (err != ESP_OK || !decode_read(response, index, message)) {
+                if (infer) {
+                    if (err == ESP_ERR_TIMEOUT) break;
+                    continue;
+                }
+                if (sync_retries < 2) { retry = true; break; }
+                batch.unknown = true;
+            } else {
+                if (!infer) message.unread = !message.outgoing;
+                std::lock_guard<std::mutex> lock(inbox_mutex);
+                added += sync_sms::upsert(inbox->messages, inbox->count, ML307_SMS_MAX_MESSAGES, message);
+                ++read;
+            }
+            slots.reset(index);
+        }
+    }
+    if (retry) ++sync_retries;
+    else sync_retries = 0;
+    const bool more = !infer && inbox && area != sync_sms::Store::Other && slots.any();
+    if (more) {
+        std::lock_guard<std::mutex> lock(indications_mutex);
+        indications.merge(batch);
+        mailbox_check_requested.store(true);
+    }
+    bool invalidated = false;
+    {
+        std::lock_guard<std::mutex> lock(inbox_mutex);
+        sync_pending = more;
+        if (inbox) {
+            inbox->used += added;
+            if (!more && (mismatch || batch.unknown || inbox->used != status.read.used)) {
+                invalidated = inbox->complete;
+                inbox->complete = false;
+            }
+            // An initially empty inbox or an entirely new batch needs no scan.
+            if (!more && !mismatch && !batch.unknown && inbox->used == status.read.used &&
+                inbox->count == status.read.used) inbox->complete = true;
+        }
+    }
+    if (read && !more) persist_inbox();
+    if (!more) {
+        std::lock_guard<std::mutex> lock(indications_mutex);
+        if (indications.empty()) processed_revision.store(receive_revision.load());
+    }
+    if (had_indication || invalidated || changed || read ||
+        (mailbox_known && status.read.used != last_mailbox.read.used)) new_message.store(true);
+    if (had_indication || read)
+        ESP_LOGI("S31_SMS", "incremental: store=%s read=%u pending=%d time=%ld ms",
+                 status.read.name, read, int(more), long((esp_timer_get_time()-start)/1000));
+}
+
 void check_mailbox(UartEthModem &modem)
 {
+    sync_sms::Indications batch;
+    {
+        std::lock_guard<std::mutex> lock(indications_mutex);
+        batch = indications;
+        indications = {};
+    }
     MailboxStatus status;
     const auto result = read_mailbox_status(modem, status);
     if (result != ESP_OK) {
+        {
+            std::lock_guard<std::mutex> lock(indications_mutex);
+            indications.merge(batch);
+        }
+        if (sync_retries++ < 2) mailbox_check_requested.store(true);
+        else {
+            processed_revision.store(receive_revision.load());
+            std::lock_guard<std::mutex> lock(inbox_mutex);
+            checked = true;
+            sync_pending = false;
+            if (inbox) inbox->complete = false;
+            new_message.store(true);
+        }
         ESP_LOGW("S31_SMS", "background mailbox check failed: %s", esp_err_to_name(result));
         return;
     }
     if (!mailbox_known || status != last_mailbox) log_mailbox_status(status);
-    if (mailbox_known && status.read.used > last_mailbox.read.used &&
+    if (batch.empty() && mailbox_known && status.read.used > last_mailbox.read.used &&
         std::strcmp(status.read.name, last_mailbox.read.name) == 0 &&
         last_mailbox_revision == receive_revision.load()) {
         notify_new_sms(status.read.used - last_mailbox.read.used);
         ESP_LOGI("S31_SMS", "new SMS detected by mailbox check: used=%u", status.read.used);
     }
-    reclaim_inbox_space(modem, status);
+    sync_inbox(modem, status, batch);
+    if (!mailbox_check_requested.load()) reclaim_inbox_space(modem, status);
     remember_mailbox(status);
 }
 
@@ -175,7 +331,7 @@ bool decode_read(const std::string &response, int index, ml307_sms_message_t &me
 }
 
 template <typename Visitor>
-esp_err_t visit_mailbox(UartEthModem &modem, const MailboxStatus &status, unsigned &seen, Visitor visit)
+esp_err_t visit_mailbox(UartEthModem &modem, const MailboxStatus &status, unsigned &seen, Visitor visit, bool reclaim = false)
 {
     using namespace mypaper::board::s31;
     constexpr unsigned max_slots = 256;
@@ -188,6 +344,8 @@ esp_err_t visit_mailbox(UartEthModem &modem, const MailboxStatus &status, unsign
     const auto deadline = esp_timer_get_time() + (sim ? 20000000 : 6000000);
     for (unsigned index = 0; index <= slots && seen < used; ++index) {
         if (phone::busy() || phone::incoming_check_pending()) return ESP_ERR_INVALID_STATE;
+        if (reclaim && (sms::has_pending_work() || sms::receipt_pending()))
+            return ESP_ERR_INVALID_STATE;
         const auto remaining_ms = (deadline - esp_timer_get_time()) / 1000;
         if (remaining_ms < 100) return ESP_ERR_TIMEOUT;
         const auto err = send(modem, "AT+CMGR=" + std::to_string(index), response,
@@ -237,6 +395,17 @@ esp_err_t list_by_index(UartEthModem &modem, Request &job)
     }
     ESP_LOGI("S31_SMS", "index list: used=%u slots=%u read=%u shown=%zu time=%ld ms",
              status.read.used, status.read.slots, seen, count, long((esp_timer_get_time() - started) / 1000));
+    bind_inbox(modem, status);
+    if (inbox) {
+        {
+            std::lock_guard<std::mutex> lock(inbox_mutex);
+            inbox->count = count;
+            inbox->used = status.read.used;
+            std::copy_n(job.messages, count, inbox->messages);
+            inbox->complete = true;
+        }
+        persist_inbox();
+    }
     remember_mailbox(status);
     *job.count = count;
     return ESP_OK;
@@ -285,6 +454,15 @@ esp_err_t remove_slot(UartEthModem &modem, int index, std::string_view expected,
         status = after;
         log_mailbox_status(status);
     }
+    if (success) {
+        if (reused || storage != ESP_OK) {
+            std::lock_guard<std::mutex> lock(inbox_mutex);
+            if (inbox) inbox->complete = false;
+            sms::request_mailbox_check();
+        }
+        forget_slot(index);
+        if (storage == ESP_OK) remember_mailbox(status);
+    }
     return success ? ESP_OK : (verified == ESP_OK ? ESP_ERR_INVALID_RESPONSE : verified);
 }
 
@@ -311,8 +489,11 @@ void reclaim_inbox_space(UartEthModem &modem, MailboxStatus &status)
             oldest = message;
             pdu = body;
             found = true;
-        });
-        if (scanned != ESP_OK || !found) return;
+        }, true);
+        if (scanned != ESP_OK || !found) {
+            if (scanned == ESP_ERR_INVALID_STATE) sms::request_mailbox_check();
+            return;
+        }
 
         const auto result = sms_archive::save_then_reclaim(oldest, pdu, [&] {
             return remove_slot(modem, oldest.index, pdu, status);
@@ -459,15 +640,29 @@ bool observe_urc(std::string_view response)
 {
     // The modem's AT transport may prefix URCs with framing whitespace or
     // append them to a previous response in the same payload.
-    constexpr std::string_view marker = "+CMTI:";
-    unsigned count = 0;
-    for (auto pos = response.find(marker); pos != std::string_view::npos;
-         pos = response.find(marker, pos + marker.size())) ++count;
+    if (response.find("+CMTI:") == std::string_view::npos) return false;
+    unsigned count;
+    {
+        std::lock_guard<std::mutex> lock(indications_mutex);
+        count = indications.parse(response);
+        if (count) notify_new_sms(count);
+    }
     if (!count) return false;
-    notify_new_sms(count);
     request_mailbox_check();
     ESP_LOGI("S31_SMS", "NT26 new-message indications=%u", count);
     return true;
+}
+
+Snapshot copy_inbox(ml307_sms_message_t *messages, size_t &count)
+{
+    std::lock_guard<std::mutex> lock(inbox_mutex);
+    count = checked && inbox ? inbox->count : 0;
+    if (count) std::copy_n(inbox->messages, count, messages);
+    if (!checked || !ready.load()) return Snapshot::Waiting;
+    if (sync_pending || (processed_revision.load() != receive_revision.load() &&
+                         (mailbox_check_requested.load() || mailbox_check_running.load())))
+        return Snapshot::Partial;
+    return inbox && inbox->complete ? Snapshot::Current : Snapshot::Scan;
 }
 
 void request_mailbox_check() { mailbox_check_requested.store(true); }
@@ -493,6 +688,7 @@ bool alert_pending()
 }
 
 uint32_t received_revision() { return receive_revision.load(); }
+bool receipt_pending() { return processed_revision.load() != receive_revision.load(); }
 
 bool has_pending_work()
 {
@@ -515,8 +711,18 @@ void service(UartEthModem *modem, bool allow_commands)
 {
     static bool pdu_ready = false, notification_ready = false;
     static int64_t retry_at = 0, next_mailbox_check = 0;
-    const bool online = modem && modem->IsInitialized() && modem->GetSimSlot() == 0;
-    ready.store(online);
+    const bool online = modem && modem->IsInitialized() && modem->HasSim() && modem->GetSimSlot() == 0;
+    if (ready.exchange(online) && !online) {
+        {
+            std::lock_guard<std::mutex> lock(indications_mutex);
+            indications = {};
+        }
+        std::lock_guard<std::mutex> lock(inbox_mutex);
+        checked = sync_pending = false;
+        sync_retries = 0;
+        if (inbox) { inbox->~Inbox(); heap_caps_free(inbox); inbox = nullptr; }
+        new_message.store(true);
+    }
     if (!online) {
         pdu_ready = notification_ready = false;
         retry_at = next_mailbox_check = 0;
@@ -577,7 +783,7 @@ extern "C" bool ml307_sms_take_new_message_hint() { return new_message.exchange(
 
 extern "C" esp_err_t ml307_sms_list(ml307_sms_message_t *messages, size_t capacity, size_t *count)
 {
-    if (!messages || !capacity || !count) return ESP_ERR_INVALID_ARG;
+    if (!messages || !capacity || capacity > ML307_SMS_MAX_MESSAGES || !count) return ESP_ERR_INVALID_ARG;
     *count = 0;
     Request job{Operation::List};
     job.messages = messages;

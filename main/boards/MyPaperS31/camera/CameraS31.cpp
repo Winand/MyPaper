@@ -1,4 +1,6 @@
 #include "CameraS31.h"
+#include "../BootHardware.h"
+#include <driver/i2c_master.h>
 #include "gc2145_vga_settings.h"
 #include "boards/MyPaperS31/Pins.h"
 #include "lgfx/v1/platforms/esp32/EpdPeripheralGuard.hpp"
@@ -109,7 +111,7 @@ esp_err_t Session::probe() {
     config.bk_buffer_dis = 1; // Allocate RGB only after successful PID probe.
     config.pin = &pins;
     auto result = esp_cam_new_dvp_ctlr(&config, &self.controller);
-    if (result != ESP_OK) return result;
+    if (result != ESP_OK) return result == ESP_ERR_NOT_FOUND ? ESP_FAIL : result;
     vTaskDelay(pdMS_TO_TICKS(10));
     uint8_t high = 0, low = 0;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
@@ -124,7 +126,14 @@ esp_err_t Session::probe() {
         if (attempt < 2) vTaskDelay(pdMS_TO_TICKS(20));
     }
     ESP_LOGW(TAG, "optional GC2145 not detected: PID=0x%02x%02x", high, low);
-    return ESP_ERR_NOT_FOUND;
+    // Register helpers collapse all errors. Confirm a real address NACK
+    // while XCLK is running, and verify the shared bus with the expander.
+    i2c_master_bus_handle_t bus = nullptr;
+    if (i2c_master_get_bus_handle(I2C_NUM_1, &bus) == ESP_OK &&
+        i2c_master_probe(bus, io_address, 50) == ESP_OK &&
+        i2c_master_probe(bus, address, 50) == ESP_ERR_NOT_FOUND)
+        return ESP_ERR_NOT_FOUND;
+    return ESP_FAIL;
 }
 esp_err_t Session::open() {
     if (!_impl) return ESP_ERR_NO_MEM;
@@ -237,12 +246,23 @@ void Session::close() {
     self.captured = false;
 }
 esp_err_t probe_at_boot() {
+    const auto prior = s31_probe::load(s31_probe::camera);
+    if (s31_probe::cached(prior)) {
+        boot_camera_present.store(s31_probe::present(prior));
+        ESP_LOGI(TAG, "boot cache: present=%d", int(boot_camera_present.load()));
+        return boot_camera_present.load() ? ESP_OK : ESP_ERR_NOT_FOUND;
+    }
     const int64_t begin = esp_timer_get_time();
-    lgfx::EpdPeripheralGuard hardware;
-    Session session(nullptr, nullptr);
-    const auto result = session.probe();
-    session.close(); // Release controller/DMA descriptors/MCLK before home UI.
+    esp_err_t result;
+    {
+        lgfx::EpdPeripheralGuard hardware;
+        Session session(nullptr, nullptr);
+        result = session.probe();
+        session.close(); // Release controller/DMA descriptors/MCLK before NVS.
+    }
     boot_camera_present.store(result == ESP_OK);
+    if (result == ESP_OK) s31_probe::store(s31_probe::camera, s31_probe::State::Present);
+    else if (result == ESP_ERR_NOT_FOUND) s31_probe::store(s31_probe::camera, s31_probe::miss(prior));
     ESP_LOGI(TAG, "boot probe: result=%s present=%u time=%lld ms (no image buffers)",
         esp_err_to_name(result), unsigned(result == ESP_OK), (esp_timer_get_time()-begin)/1000);
     return result;

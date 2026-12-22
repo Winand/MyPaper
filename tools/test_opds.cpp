@@ -23,6 +23,14 @@ int main(int argc,char **argv) {
     assert(c.entries.size()==1 && c.entries[0].title=="中文·A & B" && c.entries[0].author=="A <B>");
     assert(c.entries[0].ext=="epub" && c.entries[0].url=="https://books.example/get/2?a=b&c=d");
     assert(c.next=="https://books.example/opds/root?page=3");
+    for (const auto &attrs : {"type='application/fb2+zip' href='get/1'",
+                              "type='application/x-zip-compressed-fb2' href='get/2'",
+                              "type='application/zip' href='book.FB2.ZIP?download=1'",
+                              "type='application/octet-stream' href='book.fbz'"}) {
+        assert(parse(start+"<a:entry><a:title>FB2</a:title><a:link rel='http://opds-spec.org/acquisition' "+
+                     attrs+"/></a:entry></a:feed>",base,c));
+        assert(c.entries.size()==1 && c.entries.front().ext=="fbz");
+    }
     assert(!parse("<html>Sign in</html>",base,c));
     assert(!parse(start+entry,base,c));
     assert(!parse(start+entry+"</feed>",base,c));

@@ -1,7 +1,9 @@
 #include "modem/cellular_network.h"
 #include "uart_eth_modem.h"
+#include "../BootHardware.h"
 #include "PhoneCallS31.h"
 #include "CellularWakeS31.h"
+#include "CellularRecovery.h"
 #include "SmsS31.h"
 #include "boards/MyPaperS31/Pins.h"
 #include "wifi/wifi_setting.h"
@@ -56,7 +58,11 @@ esp_err_t save_slot(int slot) {
     nvs_close(handle);
     return result;
 }
-esp_err_t ensure_rails() {
+s31_probe::State prior_modem = s31_probe::State::Unknown;
+int modem_baud = 2000000;
+int64_t rail_ready_us = 0;
+
+esp_err_t ensure_rails(bool prepare = false) {
     using namespace mypaper::board::s31;
     // P12 is shared with touch; P14 supplies NT26 + BH1098G + PA. Never pulse
     // either rail for a network switch, or power down somebody else's audio.
@@ -68,16 +74,19 @@ esp_err_t ensure_rails() {
         !m5::In_I2C.bitOn(io_address, 3, mask, 100000)) return ESP_FAIL;
     if ((config & mask) &&
         !m5::In_I2C.bitOff(io_address, 7, mask, 100000)) return ESP_FAIL;
-    // Match the official modem boot settling period. Only a newly raised rail
-    // needs this wait; switching between already powered interfaces does not.
-    if ((output & mask) != mask) vTaskDelay(pdMS_TO_TICKS(1000));
+    // One cold-start deadline shared by board setup, detection and worker.
+    const auto now = esp_timer_get_time();
+    if (!rail_ready_us || (output & mask) != mask || (config & mask))
+        rail_ready_us = now + 1000000;
+    if (!prepare && now < rail_ready_us)
+        vTaskDelay(pdMS_TO_TICKS((rail_ready_us - now + 999) / 1000) + 1);
     return ESP_OK;
 }
 UartEthModem::Config modem_config() {
     UartEthModem::Config config;
     using namespace mypaper::board::s31;
     config.uart_num = UART_NUM_2;
-    config.baud_rate = 2000000;
+    config.baud_rate = modem_baud;
     config.tx_pin = static_cast<gpio_num_t>(modem_tx);
     config.rx_pin = static_cast<gpio_num_t>(modem_rx);
     config.mrdy_pin = static_cast<gpio_num_t>(modem_mrdy);
@@ -89,6 +98,10 @@ void run(void *) {
     std::unique_ptr<UartEthModem> modem;
     uint32_t active_request = 0;
     int persisted_slot = preferred_slot.load();
+    nt26::Recovery recovery;
+    using Action = nt26::Recovery::Action;
+    bool recover_radio = false;
+    int64_t retry_start_us = 0;
     int64_t last_signal = 0;
     int64_t next_data_retry = 0;
     int64_t previous_wake_deadline = 0;
@@ -111,8 +124,14 @@ void run(void *) {
                 hardware_missing.load() ? ESP_ERR_NOT_FOUND : ESP_OK);
             stopped.store(true);
         }
-        if (!modem && wanted.load() && !suspended.load()) {
-            active_request = request.load();
+        if (!modem && wanted.load() && !suspended.load() &&
+            (active_request != current || esp_timer_get_time() >= retry_start_us)) {
+            if (active_request != current) {
+                recovery = {};
+                recover_radio = false;
+                retry_start_us = 0;
+            }
+            active_request = current;
             stopped.store(false);
             publish(CELLULAR_STARTING);
             auto result = wifi_setting_network_stack_init();
@@ -127,11 +146,14 @@ void run(void *) {
                 if (result == ESP_ERR_INVALID_STATE) result = ESP_OK;
             }
             if (result == ESP_OK) {
-                const auto config = modem_config();
+                auto config = modem_config();
+                config.recover_radio = recover_radio;
+                // Auto recovery must never initiate a SIM slot change.
+                if (recovery.restarted) config.sim_slot = -1;
                 modem.reset(new (std::nothrow) UartEthModem(config));
                 if (!modem) result = ESP_ERR_NO_MEM;
                 else {
-                    modem->SetNetworkEventCallback([epoch = active_request](auto event, const std::string &) {
+                    modem->SetNetworkEventCallback([epoch = active_request, recovering = recovery.restarted](auto event, const std::string &) {
                         if (epoch != request.load() || !wanted.load() || suspended.load()) return;
                         using Event = UartEthModem::UartEthModemEvent;
                         switch (event) {
@@ -142,6 +164,11 @@ void run(void *) {
                             case Event::ErrorRegistrationDenied: publish(CELLULAR_REGISTRATION_DENIED, ESP_ERR_INVALID_STATE); break;
                             case Event::ErrorInitFailed: publish(CELLULAR_ERROR, ESP_FAIL); break;
                             case Event::ErrorNoModem:
+                                if (recovering) {
+                                    publish(CELLULAR_ERROR, ESP_ERR_TIMEOUT);
+                                    break;
+                                }
+                                s31_probe::store(s31_probe::modem, s31_probe::State::Unknown);
                                 hardware_missing.store(true);
                                 publish(CELLULAR_NOT_PRESENT, ESP_ERR_NOT_FOUND);
                                 wanted.store(false);
@@ -154,11 +181,16 @@ void run(void *) {
             if (result != ESP_OK) {
                 if (modem) { modem->Stop(); modem.reset(); }
                 if (active_request == request.load()) {
-                    wanted.store(false);
+                    if (recovery.restarted) {
+                        retry_start_us = esp_timer_get_time() + int64_t(recovery.backoff) * 1000000;
+                    } else {
+                        wanted.store(false);
+                    }
                     stopped.store(true);
                     publish(CELLULAR_ERROR, result);
                 }
             } else {
+                recover_radio = false;
                 last_signal = next_data_retry = 0;
                 ESP_LOGI(TAG, "NT26 UART2 2000000, TX=58 RX=59 MRDY=60 SRDY=3; internal=%u PSRAM=%u",
                     unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
@@ -219,19 +251,74 @@ void run(void *) {
                 else { publish(CELLULAR_ERROR, result); persisted_slot = slot; }
             }
             const auto now = esp_timer_get_time();
-            const bool ready = enabled && modem->IsRegistered() && modem->IsInitialized() && !modem->IsInitializing();
+            const bool initialized = !modem->IsInitializing() && modem->IsInitialized();
+            const bool ready = enabled && initialized && modem->HasSim() && modem->IsRegistered();
             registered.store(ready);
+            const auto blocked = [&] {
+                return !wanted.load() || active_request != request.load() || suspended.load() ||
+                       wifi_setting_airplane_mode() || park_requested.load() ||
+                       wake_confirmation_until.load() > esp_timer_get_time() ||
+                       (pause & 1) || pause != data_pause_sequence.load() ||
+                       phone::busy() || phone::incoming_check_pending() || sms::has_pending_work();
+            };
+            if (enabled && !modem->IsInitializing() && (modem->HasSim() || !modem->IsInitialized())) {
+                const bool linked = modem->HasDataLink();
+                const auto prior = recovery;
+                const auto action = recovery.step(now / 1000000, ready, data_requested, linked, blocked());
+                if (prior.lost >= 0 && recovery.lost < 0)
+                    ESP_LOGI(TAG, "recovery: restored after %lld s, data=%d",
+                             now / 1000000 - prior.lost, int(data_requested));
+                if (action == Action::Check) {
+                    const auto result = modem->RefreshRegistration();
+                    if (result != ESP_OK || !ready || modem->IsRegistered() != ready || (data_requested && !linked))
+                        ESP_LOGI(TAG, "recovery: registration=%d data=%d link=%d query=%s",
+                                 int(modem->IsRegistered()), int(data_requested), int(linked), esp_err_to_name(result));
+                    if (initialized && ready != modem->IsRegistered()) continue;
+                    if (ready && data_requested && linked && !blocked()) {
+                        // Local DHCP can outlive the cellular bearer. Check
+                        // modem-side status even when a down URC was lost.
+                        std::string response;
+                        (void)modem->SendAt("AT+ECNETDEVCTL?", response, 1000);
+                    }
+                } else if (action == Action::Restart || action == Action::Radio) {
+                    if (blocked() || modem->HasDataLink() ||
+                        (initialized && !ready && modem->IsRegistered())) {
+                        recovery = prior;
+                        continue;
+                    }
+                    // Same request epoch: clients waiting for IP and the outage
+                    // timer survive this restart. Do not call the public retry.
+                    recover_radio = action == Action::Radio;
+                    ESP_LOGW(TAG, "recovery: restart driver after %lld s, radio_check=%d",
+                             now / 1000000 - recovery.lost, int(recover_radio));
+                    registered.store(false);
+                    publish(CELLULAR_SEARCHING);
+                    sms::service(nullptr, false);
+                    modem->Stop();
+                    modem.reset();
+                    csq.store(99);
+                    continue;
+                }
+                if (ready && data_requested && !blocked() &&
+                    (action == Action::Data || (modem->DataStale() && modem->IsDataEnabled() &&
+                                               now >= next_data_retry))) {
+                    ESP_LOGW(TAG, "recovery: renew NT26 data device and DHCP");
+                    publish(CELLULAR_SEARCHING);
+                    modem->InvalidateData();
+                    next_data_retry = now;
+                }
+            } else if (modem->IsInitialized() && !modem->HasSim()) {
+                recovery = {};
+            }
             if (ready && !data_requested) {
                 publish(CELLULAR_REGISTERED);
             } else if (ready && data_requested) {
-                if (!modem->IsDataEnabled() && now >= next_data_retry &&
-                    !phone::busy() && !phone::incoming_check_pending() && !sms::has_pending_work()) {
+                if (!modem->IsDataEnabled() && now >= next_data_retry && !blocked() &&
+                    wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR) {
                     publish(CELLULAR_SEARCHING);
                     const auto result = modem->SetDataEnabled(true);
-                    if (result != ESP_OK) {
-                        publish(CELLULAR_ERROR, result);
-                        next_data_retry = esp_timer_get_time() + 5000000;
-                    }
+                    next_data_retry = esp_timer_get_time() + 5000000;
+                    if (result != ESP_OK) publish(CELLULAR_ERROR, result);
                 }
                 if (modem->HasDataLink()) publish(CELLULAR_ONLINE);
                 else if (state.load() == CELLULAR_ONLINE || state.load() == CELLULAR_REGISTERED)
@@ -266,23 +353,50 @@ esp_err_t ensure_worker() {
 }
 }
 
+extern "C" void cellular_network_prepare_boot() {
+    prior_modem = s31_probe::load(s31_probe::modem);
+    modem_baud = s31_probe::baud(prior_modem);
+    if (prior_modem == s31_probe::State::Absent) return;
+    const auto pin = static_cast<gpio_num_t>(mypaper::board::s31::modem_mrdy);
+    gpio_set_level(pin, 1);
+    gpio_set_direction(pin, GPIO_MODE_OUTPUT);
+    if (ensure_rails(true) != ESP_OK) ESP_LOGW(TAG, "early rail setup failed; retry on demand");
+}
+
 extern "C" esp_err_t cellular_network_probe_at_boot() {
     std::lock_guard<std::mutex> lock(command_mutex);
     if (worker || !stopped.load()) return ESP_ERR_INVALID_STATE;
     const int64_t begin = esp_timer_get_time();
+    const bool airplane = wifi_setting_airplane_mode();
+    if (s31_probe::cached(prior_modem, airplane)) {
+        const bool found = s31_probe::present(prior_modem);
+        boot_modem_present.store(found);
+        hardware_missing.store(!found);
+        const auto status = found ? ESP_OK : ESP_ERR_NOT_FOUND;
+        publish(found ? CELLULAR_OFF : CELLULAR_NOT_PRESENT, status);
+        ESP_LOGI(TAG, "boot cache: present=%d baud=%d", int(found), found ? modem_baud : 0);
+        return status;
+    }
     auto result = ensure_rails();
+    // Give slow cold starts extra time before confirming a second miss.
+    if (result == ESP_OK && prior_modem == s31_probe::State::Miss)
+        vTaskDelay(pdMS_TO_TICKS(500));
     if (result == ESP_OK) {
-        // The shared supply may already be high although the modem is still
-        // cold-booting. Allow it to settle without pulsing touch/audio reset.
-        vTaskDelay(pdMS_TO_TICKS(1000));
         result = gpio_install_isr_service(0);
         if (result == ESP_ERR_INVALID_STATE) result = ESP_OK;
     }
     if (result == ESP_OK) {
         std::unique_ptr<UartEthModem> modem(new (std::nothrow) UartEthModem(modem_config()));
         esp_err_t radio_off_result = ESP_OK;
-        result = modem ? modem->Probe(wifi_setting_airplane_mode()
-                                         ? &radio_off_result : nullptr) : ESP_ERR_NO_MEM;
+        result = modem ? modem->Probe(airplane ? &radio_off_result : nullptr, !airplane)
+                       : ESP_ERR_NO_MEM;
+        if (result == ESP_OK) {
+            modem_baud = modem->detectedBaud();
+            s31_probe::store(s31_probe::modem, modem_baud == 3000000 ?
+                s31_probe::State::Present3M : s31_probe::State::Present);
+        } else if (modem && modem->silentProbe()) {
+            s31_probe::store(s31_probe::modem, s31_probe::miss(prior_modem));
+        }
         if (result == ESP_OK && radio_off_result != ESP_OK)
             ESP_LOGW(TAG, "Could not disable modem radio at boot: %s", esp_err_to_name(radio_off_result));
         // Probe has joined its tasks and released UART/UHCI before destruction.

@@ -10,6 +10,7 @@
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_vfs_fat.h>
 #include <sys/stat.h>
 #include <utime.h>
 
@@ -262,23 +263,24 @@ std::vector<CacheFile> list_zip_cache(const std::string &dir)
     return files;
 }
 
-// Makes room for `incoming` bytes by deleting the least recently used files
-// until the cache fits ZIP_CACHE_LIMIT_BYTES (or everything when purge_all).
-void evict_zip_cache(const std::string &dir, uint64_t incoming, bool purge_all)
+// Do not evict good books on a corrupt archive or an unrelated I/O failure.
+bool evict_oldest(std::vector<CacheFile> &files, uint64_t needed)
 {
-    auto files = list_zip_cache(dir);
-    uint64_t total = incoming;
-    for (const auto &file : files) total += file.size;
+    if (!needed) return true;
+    uint64_t reclaimable = 0;
+    for (const auto &file : files) reclaimable += file.size;
+    if (reclaimable < needed) return false;
     std::sort(files.begin(), files.end(), [](const CacheFile &a, const CacheFile &b) {
         return a.mtime != b.mtime ? a.mtime < b.mtime : a.path < b.path;
     });
-    for (const auto &file : files) {
-        if (!purge_all && total <= ZIP_CACHE_LIMIT_BYTES) break;
-        if (std::remove(file.path.c_str()) != 0) continue;
-        total -= file.size;
-        ESP_LOGI(TAG, "evicted cached FB2 %s (%llu bytes)", file.path.c_str(),
-                 static_cast<unsigned long long>(file.size));
+    for (auto &file : files) {
+        if (!file.size || std::remove(file.path.c_str()) != 0) continue;
+        const uint64_t removed = file.size;
+        file.size = 0;
+        if (removed >= needed) return true;
+        needed -= removed;
     }
+    return false;
 }
 
 struct ZipCloser {
@@ -310,12 +312,14 @@ bool resolve_fb2_source(const char *path, std::string *resolved, std::string *er
 
     struct stat cached = {};
     if (stat(target.c_str(), &cached) == 0 && S_ISREG(cached.st_mode) && cached.st_size > 0) {
-        utime(target.c_str(), nullptr);  // mark as most recently used
+        struct utimbuf times = {std::time(nullptr), std::time(nullptr)};
+        utime(target.c_str(), &times);  // mark as most recently used
         *resolved = target;
         ESP_LOGI(TAG, "FB2 ZIP cache hit: %s", target.c_str());
         return true;
     }
 
+    if (cached.st_size == 0 && S_ISREG(cached.st_mode)) std::remove(target.c_str());
     EpubZip zip;
     if (!zip.open(path)) {
         *error = "Could not open FB2 ZIP (ZIP64 is unsupported)";
@@ -347,27 +351,27 @@ bool resolve_fb2_source(const char *path, std::string *resolved, std::string *er
 
     app_paths::ensure_dir(dir.c_str());
     const std::string part = target + ZIP_PART_SUFFIX;
-    bool ok = false;
-    // Second attempt purges the whole cache, in case the card was simply full.
-    for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
-        evict_zip_cache(dir, entry.uncompressed_size, attempt > 0);
-        std::remove(part.c_str());
-        ok = zip.extract_entry_to_file(entry_name, part, static_cast<uint32_t>(MAX_FB2_BYTES));
-        if (ok) {
-            struct stat done = {};
-            ok = stat(part.c_str(), &done) == 0 &&
-                 static_cast<uint64_t>(done.st_size) == entry.uncompressed_size;
-        }
-        // Rename only complete files, so a cache entry is never partial.
-        if (ok) {
-            std::remove(target.c_str());
-            ok = std::rename(part.c_str(), target.c_str()) == 0;
-        }
-        if (!ok) std::remove(part.c_str());
-    }
-    if (!ok) {
-        *error = "Could not extract FB2 from ZIP (SD card full?)";
+    auto files = list_zip_cache(dir);
+    uint64_t capacity = 0, available = 0;
+    const uint64_t incoming = entry.uncompressed_size;
+    if (esp_vfs_fat_info("/sdcard", &capacity, &available) == ESP_OK &&
+        available < incoming && !evict_oldest(files, incoming - available)) {
+        *error = "Not enough space for FB2 on SD card";
         return false;
+    }
+    struct stat done = {};
+    if (!zip.extract_entry_to_file(entry_name, part, static_cast<uint32_t>(MAX_FB2_BYTES)) ||
+        stat(part.c_str(), &done) != 0 || static_cast<uint64_t>(done.st_size) != incoming ||
+        std::rename(part.c_str(), target.c_str()) != 0) {
+        std::remove(part.c_str());
+        *error = "Could not extract FB2 from ZIP";
+        return false;
+    }
+    // The new file is not in this snapshot, even if the RTC was reset.
+    uint64_t total = incoming;
+    for (const auto &file : files) total += file.size;
+    if (total > ZIP_CACHE_LIMIT_BYTES && !evict_oldest(files, total - ZIP_CACHE_LIMIT_BYTES)) {
+        ESP_LOGW(TAG, "Could not trim FB2 ZIP cache");
     }
     ESP_LOGI(TAG, "FB2 ZIP extracted: %s -> %s (%u bytes)", entry_name.c_str(), target.c_str(),
              static_cast<unsigned>(entry.uncompressed_size));
