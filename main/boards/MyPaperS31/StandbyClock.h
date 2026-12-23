@@ -147,8 +147,10 @@ public:
     }
     // Sleeping callers must observe a minute rollover even after a recent
     // background wake. Only throttle the continuously polled media/test UI.
-    void refresh() {
+    bool refresh() {
+        const auto previous = minute;
         if (minute!=-1) draw(std::time(nullptr),false);
+        return show_time && minute >= 0 && minute != previous;
     }
     void poll() {
         const auto now=esp_timer_get_time();

@@ -20,12 +20,13 @@
 #include "ui/ControlCenter.h"
 #include "boards/MyPaperS31/BluetoothRadio.h"
 #include "modem/cellular_network.h"
+#include "ui/SystemFont.h"
+#include "ui/UiIconData.h"
 #if CONFIG_MYPAPER_S31_CELLULAR
 #include "cellular/PhoneCallS31.h"
 #include "audio/S31CallAudio.h"
 #include "cellular/NotificationsS31.h"
 #include "ui/NotificationIcons.h"
-#include "ui/SystemFont.h"
 #include "cellular/CellularWakeS31.h"
 #include "cellular/SmsS31.h"
 #endif
@@ -170,29 +171,58 @@ struct StandbyScreen {
 
 #if CONFIG_MYPAPER_S31_CELLULAR
     notifications::Counts shown_notices{};
+#endif
     bool snapshot_error = false;
     bool notices_above_clock = false;
+    int shown_charge = -1;
+    int shown_width = 0;
+    int64_t charge_deadline = 0;
+    std::unique_ptr<lgfx::rgb565_t, decltype(&heap_caps_free)> strip{nullptr, heap_caps_free};
 
-    void refresh_notices() {
+    void refresh_notices(bool playback = false) {
+        const auto battery = M5.Power.sample();
+        const int charge = battery.charging() ? battery.level : -1;
+        // Share minute ticks. Only arm a separate timer while charging
+        // without a valid minute clock (e.g. date-only standby).
+        charge_deadline = charge >= 0 && !(clock.displays_time() && clock.deadline())
+            ? esp_timer_get_time() + US_PER_MINUTE : 0;
+        int count = 0;
+#if CONFIG_MYPAPER_S31_CELLULAR
         notifications::save_pending();
         const auto counts = notifications::counts();
-        if (counts == shown_notices) return;
-        if (!capture()) {
+        if (counts == shown_notices && charge == shown_charge) return;
+        count = bool(counts.unread_sms) + bool(counts.missed_calls);
+#else
+        if (charge == shown_charge) return;
+#endif
+        if (!playback && !capture()) {
             if (!snapshot_error) ESP_LOGW(TAG, "standby notice skipped: page snapshot unavailable");
             snapshot_error = true;
             return;
         }
         auto &display = M5.Display;
-        constexpr int item_width = 124, height = card::notice_height;
-        const int width = item_width * (bool(counts.unread_sms) + bool(counts.missed_calls));
+        constexpr int item_width = 124, height = card::notice_height, charge_width = 144;
+        const int width = item_width * count + (charge >= 0 ? charge_width : 0);
         const int x = (display.width() - width) / 2;
         const int cy = notices_above_clock ? 35 : display.height() / 3;
         const int y = cy - height / 2;
+        const int dirty = std::max(width, shown_width);
+        // Save just the untouched standby background, separate from the app snapshot.
+        constexpr int span = 2 * item_width + charge_width;
+        const int left_edge = (display.width() - span) / 2;
+        if (!strip) {
+            strip.reset(static_cast<lgfx::rgb565_t *>(heap_caps_malloc(
+                span * height * sizeof(lgfx::rgb565_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+            if (!strip) return;
+            display.readRect(left_edge, y, span, height, strip.get());
+        }
         display.startWrite();
-        display.setEpdMode(lgfx::epd_mode_t::epd_text);
+        display.setEpdMode(width < shown_width ? lgfx::epd_mode_t::epd_quality : lgfx::epd_mode_t::epd_text);
         display.setDither(false);
-        display.fillRoundRect(x, y, width, height, 10, TFT_WHITE);
+        if (width < shown_width) display.pushImage(left_edge, y, span, height, strip.get());
+        if (width) display.fillRoundRect(x, y, width, height, 10, TFT_WHITE);
         int item_x = x;
+#if CONFIG_MYPAPER_S31_CELLULAR
         const auto draw_item = [&](uint8_t kind, uint16_t count) {
             const auto label = std::to_string(count);
             constexpr int pixels = 30, icon_and_gap = 48;
@@ -206,12 +236,23 @@ struct StandbyScreen {
         };
         if (counts.unread_sms) draw_item(notification_icons::sms, counts.unread_sms);
         if (counts.missed_calls) draw_item(notification_icons::call, counts.missed_calls);
-        display.display(x, y, width, height);
+        shown_notices = counts;
+#endif
+        if (charge >= 0) {
+            const auto label = std::to_string(charge) + "%";
+            constexpr int pixels = 32, gap = 32;
+            const int left = item_x + (charge_width - gap - system_font::measure(label, pixels)) / 2;
+            draw_icon_1bpp(display, ui_icons::charging, left + 10, cy, TFT_BLACK, TFT_WHITE, 20, 34);
+            system_font::draw_on_background(display, label, left + gap,
+                system_font::centered_y(label, cy, pixels), pixels, TFT_BLACK, TFT_WHITE);
+        }
+        display.display((display.width() - dirty) / 2, y, dirty, height);
         display.endWrite();
         display.waitDisplay();
-        shown_notices = counts;
+        shown_charge = charge;
+        shown_width = width;
+        if (!width) strip.reset();
     }
-#endif
 };
 
 #if CONFIG_MYPAPER_S31_CELLULAR
@@ -597,12 +638,17 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
     constexpr int64_t min_sleep_us = 20000;
     unsigned consecutive_short_errors = 0;
     for (;;) {
-        screen.clock.refresh();
+        [[maybe_unused]] const bool minute_changed = screen.clock.refresh();
 #if CONFIG_MYPAPER_S31_CELLULAR
         if (cellular && phone_wake_pending()) return ESP_OK;
+#endif
         screen.refresh_notices();
+        if (M5.Power.configuring()) return ESP_OK;
+#if CONFIG_MYPAPER_S31_CELLULAR
         if (cellular) {
-            if (esp_timer_get_time() >= next_sms_check) {
+            // Share the minute wake even if SRDY woke us first. Keep the
+            // independent deadline for hidden/invalid clocks and time jumps.
+            if (minute_changed || esp_timer_get_time() >= next_sms_check) {
                 if (probe_sms_in_standby(sms_before)) return ESP_OK;
                 next_sms_check = esp_timer_get_time() + sms::mailbox_check_interval_us;
             }
@@ -638,7 +684,7 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
         }
 #endif
         // A display tick must never postpone a real alarm, countdown or SMS check.
-        const auto display_tick = screen.clock.deadline();
+        const auto display_tick = clock_alarm::earlier(screen.clock.deadline(), screen.charge_deadline);
         const bool clock_timer = display_tick && (!wake_deadline || display_tick < wake_deadline);
         if (clock_timer) {
             wake_deadline = display_tick;
@@ -662,7 +708,8 @@ esp_err_t sleep_until_power(bool cellular, [[maybe_unused]] uint32_t sms_before,
         ret = esp_sleep_enable_ext1_wakeup_io(1ULL << io_interrupt, ESP_EXT1_WAKEUP_ANY_LOW);
         if (ret != ESP_OK) break;
         trace.stage="timer_setup";
-        trace.timer=clock_timer ? (screen.clock.displays_time() ? "minute" : "midnight") : sms_timer ? "sms" : !wake_deadline ? "none" :
+        trace.timer=clock_timer ? (display_tick == screen.charge_deadline ? "charge" :
+            screen.clock.displays_time() ? "minute" : "midnight") : sms_timer ? "sms" : !wake_deadline ? "none" :
             wake_deadline==clock_alarm::wake_deadline_us() ? "alarm" : "countdown";
         trace.requested_us=0;
         if (wake_deadline) {
@@ -892,9 +939,7 @@ bool service_media() {
     if (!M5.Display.displayBusy()) {
         media.notices->clock.poll();
         paint_media(*player, false);
-#if CONFIG_MYPAPER_S31_CELLULAR
-        if (!M5.Display.displayBusy()) media.notices->refresh_notices();
-#endif
+        if (!M5.Display.displayBusy()) media.notices->refresh_notices(true);
     }
     return false;
 }
@@ -1123,6 +1168,7 @@ bool service() {
     }
     trace = {};
     trace.start=esp_timer_get_time();
+    bool data_paused = false;
     if (ret == ESP_OK) {
         clock_alarm::begin_sleep();
         frontlight_set_suspended(true); // No NVS write and no user-level change.
@@ -1133,6 +1179,13 @@ bool service() {
         } else
 #endif
         {
+            // Pause IP only, retaining AT across internal clock and SMS wakes.
+            if (keep_cellular && wifi_setting_get_network_mode() == WIFI_SETTING_NETWORK_CELLULAR) {
+                const auto result = cellular_network_pause_data(1000);
+                data_paused = result == ESP_OK;
+                if (!data_paused)
+                    ESP_LOGW(TAG, "standby data pause failed: %s; keeping modem online", esp_err_to_name(result));
+            }
             ESP_LOGI(TAG, "enter light sleep wallpaper=%d source=%s frontlight=off nt26_wake=%d",
                 wallpaper_shown, wallpaper_shown ? (is_cover ? "book-cover" : "system") : "none",
                 keep_cellular);
@@ -1151,6 +1204,8 @@ bool service() {
         cellular_wake::unpark();
     }
 #endif
+    // Restore on both normal wake and sleep setup failure.
+    if (data_paused) cellular_network_resume_data();
     trace.elapsed=esp_timer_get_time()-trace.start;
     screen.restore();
     M5.Display.setEpdMode(old_mode);
