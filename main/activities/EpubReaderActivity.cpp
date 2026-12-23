@@ -363,6 +363,8 @@ public:
         }
     }
 
+    const char *resume_book_path() const override { return _ok ? g_epub.path().c_str() : nullptr; }
+
     ~EpubReaderActivity()
     {
         _reading_timer.finish();

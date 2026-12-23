@@ -226,6 +226,7 @@ class ReaderActivity : public Activity {
     ReaderFrameHistory m_frames;
     TxtPage m_next_page;
     uint32_t m_frame_origin = UINT32_MAX;
+    std::string m_path;
 public:
     ReaderActivity(const char *path) {
         ReaderOverlayChapters chapters;
@@ -235,6 +236,7 @@ public:
         m_overlay.set_chapters(chapters);
         m_overlay.set_book_path(path);
         if (g_book.open(path)) {
+            m_path = path;
             recent_book_save(path, "txt", g_book.title.c_str());
             m_reading_timer.configure(path);
         }
@@ -250,6 +252,7 @@ public:
 
     void on_hide() override { m_selection.dismiss(); m_reading_timer.pause(); m_auto_page.reset(); }
     bool uses_reading_standby() const override { return true; }
+    const char *resume_book_path() const override { return m_path.empty() ? nullptr : m_path.c_str(); }
     const char *standby_book_cover_path() const override { return reader_book_cover_path(); }
     void on_standby_resume() override { m_reading_timer.resume(); m_auto_page.reset(); }
 

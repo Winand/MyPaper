@@ -16,6 +16,7 @@
 #include <vector>
 #include <esp_timer.h>
 #include <esp_log.h>
+#include <nvs.h>
 
 static constexpr uint32_t TXT_PROGRESS_MAGIC = 0x54585032; // TXP2
 static constexpr uint32_t TXT_PROGRESS_VERSION = 1;
@@ -711,4 +712,43 @@ bool recent_books_rename_path(const char *old_path, const char *new_path)
         }
     }
     return true;
+}
+
+void resume_book_store(const char *path)
+{
+    nvs_handle_t handle;
+    if (nvs_open("resume_book", NVS_READWRITE, &handle) != ESP_OK) return;
+    esp_err_t err = path && path[0] ? nvs_set_str(handle, "path", path)
+                                    : nvs_erase_key(handle, "path");
+    if (err == ESP_OK) err = nvs_commit(handle);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND)
+        ESP_LOGW("BOOKSHELF", "resume marker not saved: %s", esp_err_to_name(err));
+    nvs_close(handle);
+}
+
+bool resume_book_take(RecentBook *book)
+{
+    nvs_handle_t handle;
+    if (!book || nvs_open("resume_book", NVS_READWRITE, &handle) != ESP_OK) return false;
+    std::string path;
+    size_t size = 0;
+    if (nvs_get_str(handle, "path", nullptr, &size) == ESP_OK && size > 1) {
+        path.resize(size);
+        if (nvs_get_str(handle, "path", path.data(), &size) == ESP_OK) path.resize(size - 1);
+        else path.clear();
+    }
+    // Do not open anything unless the marker is really gone.
+    const bool consumed = nvs_erase_key(handle, "path") == ESP_OK && nvs_commit(handle) == ESP_OK;
+    nvs_close(handle);
+    if (!consumed || path.empty()) return false;
+
+    // The recent list supplies the type and skips files missing from the card.
+    std::vector<RecentBook> books;
+    recent_books_load(&books);
+    for (auto &saved : books) {
+        if (saved.path != path) continue;
+        *book = std::move(saved);
+        return true;
+    }
+    return false;
 }

@@ -52,3 +52,9 @@ bool recent_book_save(const char *path, const char *type, const char *title = nu
 bool recent_books_rename_path(const char *old_path, const char *new_path);
 RecentBookProgress recent_book_progress(const RecentBook &book);
 const char *recent_book_base_name(const char *path);
+
+// One-shot "reopen on next boot" marker. nullptr clears it.
+void resume_book_store(const char *path);
+// Returns the marked book and clears the marker, so a book that crashes the
+// reader cannot cause a boot loop.
+bool resume_book_take(RecentBook *book);

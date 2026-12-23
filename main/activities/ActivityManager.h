@@ -103,6 +103,8 @@ public:
     Activity *current() { return m_overlay ? m_overlay : m_stack.empty() ? nullptr : m_stack.back(); }
     bool is_blocked() { return lgfx::millis() < m_transition_cd; }
     size_t depth() const { return m_stack.size(); }
+    // Topmost page, ignoring any modal overlay.
+    Activity *top() const { return m_stack.empty() ? nullptr : m_stack.back(); }
     bool can_pop() const { return m_overlay || m_stack.size() > 1; }
     void reset_input_context() { changed(); }
     uint32_t generation() const { return m_generation; }

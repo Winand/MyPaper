@@ -44,6 +44,8 @@ public:
     virtual bool prepare_standby() { return true; }
     // A reader without cover artwork still has its own standby preferences.
     virtual bool uses_reading_standby() const { return false; }
+    // Book to reopen at the next boot if the device is powered off on this page.
+    virtual const char *resume_book_path() const { return nullptr; }
     // Only the foreground reader supplies artwork; other applications use the system wallpaper.
     virtual const char *standby_book_cover_path() const { return nullptr; }
     virtual const char *standby_embedded_cover_path() const { return nullptr; }
