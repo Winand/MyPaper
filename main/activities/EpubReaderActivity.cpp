@@ -40,6 +40,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -363,10 +364,17 @@ public:
         }
     }
 
+    void save_shutdown_resume() override {
+        if (!_ok || !_page_count) return;
+        _shutdown_progress_saved = flush_progress(true);
+        if (_shutdown_progress_saved) resume_book_store(g_epub.path().c_str());
+        else ESP_LOGW(TAG, "Cannot save reading progress for shutdown resume");
+    }
+
     ~EpubReaderActivity()
     {
         _reading_timer.finish();
-        flush_progress(true);
+        if (!_shutdown_progress_saved) flush_progress(false);
         release_runtime_cache();
         g_epub.close();
         reader_text_renderer().releaseFontStreamCache();
@@ -834,6 +842,7 @@ private:
     };
 
     bool _ok = false;
+    bool _shutdown_progress_saved = false;
     script_conversion::Mode _script_mode = script_conversion::Mode::Original;
     reader_writing_mode::Mode _writing_override = reader_writing_mode::Mode::Auto;
     bool _seen_show = false;
@@ -1039,19 +1048,17 @@ private:
         _progress_dirty = true;
     }
 
-    void flush_progress(bool force)
+    bool flush_progress(bool sync)
     {
         // Local position is written only when leaving the book, together with
         // BookReadingTimer::finish().
-        if (!force) return;
-        if (!_ok || _progress_path.empty()) return;
-        if (!_progress_dirty && !force) return;
+        if (!_ok || _progress_path.empty()) return false;
 
         const int64_t t0 = esp_timer_get_time();
         app_paths::ensure_dir(_progress_root.c_str());
 
         FILE *fp = fopen(_progress_path.c_str(), "wb");
-        if (!fp) return;
+        if (!fp) return false;
 
         uint32_t magic = _is_mobi ? MOBI_PROGRESS_MAGIC
                                   : (_is_fb2 ? FB2_PROGRESS_MAGIC : EPUB_PROGRESS_MAGIC);
@@ -1083,15 +1090,17 @@ private:
         fwrite(&summary_percent, 1, sizeof(summary_percent), fp);
         fwrite(&summary_chapter, 1, sizeof(summary_chapter), fp);
         fwrite(&summary_chapter_count, 1, sizeof(summary_chapter_count), fp);
-        fclose(fp);
+        const bool saved = !ferror(fp) && (!sync || (fflush(fp) == 0 && fsync(fileno(fp)) == 0));
+        if (fclose(fp) != 0 || !saved) return false;
         _progress_dirty = false;
-        ESP_LOGI(TAG, "progress saved spine=%lu position=%llu page=%d/%d force=%d time=%lld ms",
+        ESP_LOGI(TAG, "progress saved spine=%lu position=%llu page=%d/%d sync=%d time=%lld ms",
                  (unsigned long)spine + 1,
                  (unsigned long long)position,
                  _page_index + 1,
                  _page_count,
-                 force ? 1 : 0,
+                 sync ? 1 : 0,
                  (esp_timer_get_time() - t0) / 1000);
+        return true;
     }
 
     int content_x() const

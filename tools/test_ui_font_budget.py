@@ -20,6 +20,7 @@ program=r'''
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include "ui/FontSizeUnits.h"
 constexpr int MALLOC_CAP_SPIRAM=1,MALLOC_CAP_8BIT=2;
 static bool fail_alloc=false;
 static void* heap_caps_realloc(void* p,size_t n,int){return fail_alloc?nullptr:std::realloc(p,n);}
@@ -40,13 +41,24 @@ struct Bank {
     void clear(){primary.end();builtin.end();fallback.end();px=0;}
 };
 static std::array<Bank,12> banks;
+constexpr size_t bank_count = banks.size();
+static Bank* bank_at(size_t i) { return &banks[i]; }
 constexpr size_t UI_GLYPH_POOL_BUDGET=768*1024;
 '''
 program+=function(ui,'size_t pool_bytes(')
 program+=function(ui,'bool make_pool_room(')
 program+=function(renderer,'bool TextRenderer::ensureGlyphPool(')
+program+=function(renderer,'static int glyph_cache_limit_for_size(')
 program+=r'''
 int main(){
+    static_assert(font_size_units::max_pixels == 124);
+    assert(font_size_units::format_points(font_size_units::max_pixels) == "30 pt");
+    assert(font_size_units::format_points(24) == "5.8 pt");
+    assert(glyph_cache_limit_for_size(2048,768*1024,36) >
+           glyph_cache_limit_for_size(2048,768*1024,80));
+    assert(glyph_cache_limit_for_size(2048,768*1024,font_size_units::max_pixels) == 102);
+    assert(glyph_cache_limit_for_size(256,128*1024,font_size_units::max_pixels) <
+           glyph_cache_limit_for_size(256,128*1024,28));
     for(int i=0;i<12;++i){auto& b=banks[i];b.px=20+i;b.last_used=i+1;b.primary.init(65536);}
     auto& owner=banks[0];
     auto& r=owner.primary;

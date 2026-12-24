@@ -1268,5 +1268,6 @@
   "BatteryTestManual": "Вручную",
   "BatteryTestLower": "Порог должен быть ниже заряда",
   "BatteryTestStart": "Начать тест",
-  "BatteryTestEnd": "Завершить тест"
+  "BatteryTestEnd": "Завершить тест",
+  "ShelfResumeOnBoot": "Продолжать чтение при включении"
 }

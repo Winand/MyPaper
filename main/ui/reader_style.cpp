@@ -1,5 +1,6 @@
 #include <cstddef>
 #include "reader_style.h"
+#include "ui/FontSizeUnits.h"
 #include "storage/app_paths.h"
 
 #include <algorithm>
@@ -464,7 +465,7 @@ static bool load_style_from_nvs(ReaderStyle *out, bool *migrated)
 
 ReaderStyle reader_style_clamp(ReaderStyle style)
 {
-    style.font_size = std::min(56, std::max(24, style.font_size));
+    style.font_size = std::clamp(style.font_size, 24, font_size_units::max_pixels);
     style.line_spacing = std::min(32, std::max(0, style.line_spacing));
     style.letter_spacing = std::min(12, std::max(0, style.letter_spacing));
     style.margin_left = std::min(120, std::max(0, style.margin_left));

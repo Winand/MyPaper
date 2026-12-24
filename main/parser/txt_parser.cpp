@@ -15,6 +15,7 @@
 #include <esp_timer.h>
 #include <vector>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static const char *TAG = "TXT";
 static const uint32_t PROGRESS_MAGIC = 0x54585032; // TXP2
@@ -667,11 +668,11 @@ uint32_t TxtBook::seek_percent(uint8_t percent)
     return aligned;
 }
 
-void TxtBook::save_progress(uint32_t offset, const std::vector<uint32_t> &history)
+bool TxtBook::save_progress(uint32_t offset, const std::vector<uint32_t> &history, bool sync)
 {
-    if (_progress_path.empty()) return;
+    if (_progress_path.empty()) return false;
     FILE *fp = fopen(_progress_path.c_str(), "wb");
-    if (!fp) return;
+    if (!fp) return false;
 
     uint32_t magic = PROGRESS_MAGIC;
     uint32_t version = PROGRESS_VERSION;
@@ -686,7 +687,8 @@ void TxtBook::save_progress(uint32_t offset, const std::vector<uint32_t> &histor
         const uint32_t start = (uint32_t)history.size() - count;
         fwrite(history.data() + start, sizeof(uint32_t), count, fp);
     }
-    fclose(fp);
+    const bool saved = !ferror(fp) && (!sync || (fflush(fp) == 0 && fsync(fileno(fp)) == 0));
+    return fclose(fp) == 0 && saved;
 }
 
 uint32_t TxtBook::load_progress(std::vector<uint32_t> *history)

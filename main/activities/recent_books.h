@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <esp_err.h>
 #include <string>
 #include <vector>
 #include <set>
@@ -52,3 +53,8 @@ bool recent_book_save(const char *path, const char *type, const char *title = nu
 bool recent_books_rename_path(const char *old_path, const char *new_path);
 RecentBookProgress recent_book_progress(const RecentBook &book);
 const char *recent_book_base_name(const char *path);
+
+// One-shot marker independent of the bookshelf index. nullptr clears it.
+esp_err_t resume_book_store(const char *path, bool txt = false);
+// Call after the SD card mounts. Consume a readable book before opening it.
+bool resume_book_take(RecentBook *book);

@@ -4,13 +4,14 @@
 #include <string>
 #include <vector>
 #include <esp_err.h>
+#include "ui/FontSizeUnits.h"
 
 namespace system_font {
 
 bool begin();
 constexpr int default_size = 28;
 constexpr int min_size = 24;
-constexpr int max_size = 48;
+constexpr int max_size = font_size_units::max_pixels;
 int pixel_size();
 std::string font_path();
 std::vector<std::string> available_fonts();

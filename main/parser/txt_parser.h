@@ -39,7 +39,7 @@ struct TxtBook {
     TxtPage read_page(uint32_t offset);
     uint32_t previous_page_offset(uint32_t offset);
     uint32_t seek_percent(uint8_t percent);
-    void save_progress(uint32_t offset, const std::vector<uint32_t> &history);
+    bool save_progress(uint32_t offset, const std::vector<uint32_t> &history, bool sync = false);
     uint32_t load_progress(std::vector<uint32_t> *history);
     void save_progress_offset(uint32_t offset);
     uint32_t load_progress_offset();

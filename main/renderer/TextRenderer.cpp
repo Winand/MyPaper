@@ -35,6 +35,17 @@ static const unsigned long BIN_FONT_HEADER_SIZE = 5;
 static const unsigned long BIN_FONT_ENTRY_SIZE = 20;
 static const int GLYPH_CACHE_FIFO_RETAIN_PERCENT = 50;
 static const int GLYPH_CACHE_FIFO_RETAIN_COUNT_PERCENT = 75;
+
+// A square 4bpp glyph grows roughly with the square of the pixel size.
+// This sizes the metadata and lookup tables; actual bitmap bytes are still
+// checked against the existing pool budget when each glyph is loaded.
+static int glyph_cache_limit_for_size(int limit, int pool_bytes, int pixels)
+{
+    const size_t side = static_cast<size_t>(std::max(1, pixels));
+    const size_t estimated_bytes = ((side + 1) / 2) * side;
+    const size_t budget = static_cast<size_t>(std::max(4096, pool_bytes));
+    return std::min(std::max(32, limit), static_cast<int>(std::max<size_t>(32, budget / estimated_bytes)));
+}
 static const bool USE_GLYPH_PUSH_GRAYIMAGE = false;
 static const bool LOG_SLOW_GLYPH_PERF = false;
 
@@ -569,6 +580,7 @@ bool TextRenderer::begin(const ReaderTextStyle &style)
                    _style.font_size != style.font_size ||
                    _style.line_spacing != style.line_spacing ||
                    _style.letter_spacing != style.letter_spacing ||
+                   _glyph_cache_limit_requested != style.glyph_cache_limit ||
                    _style.glyph_pool_bytes != style.glyph_pool_bytes ||
                    _style.glyph_pool_initial_bytes != style.glyph_pool_initial_bytes ||
                    _style.allow_glyph_pool_growth != style.allow_glyph_pool_growth ||
@@ -585,12 +597,16 @@ bool TextRenderer::begin(const ReaderTextStyle &style)
         return false;
     }
     _style = style;
+    _glyph_cache_limit_requested = style.glyph_cache_limit;
     _active_font_path = requested_font_path;
     _style.font_path = _active_font_path.c_str();
 
     if (has_ext_ci(_active_font_path, ".bin")) {
         return beginBinFont();
     }
+
+    _style.glyph_cache_limit = glyph_cache_limit_for_size(
+        style.glyph_cache_limit, style.glyph_pool_bytes, style.font_size);
 
     _ft_memory = create_ft_memory();
     if (!_ft_memory) {
@@ -781,6 +797,8 @@ bool TextRenderer::beginBinFont()
     detectBinFontEncoding();
     _baseline = std::max(1, (int)font_height * 4 / 5);
     _line_height = (int)font_height + _style.line_spacing;
+    _style.glyph_cache_limit = glyph_cache_limit_for_size(_style.glyph_cache_limit,
+        std::max(BIN_GLYPH_POOL_DEFAULT_BYTES, _style.glyph_pool_bytes), font_height);
     _advance_cache.reserve(std::max(64, _style.advance_cache_limit));
     _bin_entry_cache.reserve(std::max(64, _style.advance_cache_limit));
     _glyph_cache.reserve(std::max(32, _style.glyph_cache_limit));

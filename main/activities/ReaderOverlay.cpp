@@ -10,6 +10,7 @@
 #include "reader_font.h"
 #include "reader_style.h"
 #include "ui/SystemFont.h"
+#include "ui/FontSizeUnits.h"
 #include "ui/UiLocale.h"
 #include "ui/reader_background.h"
 #include "ui/reader_book_cover.h"
@@ -39,6 +40,7 @@ constexpr int PANEL_PAD = 28;
 constexpr int STEP_BOX_W = 76;
 constexpr int STEP_BOX_GAP = 10;
 constexpr int VALUE_W = 100;
+constexpr int MAX_FONT_PREVIEW_PX = 56;
 constexpr int CHAPTER_INDEX_H = 52;
 constexpr int LEFT_MARGIN = 6, RIGHT_MARGIN = 9;
 constexpr const char *FONT_PREVIEW_CN = "同一个世界，同一个梦想";
@@ -64,8 +66,7 @@ void setting_text(int index, script_conversion::Mode script_mode, bool script_fa
         break;
     case 1:
         *name = ui_locale::text(ui_locale::TextId::FontSize);
-        snprintf(buf, sizeof(buf), "%d", style.font_size);
-        *value = buf;
+        *value = font_size_units::format_points(style.font_size);
         break;
     case 2:
         *name = ui_locale::text(ui_locale::TextId::LetterSpacing);
@@ -1241,7 +1242,7 @@ void ReaderOverlay::reset_font_preview()
 void ReaderOverlay::prepare_font_preview()
 {
     const std::string path = m_fonts.empty() ? reader_font_path(m_profile) : m_fonts[m_font_focus];
-    const int size = reader_style_get(m_profile).font_size;
+    const int size = std::min(reader_style_get(m_profile).font_size, MAX_FONT_PREVIEW_PX);
     if (path == m_preview_path && size == m_preview_size) return;
     m_preview_path = path;
     m_preview_size = size;
@@ -1261,7 +1262,7 @@ void ReaderOverlay::prepare_font_preview()
 
 int ReaderOverlay::font_preview_height() const
 {
-    const int line = std::max(reader_style_get(m_profile).font_size * 3 / 2,
+    const int line = std::max(std::min(reader_style_get(m_profile).font_size, MAX_FONT_PREVIEW_PX) * 3 / 2,
         m_preview_ready ? m_font_preview.lineHeight() : 0);
     const auto g = geometry();
     const int maximum = std::max(0, g.body_h - CHAPTER_INDEX_H -

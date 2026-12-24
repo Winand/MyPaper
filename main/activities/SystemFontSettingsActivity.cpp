@@ -10,7 +10,6 @@
 
 namespace {
 constexpr int TOP = app_status_bar::height;
-constexpr int LIST_TOP = TOP + 250;
 constexpr int ROW_H = 88;
 constexpr int PAD = 20;
 class SystemFontSettingsActivity final : public StatusBarActivity {
@@ -34,8 +33,9 @@ public:
             else if (event.x >= M5.Display.width() - 180) resize(2);
             return true;
         }
-        const int row = (event.y - LIST_TOP) / ROW_H;
-        if (event.y >= LIST_TOP && row < visible() && _scroll + row < (int)_fonts.size()) {
+        const int top = list_top();
+        const int row = (event.y - top) / ROW_H;
+        if (event.y >= top && row < visible() && _scroll + row < (int)_fonts.size()) {
             _focus = _scroll + row; choose(); return true;
         }
         return false;
@@ -51,7 +51,8 @@ private:
     std::vector<std::string> _fonts;
     int _focus = 0, _scroll = 0;
     bool _failed = false;
-    int visible() const { return std::max(1, (int(M5.Display.height()) - LIST_TOP - 60) / ROW_H); }
+    static int list_top() { return TOP + 164 + std::max(86, system_font::line_height() + 8); }
+    int visible() const { return std::max(1, (int(M5.Display.height()) - list_top() - 60) / ROW_H); }
     void scroll_to_focus() {
         if (_focus < _scroll) _scroll = _focus;
         if (_focus >= _scroll + visible()) _scroll = _focus - visible() + 1;
@@ -63,6 +64,7 @@ private:
     void resize(int delta) {
         _failed = system_font::set_size(std::max(system_font::min_size,
             std::min(system_font::max_size, system_font::pixel_size() + delta))) != ESP_OK;
+        scroll_to_focus();
         draw(true);
     }
     void choose() {
@@ -78,28 +80,33 @@ private:
         d.fillScreen(TFT_WHITE);
         draw_header(text(TextId::SystemFont));
         const int center = TOP + 32;
-        system_font::draw_left(d, "-", 65, center);
-        system_font::draw_center(d, std::string(text(TextId::FontSize)) + ": " +
-                                 std::to_string(system_font::pixel_size()) + " px", d.width()/2, center);
-        system_font::draw_right(d, "+", d.width()-65, center);
+        const int px = std::min(system_font::pixel_size(), 40);
+        const auto size_label = std::string(text(TextId::FontSize)) + ": " +
+                                font_size_units::format_points(system_font::pixel_size());
+        system_font::draw_left_sized(d, "-", 65, center, px);
+        system_font::draw_left_sized(d, size_label, (d.width()-system_font::measure(size_label, px))/2, center, px);
+        system_font::draw_right_sized(d, "+", d.width()-65, center, px);
         d.drawFastHLine(PAD, TOP+99, d.width()-2*PAD, TFT_BLACK);
-        system_font::draw_left(d, system_font::ellipsize(text(TextId::SystemSizeHint), d.width()-2*PAD), PAD, TOP+110);
-        system_font::draw_left(d, "Aa 123  简体中文  繁體中文", PAD, TOP+164);
+        const int available = d.width()-2*PAD;
+        system_font::draw_left_sized(d, system_font::ellipsize(text(TextId::SystemSizeHint), available, px),
+                                     PAD, TOP+110, px);
+        system_font::draw_left(d, system_font::ellipsize("Aa 123  简体中文  繁體中文", available), PAD, TOP+164);
+        const int list_y = list_top();
         for (int row=0; row<visible(); ++row) {
             const int i = _scroll + row;
             if (i >= (int)_fonts.size()) break;
-            const int top = LIST_TOP + row*ROW_H;
+            const int top = list_y + row*ROW_H;
             list_focus::draw(d, PAD, top, ROW_H, i == _focus);
             const std::string &path = _fonts[i];
             const std::string name = path == embedded_font::path ? text(TextId::EmbeddedUiFont)
                 : path.substr(path.find_last_of('/') + 1);
-            system_font::draw_left(d, system_font::ellipsize(name, d.width()-2*PAD-105),
-                                   PAD+list_focus::text_inset(), top+20);
-            if (path == system_font::font_path()) system_font::draw_right(d, "*", d.width()-PAD-16, top+20);
+            system_font::draw_left_sized(d, system_font::ellipsize(name, available-105, px),
+                                         PAD+list_focus::text_inset(), top+20, px);
+            if (path == system_font::font_path()) system_font::draw_right_sized(d, "*", d.width()-PAD-16, top+20, px);
             d.drawFastHLine(PAD, top+ROW_H-1, d.width()-2*PAD, TFT_BLACK);
         }
-        system_font::draw_left(d, system_font::ellipsize(text(_failed ? TextId::SystemFontFailed : TextId::SystemFontHint),
-                                d.width()-2*PAD), PAD, d.height()-52);
+        system_font::draw_left_sized(d, system_font::ellipsize(text(_failed ? TextId::SystemFontFailed : TextId::SystemFontHint),
+                                      available, px), PAD, d.height()-52, px);
         d.display(); d.endWrite();
     }
 };

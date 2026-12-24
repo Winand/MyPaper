@@ -1273,6 +1273,7 @@ enum class TextId : uint16_t {
     BatteryTestLower,
     BatteryTestStart,
     BatteryTestEnd,
+    ShelfResumeOnBoot,
     Count,
 };
 

@@ -574,6 +574,7 @@ static int hit_menu(int tx, int ty) {
 
 class HomeActivity : public Activity {
     bool m_seen_show = false;
+    bool m_draw_on_create = true;
     int64_t m_clock_minute = -1;
     int m_clock_offset = 0;
     bool m_clock_24_hour = true;
@@ -590,11 +591,18 @@ class HomeActivity : public Activity {
 #endif
 
 public:
+    explicit HomeActivity(bool draw_on_create = true) : m_draw_on_create(draw_on_create) {}
+
     void on_create() override {
         ESP_LOGI(TAG, "create");
         configure_optional_apps();
         g_page = 0;
         for (int &focus : g_focus) focus = 0;
+        // Covered by the resumed book right away; on_show() draws it on return.
+        if (!m_draw_on_create) {
+            remember_clock();
+            return;
+        }
         M5.Display.startWrite();
         M5.Display.setDither(false);
         // Clear the boot hint completely on the first home frame; later
@@ -801,6 +809,6 @@ private:
 
 // ─── Entry ────────────────────────────────────────────────────────
 
-void launch_home() {
-    ActivityManager::instance().set(new HomeActivity());
+void launch_home(bool draw) {
+    ActivityManager::instance().set(new HomeActivity(draw));
 }

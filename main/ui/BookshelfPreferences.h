@@ -8,6 +8,7 @@ struct Preferences {
     Style style = Style::Acrylic;
     bool animation = true;
     bool by_name = false;
+    bool resume_on_boot = false;
 };
 
 inline Preferences load() {
@@ -22,6 +23,7 @@ inline Preferences load() {
     }
     if (nvs_get_u8(handle, "open_anim", &value) == ESP_OK) result.animation = value != 0;
     if (nvs_get_u8(handle, "by_name", &value) == ESP_OK) result.by_name = value == 1;
+    if (nvs_get_u8(handle, "resume_boot", &value) == ESP_OK) result.resume_on_boot = value == 1;
     nvs_close(handle);
     return result;
 }

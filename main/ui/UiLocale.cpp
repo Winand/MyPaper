@@ -810,7 +810,7 @@ constexpr Translation kText[] = {
     {"Built-in UI font", "内置界面字体", "內建介面字型"},
     {"TTF / OTF fonts in /sdcard/fonts", "字体放在 /sdcard/fonts 中", "字型放在 /sdcard/fonts 中"},
     {"Font unavailable or save failed", "字体不可用或保存失败", "字型無法使用或儲存失敗"},
-    {"UI size: 24-48 px; reader size is independent", "界面字号 24-48 px，正文字号独立", "介面字級 24-48 px，正文字級獨立"},
+    {"UI size: 5.8-30 pt. Reader size is independent.", "界面字号 5.8-30 pt，正文字号独立", "介面字級 5.8-30 pt，正文字級獨立"},
     {"Folder", "文件夹", "資料夾"},
     {"Hold a file or folder for actions", "长按文件或文件夹打开操作", "長按檔案或資料夾開啟操作"},
     {"Home", "首页", "首頁"},
@@ -1289,6 +1289,7 @@ constexpr Translation kText[] = {
     {"Choose a lower stop level", "终止电量需低于当前电量", "終止電量需低於目前電量"},
     {"Start test", "开始测试", "開始測試"},
     {"End test", "结束测试", "結束測試"},
+    {"Resume reading on boot", "开机恢复阅读", "開機恢復閱讀"},
 };
 static_assert(sizeof(kText) / sizeof(kText[0]) == static_cast<size_t>(TextId::Count));
 

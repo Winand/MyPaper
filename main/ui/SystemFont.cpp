@@ -124,8 +124,8 @@ void initialize() {
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
     int32_t size = size_px;
-    if (nvs_get_i32(h, "size", &size) == ESP_OK && size >= system_font::min_size && size <= system_font::max_size)
-        size_px = size;
+    if (nvs_get_i32(h, "size", &size) == ESP_OK && size >= system_font::min_size)
+        size_px = std::min<int>(size, system_font::max_size);
     char path[256] = {};
     size_t length = sizeof(path);
     if (nvs_get_str(h, "path", path, &length) == ESP_OK && path[0]) selected_path = path;

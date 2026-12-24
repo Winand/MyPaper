@@ -8,6 +8,8 @@
 #include "StandbyClock.h"
 #include "Pins.h"
 #include "activities/ActivityManager.h"
+#include "activities/recent_books.h"
+#include "ui/BookshelfPreferences.h"
 #include "audio/audio_radio.h"
 #include "clock/CountdownTimer.h"
 #include "clock/Alarm.h"
@@ -1147,11 +1149,15 @@ bool service() {
         countdown::reset();
         frontlight_set_suspended(true);
         screen.snapshot.reset(); // No return to the old activity after closing apps.
+        const bool resume_reading = bookshelf_preferences::load().resume_on_boot;
+        if (resume_reading && resume_book_store(nullptr) == ESP_OK)
+            activity->save_shutdown_resume();
         manager.close_apps_for_shutdown(); // Save local progress and reading time.
         M5.Display.waitDisplay();
         ret = cut_power();
         // Reaching here means the supply stayed on or an I2C/save error occurred.
         // Keep the device usable; no misleading reboot or fake shutdown.
+        if (resume_reading) resume_book_store(nullptr);
         M5.Display.setEpdMode(old_mode);
         M5.Display.setDither(old_dither);
         frontlight_set_suspended(false);

@@ -16,6 +16,7 @@
 #include <vector>
 #include <esp_timer.h>
 #include <esp_log.h>
+#include <nvs.h>
 
 static constexpr uint32_t TXT_PROGRESS_MAGIC = 0x54585032; // TXP2
 static constexpr uint32_t TXT_PROGRESS_VERSION = 1;
@@ -710,5 +711,63 @@ bool recent_books_rename_path(const char *old_path, const char *new_path)
             std::rename(old_progress.c_str(), new_progress.c_str());
         }
     }
+    return true;
+}
+
+esp_err_t resume_book_store(const char *path, bool txt)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("bookshelf_ui", NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    if (path && path[0]) {
+        const std::string record = std::string(txt ? "T" : "R") + path;
+        err = nvs_set_str(handle, "resume_book", record.c_str());
+    } else {
+        err = nvs_erase_key(handle, "resume_book");
+    }
+    if (err == ESP_OK) err = nvs_commit(handle);
+    else if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    nvs_close(handle);
+    if (err != ESP_OK)
+        ESP_LOGW("BOOKSHELF", "resume marker update failed: %s", esp_err_to_name(err));
+    return err;
+}
+
+bool resume_book_take(RecentBook *book)
+{
+    if (!book) return false;
+    nvs_handle_t handle;
+    if (nvs_open("bookshelf_ui", NVS_READONLY, &handle) != ESP_OK) return false;
+    size_t size = 0;
+    std::string record;
+    if (nvs_get_str(handle, "resume_book", nullptr, &size) == ESP_OK && size > 2) {
+        record.resize(size);
+        if (nvs_get_str(handle, "resume_book", record.data(), &size) == ESP_OK)
+            record.resize(size - 1);
+        else
+            record.clear();
+    }
+    nvs_close(handle);
+    if (record.empty() || (record[0] != 'T' && record[0] != 'R')) return false;
+
+    const char *path = record.c_str() + 1;
+    struct stat info = {};
+    if (stat(path, &info) != 0) {
+        // Missing files on a mounted card should not cause repeated lookups.
+        if (errno == ENOENT || errno == ENOTDIR) resume_book_store(nullptr);
+        return false;
+    }
+    if (!S_ISREG(info.st_mode)) {
+        resume_book_store(nullptr);
+        return false;
+    }
+    FILE *file = std::fopen(path, "rb");
+    if (!file) return false;
+    if (std::fclose(file) != 0) return false;
+
+    // Clear before parser startup so a corrupt book cannot cause a boot loop.
+    if (resume_book_store(nullptr) != ESP_OK) return false;
+    book->path = path;
+    book->type = record[0] == 'T' ? "txt" : "reflow";
     return true;
 }

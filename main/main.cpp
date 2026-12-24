@@ -13,6 +13,8 @@
 
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "activities/recent_books.h"
+#include "ui/BookshelfPreferences.h"
 #include "activities/PhoneActivity.h"
 #include "modem/ml307_voice.h"
 #include "input/touch_input.h"
@@ -36,7 +38,9 @@
 #endif
 #endif
 
-extern void launch_home();
+extern void launch_home(bool draw);
+extern void launch_reader(const char *path);
+extern void launch_epub_reader(const char *path);
 
 static const char *TAG = "MyPaper";
 
@@ -187,7 +191,18 @@ extern "C" void app_main(void)
     //          t.time.seconds);
 
     touch_input_init();
-    launch_home();
+#if CONFIG_IDF_TARGET_ESP32S31
+    RecentBook resume;
+    const bool resume_reading = hardware.sd_status == ESP_OK &&
+        bookshelf_preferences::load().resume_on_boot && resume_book_take(&resume);
+    launch_home(!resume_reading); // Home stays underneath, so Back works as usual.
+    if (resume_reading) {
+        if (resume.type == "txt") launch_reader(resume.path.c_str());
+        else launch_epub_reader(resume.path.c_str());
+    }
+#else
+    launch_home(true);
+#endif
 #if CONFIG_IDF_TARGET_ESP32S31
     mypaper::board::s31::keys::sync_context(ActivityManager::instance().generation());
     mypaper::board::s31::keys::init();

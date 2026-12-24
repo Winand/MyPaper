@@ -1,5 +1,6 @@
 #include "activities/SettingActivity.h"
 #include "ui/BookshelfPreferences.h"
+#include "activities/recent_books.h"
 #include "activities/OpdsActivity.h"
 #include <sdkconfig.h>
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -2257,6 +2258,7 @@ class BookshelfSettingsActivity final : public StatusBarActivity {
     using Style = bookshelf_layout::Style;
     static constexpr Style styles[] = {Style::Acrylic, Style::DarkRail, Style::List};
     static constexpr TextId labels[] = {TextId::ShelfAcrylic, TextId::ShelfDarkRail, TextId::ShelfList};
+    enum Row { Skin, Animation, Opds, Resume };
     bookshelf_preferences::Preferences _prefs;
     int _focus = 0;
     bool _picker = false;
@@ -2267,10 +2269,10 @@ class BookshelfSettingsActivity final : public StatusBarActivity {
             if (_prefs.style == styles[index]) return index;
         return 0;
     }
-    int count() const { return 3; }
+    int count() const { return _picker ? 3 : CONFIG_IDF_TARGET_ESP32S31 ? 4 : 3; }
     int row_height() const { return std::max(108, int(system_font::line_height()) + 36); }
     void activate() {
-        if (!_picker && _focus == 2) { launch_opds_settings(); return; }
+        if (!_picker && _focus == Opds) { launch_opds_settings(); return; }
         if (_picker) {
             const auto style = styles[_focus];
             _error = bookshelf_preferences::save("style", static_cast<uint8_t>(style));
@@ -2283,6 +2285,11 @@ class BookshelfSettingsActivity final : public StatusBarActivity {
             _picker = true;
             _focus = selected();
             _error = ESP_OK;
+        } else if (_focus == Resume) {
+            const bool enabled = !_prefs.resume_on_boot;
+            _error = resume_book_store(nullptr);
+            if (_error == ESP_OK) _error = bookshelf_preferences::save("resume_boot", enabled);
+            if (_error == ESP_OK) _prefs.resume_on_boot = enabled;
         } else {
             _error = bookshelf_preferences::save("open_anim", !_prefs.animation);
             if (_error == ESP_OK) _prefs.animation = !_prefs.animation;
@@ -2302,12 +2309,13 @@ class BookshelfSettingsActivity final : public StatusBarActivity {
         for (int index = 0; index < count(); ++index) {
             const int top = HEADER_H + index * height;
             const int baseline = top + (height - system_font::line_height()) / 2;
-            const auto title = _picker ? labels[index] : index ? TextId::ShelfAnimation : TextId::ShelfSkin;
+            const auto title = _picker ? labels[index] : index == Resume ? TextId::ShelfResumeOnBoot
+                : index == Animation ? TextId::ShelfAnimation : TextId::ShelfSkin;
             display.drawFastHLine(PAD, top + height - 1, right - PAD, TFT_BLACK);
             list_focus::draw(display, PAD, top, height, index == _focus);
             const int available = right - left;
             const int limit = !_picker && !index ? available / 2 - 12 : available - 72;
-            if (!_picker && index == 2) {
+            if (!_picker && index == Opds) {
                 system_font::draw_left(display, system_font::ellipsize(text(TextId::OpdsLibraries), limit), left, baseline);
                 system_font::draw_right(display, ">", right, baseline);
                 continue;
@@ -2321,10 +2329,10 @@ class BookshelfSettingsActivity final : public StatusBarActivity {
                 system_font::draw_right(display, ">", right, baseline);
             } else {
                 const int center = top + height / 2;
-                if (_prefs.animation) display.fillRoundRect(right - 56, center - 15, 56, 30, 15, TFT_BLACK);
+                const bool enabled = index == Resume ? _prefs.resume_on_boot : _prefs.animation;
+                if (enabled) display.fillRoundRect(right - 56, center - 15, 56, 30, 15, TFT_BLACK);
                 else display.drawRoundRect(right - 56, center - 15, 56, 30, 15, TFT_BLACK);
-                display.fillCircle(right - (_prefs.animation ? 16 : 40), center, 10,
-                                   _prefs.animation ? TFT_WHITE : TFT_BLACK);
+                display.fillCircle(right - (enabled ? 16 : 40), center, 10, enabled ? TFT_WHITE : TFT_BLACK);
             }
         }
         if (_error != ESP_OK)
@@ -2777,7 +2785,7 @@ private:
         draw_header(text(TextId::Settings));
         const wifi_setting_network_mode_t network_mode = wifi_setting_get_network_mode();
         draw_item(SETTINGS_LANGUAGE, text(TextId::Language), ui_locale::native_name(ui_locale::get()));
-        draw_item(SETTINGS_SYSTEM_FONT, text(TextId::SystemFont), std::to_string(system_font::pixel_size()) + " px");
+        draw_item(SETTINGS_SYSTEM_FONT, text(TextId::SystemFont), font_size_units::format_points(system_font::pixel_size()));
         draw_item(SETTINGS_NETWORK, text(TextId::Network), network_mode == WIFI_SETTING_NETWORK_CELLULAR
                                       ? text(TextId::CellularData)
                                       : std::string(text(TextId::Wifi)) + " / " +
@@ -3416,7 +3424,7 @@ private:
             break;
         case TextId::DisplayAndBrightness: {
             add(TextId::Frontlight, std::to_string(frontlight_get_percent()) + "%", push<FrontlightSettingsActivity>);
-            add(TextId::SystemFont, std::to_string(system_font::pixel_size()) + " px", launch_system_font_settings);
+            add(TextId::SystemFont, font_size_units::format_points(system_font::pixel_size()), launch_system_font_settings);
             std::string wallpaper = standby_wallpaper_path();
             const auto slash = wallpaper.find_last_of('/');
             if (slash != std::string::npos) wallpaper.erase(0, slash + 1);

@@ -226,6 +226,8 @@ class ReaderActivity : public Activity {
     ReaderFrameHistory m_frames;
     TxtPage m_next_page;
     uint32_t m_frame_origin = UINT32_MAX;
+    std::string m_path;
+    bool m_shutdown_progress_saved = false;
 public:
     ReaderActivity(const char *path) {
         ReaderOverlayChapters chapters;
@@ -235,6 +237,7 @@ public:
         m_overlay.set_chapters(chapters);
         m_overlay.set_book_path(path);
         if (g_book.open(path)) {
+            m_path = path;
             recent_book_save(path, "txt", g_book.title.c_str());
             m_reading_timer.configure(path);
         }
@@ -244,12 +247,18 @@ public:
     }
     ~ReaderActivity() {
         m_reading_timer.finish();
-        g_book.save_progress(g_page.start_offset, g_history);
+        if (!m_shutdown_progress_saved) g_book.save_progress(g_page.start_offset, g_history);
         reader_text_renderer().releaseFontStreamCache();
     }
 
     void on_hide() override { m_selection.dismiss(); m_reading_timer.pause(); m_auto_page.reset(); }
     bool uses_reading_standby() const override { return true; }
+    void save_shutdown_resume() override {
+        if (m_path.empty()) return;
+        m_shutdown_progress_saved = g_book.save_progress(g_page.start_offset, g_history, true);
+        if (m_shutdown_progress_saved) resume_book_store(m_path.c_str(), true);
+        else ESP_LOGW(TAG, "Cannot save TXT progress for shutdown resume");
+    }
     const char *standby_book_cover_path() const override { return reader_book_cover_path(); }
     void on_standby_resume() override { m_reading_timer.resume(); m_auto_page.reset(); }
 

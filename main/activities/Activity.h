@@ -44,6 +44,8 @@ public:
     virtual bool prepare_standby() { return true; }
     // A reader without cover artwork still has its own standby preferences.
     virtual bool uses_reading_standby() const { return false; }
+    // Save the current reading position and mark the book for next boot.
+    virtual void save_shutdown_resume() {}
     // Only the foreground reader supplies artwork; other applications use the system wallpaper.
     virtual const char *standby_book_cover_path() const { return nullptr; }
     virtual const char *standby_embedded_cover_path() const { return nullptr; }
