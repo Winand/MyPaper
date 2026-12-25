@@ -32,6 +32,7 @@ set(srcs
     "activities/OfflineMapPickerActivity.cpp"
     "calculator/Calculator.cpp"
     "utils/Json.cpp"
+    "lua/LuaRuntime.cpp"
     "ui/reader_font.cpp"
     "ui/reader_style.cpp"
     "ui/script_conversion.cpp"

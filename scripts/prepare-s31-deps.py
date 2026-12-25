@@ -20,6 +20,8 @@ PACKAGES = (
      "b80ba7ac010bf76c392021586a3e0e0e7ed9c52fcdb970145d2c42dbb198b136"),
     ("libjpeg-turbo", "3.1.1~1", "3.1.1_1",
      "1e10f288db1c9c9089114ad0f5cbd56a1ac44499272c0e895efd4dfd8736d3ae"),
+    ("lua", "5.5.1", "5.5.1",
+     "7d63402709117d7ff50dfe5eab923f6af8075ae9e0fddf4858d2eb7c08a97361"),
 )
 FILES = (
     ("espressif__esp_extractor/include/impl/esp_mjpeg_extractor.h",
