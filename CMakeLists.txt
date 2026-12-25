@@ -72,6 +72,7 @@ if(MYPAPER_BOARD STREQUAL "MyPaperS31")
                        "${CMAKE_CURRENT_LIST_DIR}/managed_components/espressif__esp_hls_stream"
                        "${CMAKE_CURRENT_LIST_DIR}/managed_components/espressif__esp_extractor"
                        "${CMAKE_CURRENT_LIST_DIR}/managed_components/espressif__media_lib_sal"
+                       "${CMAKE_CURRENT_LIST_DIR}/managed_components/espressif__lua"
                        "$ENV{IDF_PATH}/components")
     # UAC1 uses the package_manager module even with dependency resolution off.
     list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/managed_components/espressif__cmake_utilities")

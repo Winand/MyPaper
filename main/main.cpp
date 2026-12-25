@@ -38,6 +38,8 @@
 #endif
 #endif
 
+#include "lua/LuaRuntime.h"
+
 extern void launch_home(bool draw);
 extern void launch_reader(const char *path);
 extern void launch_epub_reader(const char *path);
@@ -189,6 +191,24 @@ extern "C" void app_main(void)
     //          t.time.hours,
     //          t.time.minutes,
     //          t.time.seconds);
+
+    ESP_LOGI(TAG, "Free heap: %lu", (unsigned long)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+    if (hardware.sd_status == ESP_OK) {
+        for (int i = 0; i < 3; ++i) {
+            ESP_LOGW(TAG, "Lua lifecycle iteration %d", i);
+            LuaRuntime lua;
+            const bool initialized = lua.initialize();
+            if (!initialized) {
+                ESP_LOGE(TAG, "Lua initialization failed");
+                break;
+            }
+            const bool executed = lua.execute_file("/sdcard/.reader/plugins/hello/main.lua");
+            ESP_LOGW(TAG, "LUA TEST: execute_file() = %d", executed);
+        }
+    } else {
+        ESP_LOGW(TAG, "LUA TEST: SD mount failed: %s", esp_err_to_name(hardware.sd_status));
+    }
+    ESP_LOGI(TAG, "Free heap: %lu", (unsigned long)heap_caps_get_free_size(MALLOC_CAP_8BIT));
 
     touch_input_init();
 #if CONFIG_IDF_TARGET_ESP32S31

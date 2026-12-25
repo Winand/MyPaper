@@ -39,6 +39,7 @@ idf_component_register(
              espressif__gmf_core espressif__gmf_audio espressif__gmf_io
              espressif__esp_audio_simple_player espressif__esp_hls_stream
              espressif__esp_extractor espressif__media_lib_sal
+             espressif__lua
     # Unlike IDF's special "main" component, this custom application archive
     # is not retained automatically. Keep the strong waveform provider even
     # though M5GFX supplies a weak fallback that otherwise satisfies linking.
