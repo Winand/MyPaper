@@ -1918,6 +1918,40 @@ void queue_duration(const char *path)
     if (xQueueSend(s_duration_queue, &job, 0) != pdTRUE) free(job.path);
 }
 
+// Finds the byte offset of the frame at target_ms. Uses `buf` as scratch space.
+bool find_amr_offset(FILE *f, bool wb, uint32_t target_ms,
+                     uint8_t *buf, size_t cap, long &offset)
+{
+    // Frame sizes including the header byte; 0 = invalid
+    static constexpr uint8_t NB[16] = {13,14,16,18,20,21,27,32,6,0,0,0,0,0,0,1};
+    static constexpr uint8_t WB[16] = {18,24,33,37,41,47,51,59,61,6,0,0,0,0,1,1};
+    const uint8_t *sizes = wb ? WB : NB;
+    const char *magic = wb ? "#!AMR-WB\n" : "#!AMR\n";
+    const size_t header = strlen(magic);
+
+    if (fseek(f, 0, SEEK_SET) || fread(buf, 1, header, f) != header ||
+        memcmp(buf, magic, header)) return false;
+
+    uint32_t frames = target_ms / 20;
+    long base = header;   // file position of the current block
+    size_t at = 0;        // next frame, relative to the block
+    while (frames && !s_stop.load()) {
+        const size_t n = fread(buf, 1, cap, f);
+        if (!n) break;
+        while (frames && at < n) {
+            const uint8_t size = sizes[(buf[at] >> 3) & 15];
+            if (!size) return false;
+            at += size;
+            --frames;
+        }
+        if (!frames) break;
+        at -= n;          // the last frame may cross into the next block
+        base += n;
+    }
+    offset = base + at;
+    return !ferror(f);
+}
+
 void worker_task(void *arg)
 {
     auto *job = static_cast<Job *>(arg);
@@ -1965,6 +1999,23 @@ void worker_task(void *arg)
             ok=select_sink_locked()==ESP_OK || s_tx_pending.load();
         }
         if (!ok) failed=true;
+
+        size_t prefix = 0;
+        const bool nb = job->type == ESP_AUDIO_SIMPLE_DEC_TYPE_AMRNB;
+        const bool wb = job->type == ESP_AUDIO_SIMPLE_DEC_TYPE_AMRWB;
+        if (ok && (nb || wb) && job->start_ms) {
+            long offset = 0;
+            if (find_amr_offset(job->file, wb, job->start_ms, input, INPUT_CHUNK_BYTES, offset) &&
+                !fseek(job->file, offset, SEEK_SET)) {
+                prefix = wb ? 9 : 6;
+                memcpy(input, wb ? "#!AMR-WB\n" : "#!AMR\n", prefix);
+                skip_us = 0;
+            } else {
+                clearerr(job->file);
+                rewind(job->file);   // fall back to decode-and-discard
+            }
+        }
+
         while (ok && !s_stop.load()) {
             if (pcm_held()) {
                 vTaskDelay(pdMS_TO_TICKS(20));
@@ -1999,7 +2050,9 @@ void worker_task(void *arg)
                 s_file_pos.store(uint32_t(ftell(job->file)));
                 continue;
             }
-            const size_t length = fread(input, 1, INPUT_CHUNK_BYTES, job->file);
+            const size_t got = fread(input + prefix, 1, INPUT_CHUNK_BYTES - prefix, job->file);
+            const size_t length = got + prefix;
+            prefix = 0;
             if (length == 0) {
                 if (ferror(job->file)) {
                     ESP_LOGE(TAG, "file read failed");
