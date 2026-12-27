@@ -196,6 +196,16 @@ public:
 
     ~MusicActivity() override
     {
+        // save current playback position on close before deinitializing the audio backend
+        if (_current >= 0 &&
+            (audio_radio_get_state() == AUDIO_PLAYBACK_PLAYING ||
+             audio_radio_get_state() == AUDIO_PLAYBACK_PAUSED)) {
+            uint32_t elapsed = _elapsed_ms;
+            uint32_t duration = _duration_ms;
+            if (audio_radio_get_file_timing(&elapsed, &duration) == ESP_OK) {
+                save_position(elapsed);
+            }
+        }
         audio_radio_deinit();
         if (_last_played >= 0)
             last_played::save(last_played::Source::Music, _tracks[_last_played].path);
