@@ -19,6 +19,7 @@ static const char *FB2_PROGRESS_DIR = "/sdcard/.reader/fb2progress";
 static const char *FB2_CACHE_DIR = "/sdcard/.reader/fb2_tmp";
 static const char *RSS_IMAGE_CACHE_DIR = "/sdcard/.reader/rss_img";
 static const char *MUSIC_COVER_CACHE_DIR = "/sdcard/.reader/music_cover";
+static const char *MUSIC_PROGRESS_DIR = "/sdcard/.reader/musicprogress";
 static const char *DEEPSEEK_SESSIONS_DIR = "/sdcard/.reader/deepseek";
 static const char *MAP_CACHE_DIR = "/sdcard/.reader/map";
 static const char *MAP_IMAGE_FILE = "/sdcard/.reader/map/current.img";
@@ -43,6 +44,7 @@ const char *fb2_progress_dir() { return FB2_PROGRESS_DIR; }
 const char *fb2_cache_dir() { return FB2_CACHE_DIR; }
 const char *rss_image_cache_dir() { return RSS_IMAGE_CACHE_DIR; }
 const char *music_cover_cache_dir() { return MUSIC_COVER_CACHE_DIR; }
+const char *music_progress_dir() { return MUSIC_PROGRESS_DIR; }
 const char *deepseek_sessions_dir() { return DEEPSEEK_SESSIONS_DIR; }
 const char *map_cache_dir() { return MAP_CACHE_DIR; }
 const char *map_viewport_cache_dir() { return "/sdcard/.reader/map/viewports"; }

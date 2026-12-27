@@ -10,6 +10,7 @@
 #include "audio/embedded_cover.h"
 #include "audio/embedded_lyrics.h"
 #include "audio/last_played.h"
+#include "storage/app_paths.h"
 #include "renderer/CoverThumbnail.h"
 #include "renderer/P4JpegDecoder.h"
 #include "ui/SystemFont.h"
@@ -61,6 +62,9 @@ using player_output_control::bottom_y;
 constexpr int LIST_ROW_H = 62;
 constexpr int LIST_INSET = 8;
 constexpr int LIST_FOOTER_H = 62;
+// Skip offsets for rewind / fast-forward.
+constexpr int32_t SKIP_SHORT_MS = 10 * 1000;   // +/-10 s on long press
+constexpr int32_t SKIP_LONG_MS = 60 * 1000;    // +/-1 min on short press
 constexpr int LYRICS_TOP = COVER_Y + 18;
 constexpr int LYRICS_BOTTOM = COVER_Y + COVER_H - 52;
 constexpr int ALBUM_ART_SIZE = 430;
@@ -226,6 +230,8 @@ public:
             _resume_ms = elapsed;
             _resume_pending = true;
             _status.clear();
+            // Persist the position to SD card so it survives a reboot.
+            save_position(elapsed);
         }
         return quiescent;
     }
@@ -272,6 +278,8 @@ public:
         audio_playback_state_t state = audio_radio_get_state();
         if (state == AUDIO_PLAYBACK_FINISHED && !_terminal_handled && _current >= 0) {
             _terminal_handled = true;
+            // Track finished: clear the saved position so we don't resume at the end.
+            clear_position();
             play_next(true);
             return;
         } else if (state == AUDIO_PLAYBACK_ERROR && !_terminal_handled) {
@@ -320,13 +328,24 @@ public:
             if (_view == ContentView::List) page_up();
             return _view == ContentView::List;
         }
-        if (event.type != TouchEventType::Tap) return false;
+        if (event.type != TouchEventType::Tap && event.type != TouchEventType::LongPress) return false;
 
         if (app_status_bar_layout::back_hit(event.x,event.y)) {
             ActivityManager::instance().pop();
             return true;
         }
 
+        // Rewind / fast-forward: short press skips +/-1 min, long press skips +/-10 s.
+        const bool is_long = event.type == TouchEventType::LongPress;
+        const int32_t offset = is_long ? SKIP_SHORT_MS : SKIP_LONG_MS;
+        if (hit_center(event.x, event.y, 140, MAIN_CONTROL_Y, 62, 55)) {
+            skip_playback(-offset);
+            return true;
+        }
+        if (hit_center(event.x, event.y, 545, MAIN_CONTROL_Y, 62, 55)) {
+            skip_playback(offset);
+            return true;
+        }
         if (hit_center(event.x, event.y, 207, MAIN_CONTROL_Y, 62, 55)) {
             play_previous();
             return true;
@@ -458,6 +477,12 @@ private:
     int64_t _volume_toast_hide_us = 0;
     bool _volume_toast_pending = false;
     bool _volume_toast_drawn = false;
+    // Long-press skip state: which skip button is held and when it started.
+    int _skip_hold_target = -1;   // -1 none, 0 = rewind, 1 = fast-forward
+    int64_t _skip_hold_start_us = 0;
+    // Per-track resume position persisted to SD card.
+    std::string _progress_path;
+    uint32_t _saved_position_ms = 0;
     embedded_lyrics::Tags _tags;
     std::string _cover_thumbnail_path;
     std::string _status;
@@ -602,6 +627,14 @@ private:
     void play_index(int index, bool keep_shuffle_order = false, uint32_t start_ms = 0)
     {
         if (index < 0 || index >= (int)_tracks.size()) return;
+        // Persist the position of the currently playing track before switching.
+        if (_current >= 0 && _current != index && audio_radio_get_state() == AUDIO_PLAYBACK_PLAYING) {
+            uint32_t elapsed = _elapsed_ms;
+            uint32_t duration = _duration_ms;
+            if (audio_radio_get_file_timing(&elapsed, &duration) == ESP_OK) {
+                save_position(elapsed);
+            }
+        }
         _focus = index;
         ensure_focus_visible();
         _resume_pending = false;
@@ -610,6 +643,12 @@ private:
         _progress_permille = 0;
         _elapsed_ms = start_ms;
         if (!start_ms) {
+            // Resume from the persisted position for this track, if any.
+            load_saved_position(_tracks[index].path);
+            if (_saved_position_ms > 0) {
+                start_ms = _saved_position_ms;
+                _elapsed_ms = start_ms;
+            }
             _duration_ms = 0;
         } else if (saved_duration > 0) {
             // Avoid resuming into the final fraction of a second, which would
@@ -765,6 +804,73 @@ private:
                            : _focus;
         }
         play_index(previous, true);
+    }
+
+    void skip_playback(int32_t offset_ms)
+    {
+        if (_tracks.empty() || _current < 0) return;
+        uint32_t elapsed = _elapsed_ms;
+        uint32_t duration = _duration_ms;
+        if (audio_radio_get_file_timing(&elapsed, &duration) == ESP_OK) {
+            if (duration > 0) _duration_ms = duration;
+        }
+        int64_t target = int64_t(elapsed) + offset_ms;
+        if (target < 0) target = 0;
+        if (duration > 0 && target > int64_t(duration)) target = duration;
+        play_index(_current, false, uint32_t(target));
+    }
+
+    // Persistent per-track resume position stored on the SD card.
+    std::string progress_file_for(const std::string &path) const
+    {
+        // Use the file name (without extension) as the progress key so that
+        // moving the file within /sdcard/music still resumes correctly.
+        std::string base = path;
+        size_t slash = base.find_last_of('/');
+        if (slash != std::string::npos) base = base.substr(slash + 1);
+        size_t dot = base.find_last_of('.');
+        if (dot != std::string::npos) base = base.substr(0, dot);
+        return std::string(app_paths::music_progress_dir()) + "/" + base + ".pos";
+    }
+
+    void load_saved_position(const std::string &path)
+    {
+        _progress_path = progress_file_for(path);
+        _saved_position_ms = 0;
+        FILE *fp = fopen(_progress_path.c_str(), "rb");
+        if (!fp) return;
+        uint32_t magic = 0, version = 0, position_ms = 0;
+        if (fread(&magic, 1, sizeof(magic), fp) == sizeof(magic) &&
+            fread(&version, 1, sizeof(version), fp) == sizeof(version) &&
+            fread(&position_ms, 1, sizeof(position_ms), fp) == sizeof(position_ms) &&
+            magic == 0x4D505331 && version == 1) {  // "MPS1"
+            _saved_position_ms = position_ms;
+        }
+        fclose(fp);
+    }
+
+    void save_position(uint32_t position_ms)
+    {
+        if (_progress_path.empty()) return;
+        app_paths::ensure_dir(app_paths::music_progress_dir());
+        FILE *fp = fopen(_progress_path.c_str(), "wb");
+        if (!fp) return;
+        uint32_t magic = 0x4D505331, version = 1;
+        fwrite(&magic, 1, sizeof(magic), fp);
+        fwrite(&version, 1, sizeof(version), fp);
+        fwrite(&position_ms, 1, sizeof(position_ms), fp);
+        fflush(fp);
+        fsync(fileno(fp));
+        fclose(fp);
+    }
+
+    void clear_position()
+    {
+        if (!_progress_path.empty()) {
+            remove(_progress_path.c_str());
+            _progress_path.clear();
+            _saved_position_ms = 0;
+        }
     }
 
     void toggle_pause()
@@ -1289,8 +1395,10 @@ private:
     {
         audio_playback_state_t state = audio_radio_get_state();
         _controls_state = state;
+        draw_icon(MusicIconId::Rewind, 140, MAIN_CONTROL_Y);
         draw_icon(MusicIconId::Previous, 207, MAIN_CONTROL_Y);
         draw_play_pause_icon();
+        draw_icon(MusicIconId::FastForward, 545, MAIN_CONTROL_Y);
         draw_icon(MusicIconId::Next, 479, MAIN_CONTROL_Y);
 
         MusicIconId mode_icon = MusicIconId::Sequence;
