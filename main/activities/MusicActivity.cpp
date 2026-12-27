@@ -338,12 +338,8 @@ public:
         // Rewind / fast-forward: short press skips +/-1 min, long press skips +/-10 s.
         const bool is_long = event.type == TouchEventType::LongPress;
         const int32_t offset = is_long ? SKIP_SHORT_MS : SKIP_LONG_MS;
-        if (hit_center(event.x, event.y, 140, MAIN_CONTROL_Y, 62, 55)) {
+        if (hit_center(event.x, event.y, 71, MAIN_CONTROL_Y, 62, 55)) {
             skip_playback(-offset);
-            return true;
-        }
-        if (hit_center(event.x, event.y, 545, MAIN_CONTROL_Y, 62, 55)) {
-            skip_playback(offset);
             return true;
         }
         if (hit_center(event.x, event.y, 207, MAIN_CONTROL_Y, 62, 55)) {
@@ -356,6 +352,10 @@ public:
         }
         if (hit_center(event.x, event.y, 479, MAIN_CONTROL_Y, 62, 55)) {
             play_next();
+            return true;
+        }
+        if (hit_center(event.x, event.y, 615, MAIN_CONTROL_Y, 62, 55)) {
+            skip_playback(offset);
             return true;
         }
         if (hit_center(event.x, event.y, bottom_x(0), bottom_y, 52, 46)) {
@@ -1395,11 +1395,11 @@ private:
     {
         audio_playback_state_t state = audio_radio_get_state();
         _controls_state = state;
-        draw_icon(MusicIconId::Rewind, 140, MAIN_CONTROL_Y);
+        draw_icon(MusicIconId::Rewind, 71, MAIN_CONTROL_Y);
         draw_icon(MusicIconId::Previous, 207, MAIN_CONTROL_Y);
         draw_play_pause_icon();
-        draw_icon(MusicIconId::FastForward, 545, MAIN_CONTROL_Y);
         draw_icon(MusicIconId::Next, 479, MAIN_CONTROL_Y);
+        draw_icon(MusicIconId::FastForward, 615, MAIN_CONTROL_Y);
 
         MusicIconId mode_icon = MusicIconId::Sequence;
         if (_play_mode == PlayMode::Shuffle) mode_icon = MusicIconId::Shuffle;
