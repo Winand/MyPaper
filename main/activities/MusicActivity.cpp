@@ -628,7 +628,11 @@ private:
     {
         if (index < 0 || index >= (int)_tracks.size()) return;
         // Persist the position of the currently playing track before switching.
-        if (_current >= 0 && _current != index && audio_radio_get_state() == AUDIO_PLAYBACK_PLAYING) {
+        // Save whether playing or paused; a paused track still has a valid
+        // resume position that must not be lost.
+        if (_current >= 0 && _current != index &&
+            (audio_radio_get_state() == AUDIO_PLAYBACK_PLAYING ||
+             audio_radio_get_state() == AUDIO_PLAYBACK_PAUSED)) {
             uint32_t elapsed = _elapsed_ms;
             uint32_t duration = _duration_ms;
             if (audio_radio_get_file_timing(&elapsed, &duration) == ESP_OK) {
