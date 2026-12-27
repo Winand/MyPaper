@@ -1,6 +1,6 @@
 #pragma once
 
-#define AUDIO_FILE_ACCEPT_EXTENSIONS ".mp3,.flac,.wav,.m4a,.aac,.ogg,.opus"
+#define AUDIO_FILE_ACCEPT_EXTENSIONS ".mp3,.flac,.wav,.m4a,.aac,.ogg,.opus,.amr,.awb"
 
 namespace audio_file_formats {
 

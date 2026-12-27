@@ -6,8 +6,10 @@
 
 enum class MusicIconId : uint8_t {
     Previous,
+    Rewind,
     Play,
     Pause,
+    FastForward,
     Next,
     Shuffle,
     Sequence,

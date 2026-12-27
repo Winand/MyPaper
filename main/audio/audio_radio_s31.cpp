@@ -1199,6 +1199,8 @@ esp_audio_simple_dec_type_t type_from_path(const char *path)
     if (strcasecmp(dot, ".aac") == 0) return ESP_AUDIO_SIMPLE_DEC_TYPE_AAC;
     if (strcasecmp(dot, ".ogg") == 0) return ESP_AUDIO_SIMPLE_DEC_TYPE_OGG;
     if (strcasecmp(dot, ".opus") == 0) return ESP_AUDIO_SIMPLE_DEC_TYPE_OGG;
+    if (strcasecmp(dot, ".amr") == 0) return ESP_AUDIO_SIMPLE_DEC_TYPE_AMRNB;
+    if (strcasecmp(dot, ".awb") == 0) return ESP_AUDIO_SIMPLE_DEC_TYPE_AMRWB;
     return ESP_AUDIO_SIMPLE_DEC_TYPE_NONE;
 }
 
