@@ -65,6 +65,7 @@ constexpr int LIST_FOOTER_H = 62;
 // Skip offsets for rewind / fast-forward.
 constexpr int32_t SKIP_SHORT_MS = 10 * 1000;   // +/-10 s on long press
 constexpr int32_t SKIP_LONG_MS = 60 * 1000;    // +/-1 min on short press
+constexpr uint32_t SKIP_MIN_POSITION_MS = 15 * 1000;  // don't save positions under 15 s
 constexpr int LYRICS_TOP = COVER_Y + 18;
 constexpr int LYRICS_BOTTOM = COVER_Y + COVER_H - 52;
 constexpr int ALBUM_ART_SIZE = 430;
@@ -865,6 +866,12 @@ private:
     void save_position(uint32_t position_ms)
     {
         if (_progress_path.empty()) return;
+        // Do not persist positions within the first 15 s: the user is likely
+        // previewing or skipping, not setting a meaningful resume point.
+        if (position_ms < SKIP_MIN_POSITION_MS) {
+            clear_position();
+            return;
+        }
         app_paths::ensure_dir(app_paths::music_progress_dir());
         FILE *fp = fopen(_progress_path.c_str(), "wb");
         if (!fp) return;
