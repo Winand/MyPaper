@@ -835,16 +835,15 @@ private:
     }
 
     // Persistent per-track resume position stored on the SD card.
+    // Key is a hash of the full path so that files with the same name in
+    // different folders do not collide.
     std::string progress_file_for(const std::string &path) const
     {
-        // Use the file name (without extension) as the progress key so that
-        // moving the file within /sdcard/music still resumes correctly.
-        std::string base = path;
-        size_t slash = base.find_last_of('/');
-        if (slash != std::string::npos) base = base.substr(slash + 1);
-        size_t dot = base.find_last_of('.');
-        if (dot != std::string::npos) base = base.substr(0, dot);
-        return std::string(app_paths::music_progress_dir()) + "/" + base + ".pos";
+        size_t h = 0;
+        for (const char *p = path.c_str(); p && *p; ++p) h = h * 31 + (unsigned char)*p;
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%08zx", h);
+        return std::string(app_paths::music_progress_dir()) + "/" + buf + ".pos";
     }
 
     void load_saved_position(const std::string &path)
