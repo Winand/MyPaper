@@ -58,7 +58,7 @@ namespace routing {
 constexpr int AUDIO_OUTPUT_SPEAKER=0,AUDIO_OUTPUT_USB=1,AUDIO_OUTPUT_AUTO=2;
 constexpr int AUDIO_PLAYBACK_PLAYING=1;
 std::atomic<bool> s_force_speaker{false},s_active_usb{false},s_bt_ready{true},s_pause{false};
-constexpr int BLUETOOTH_AUDIO_RECEIVE=1,BLUETOOTH_AUDIO_TRANSMIT=2,BLUETOOTH_KEYBOARD_MIC=5;
+constexpr int BLUETOOTH_AUDIO_LOCAL=0,BLUETOOTH_AUDIO_RECEIVE=1,BLUETOOTH_AUDIO_TRANSMIT=2,BLUETOOTH_KEYBOARD_MIC=5;
 std::atomic<int> s_bt_mode{0};
 std::atomic<bool> s_bt_connected{false},s_tx_pending{false};
 bool force_speaker_output(){return s_force_speaker.load();}
@@ -110,7 +110,10 @@ void test(){
     s_source_rate=44100;rate_supported=48000;
     assert(select_sink_locked()==0 && s_active_rate==48000 && starts==4);
     s_output_mode=AUDIO_OUTPUT_SPEAKER;
-    assert(select_sink_locked()==0 && !s_active_usb && s_active_rate==16000 && pa && stops==1);
+    assert(select_sink_locked()==ESP_ERR_INVALID_STATE && s_active_usb && !pa);
+    s_local_slave=true;
+    assert(select_sink_locked()==0 && !s_active_usb && s_active_rate==16000 && !pa && s_pending_unmute && stops==1);
+    pa=true; // First PCM block verified the speaker clock.
     s_output_mode=AUDIO_OUTPUT_USB;connected=false;
     assert(select_sink_locked()==ESP_ERR_NOT_FOUND && !s_active_usb);
     s_output_mode=AUDIO_OUTPUT_AUTO;
@@ -139,14 +142,14 @@ void test(){
     assert(audio_radio_set_output_mode(AUDIO_OUTPUT_USB)==ESP_ERR_NOT_FOUND && !host_on && s_output_mode==AUDIO_OUTPUT_SPEAKER);
     assert(audio_radio_set_output_mode(AUDIO_OUTPUT_AUTO)==0 && host_on && !s_active_usb);
     connected=true;audio_radio_service_output();assert(s_active_usb);
-    s_bt_mode=BLUETOOTH_AUDIO_TRANSMIT;
+    s_bt_mode=BLUETOOTH_AUDIO_TRANSMIT;s_local_slave=false;
     assert(audio_radio_set_output_mode(AUDIO_OUTPUT_SPEAKER)==ESP_ERR_INVALID_STATE);
     assert(s_active_usb && s_usb_streaming);
     s_bt_connected=true;
     assert(audio_radio_set_output_mode(AUDIO_OUTPUT_SPEAKER)==0 && !s_active_usb);
     s_tx_pending=true;
     assert(audio_radio_set_output_mode(AUDIO_OUTPUT_USB)==0 && s_active_usb && !s_tx_pending);
-    s_bt_mode=0;s_bt_connected=false;
+    s_bt_mode=0;s_bt_connected=false;s_local_slave=true;
     connected=false;audio_radio_service_output();
     assert(s_pause && s_usb_loss_pause && s_state==AUDIO_PLAYBACK_PAUSED);
     connected=true;audio_radio_service_output();
@@ -172,10 +175,17 @@ int query_bt_version(bluetooth_audio_probe_t &report,unsigned){
 constexpr unsigned DEFAULT_OUTPUT_RATE=16000, CODEC_DMA_DESC_NUM=6, CODEC_DMA_FRAME_NUM=240,
     CODEC_DMA_FALLBACK_DESC_NUM=4, CODEC_DMA_FALLBACK_FRAME_NUM=160;
 constexpr int BLUETOOTH_AUDIO_LOCAL=1,BLUETOOTH_AUDIO_TRANSMIT=2,ESP_ERR_NO_MEM=-7;
-using gpio_num_t=int;
-namespace pins { constexpr int i2s_bclk=42,i2s_ws=43; }
-constexpr unsigned MALLOC_CAP_INTERNAL=1,MALLOC_CAP_DMA=2;
+std::atomic<bool> s_stop{false};
 std::atomic<int> s_bt_mode{1},s_i2s_error{0};
+int mode_attempts=0,mode_failures=0,late_clocks=0;
+bool start_local_mode(){
+    assert(s_bt_mode==BLUETOOTH_AUDIO_LOCAL);
+    ++mode_attempts;
+    if(mode_failures){--mode_failures;return false;}
+    return true;
+}
+constexpr unsigned MALLOC_CAP_INTERNAL=1,MALLOC_CAP_DMA=2;
+
 std::atomic<bool> s_local_return_pending{true};
 std::atomic<unsigned> s_output_rate{44100},s_bt_link_revision{1};
 bool s_local_slave=false,s_transmit_slave=true,s_clock_uncertain=true,clocks=true,created=false;
@@ -184,25 +194,39 @@ bool uart_send(const char *cmd){
     assert(created && !strcmp(cmd,"AT+SAMPLE=16000\r"));++sends;return true;
 }
 bool uart_log_reply(unsigned){return false;}
-bool probe_pin_driven(int,const char*){return clocks;}
 bool s_slave_high_rate=false,apll_available=true;
-int create_i2s(bool master,unsigned,unsigned,bool use_apll){
-    assert(!master);
+int create_i2s(unsigned,unsigned,bool use_apll){
     if(use_apll && !apll_available)return ESP_ERR_INVALID_ARG;
     s_slave_high_rate=use_apll;created=true;return ESP_OK;
 }
 void destroy_i2s(){created=false;}
 unsigned after_command=16000;
 unsigned measure_master_rate(unsigned* raw=nullptr,bool switching=false){
-    assert(created);return switching ? after_command : measured;
+    assert(created && raw);
+    if(late_clocks){--late_clocks;return *raw=0;}
+    if(!clocks)return *raw=0;
+    return *raw=switching && measured==44100 ? after_command : measured;
 }
-'''+function('bool configure_sink_clock()')+r'''
+'''+function('bool probe_matches(')+'\n'+function('bool configure_sink_clock()')+r'''
 void test(){
     assert(configure_sink_clock() && sends==0 && !s_local_return_pending && s_slave_high_rate);
     assert(s_local_slave && !s_transmit_slave && !s_clock_uncertain && s_output_rate==16000);
     destroy_i2s();
     assert(configure_sink_clock() && sends==0); // Normal local startup.
     destroy_i2s();
+    version="V1.14";
+    mode_attempts=0;late_clocks=1;
+    assert(configure_sink_clock() && mode_attempts==2 && s_local_slave && s_slave_high_rate);
+    destroy_i2s();
+    mode_attempts=0;mode_failures=1;
+    assert(configure_sink_clock() && mode_attempts==2 && s_local_slave);
+    destroy_i2s();
+    mode_attempts=0;mode_failures=2;
+    assert(!configure_sink_clock() && mode_attempts==2 && !created);
+    mode_attempts=0;clocks=false;
+    assert(!configure_sink_clock() && mode_attempts==2 && !created && !s_local_slave);
+    clocks=true;
+    puts("BH1098G late clocks, missing clocks and local mode retry PASS");
     s_local_return_pending=true;measured=44100;
     assert(configure_sink_clock() && sends==1 && s_output_rate==16000);
     destroy_i2s();
@@ -300,6 +324,9 @@ bool configure_sink_clock(){if(failures){--failures;return false;}s_tx=s_rx=1;s_
 '''+function('bool pcm_held()')+'\n'+function('esp_err_t begin_playback_to_bt()')+'\n'+function('bool finish_playback_to_bt()')+r'''
 '''+function('bool adapt_playback_locked(uint32_t source)\n{')+r'''
 void test(){
+    s_bt_mode=BLUETOOTH_AUDIO_LOCAL;s_transmit_slave=false;
+    assert(!adapt_playback_locked(44100) && !pa);
+    s_bt_mode=BLUETOOTH_AUDIO_TRANSMIT;s_transmit_slave=true;
     assert(adapt_playback_locked(44100) && s_active_rate==16000);
     assert(adapt_transmit_locked(44100) && commands==0);
     clock_rate=48000;
@@ -547,7 +574,7 @@ bool uart_send(const char *cmd){tx+=cmd;return true;}
 bool uart_log_reply(int){return true;}
 int read_bt_events(const char* reply,int,bool=false){expected=reply?reply:"";return ESP_OK;}
 void publish_bt_link(bool on){s_bt_connected=on;}
-'''+function('esp_err_t request_bt_mode(bluetooth_audio_mode_t mode, bool interrupt_for_call = false)')+'\n'+function('esp_err_t bluetooth_send_shortcut(')+r'''
+'''+function('esp_err_t request_bt_mode(bluetooth_audio_mode_t mode, bool interrupt_for_call = false, uint32_t timeout_ms = 1600)')+'\n'+function('esp_err_t bluetooth_send_shortcut(')+r'''
 void test(){
     assert(request_bt_mode(4)==ESP_ERR_INVALID_ARG && tx.empty());
     assert(request_bt_mode(5)==ESP_OK && tx=="AT+MODE=5\r\n" && expected=="SET MODE 5");

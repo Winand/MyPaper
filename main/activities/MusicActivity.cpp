@@ -10,7 +10,6 @@
 #include "audio/embedded_cover.h"
 #include "audio/embedded_lyrics.h"
 #include "audio/last_played.h"
-#include "storage/app_paths.h"
 #include "renderer/CoverThumbnail.h"
 #include "renderer/P4JpegDecoder.h"
 #include "ui/SystemFont.h"
@@ -28,12 +27,10 @@
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
-#include <optional>
 #include <cstring>
 #include <string>
 #include <strings.h>
@@ -73,7 +70,7 @@ constexpr bool supports_position =
 #endif
 constexpr int32_t SKIP_SHORT_MS = 10 * 1000;   // +/-10 s on long press
 constexpr int32_t SKIP_LONG_MS = 60 * 1000;    // +/-1 min on short press
-constexpr uint32_t SKIP_MIN_POSITION_MS = 15 * 1000;  // don't save positions under 15 s
+constexpr uint32_t MIN_RESUME_MS = 15 * 1000;  // don't save positions under 15 s
 // Use the outer bottom-row centers as the anchors for the five controls.
 constexpr int main_control_x(int column)
 {
@@ -215,19 +212,24 @@ public:
 
     ~MusicActivity() override
     {
-        // save current playback position on close before deinitializing the audio backend
-        if (supports_position && _current >= 0 &&
-            (audio_radio_get_state() == AUDIO_PLAYBACK_PLAYING ||
-             audio_radio_get_state() == AUDIO_PLAYBACK_PAUSED)) {
-            uint32_t elapsed = _elapsed_ms;
-            uint32_t duration = _duration_ms;
-            if (audio_radio_get_file_timing(&elapsed, &duration) == ESP_OK) {
-                save_position(elapsed);
+        // Only the track active at exit owns a resume point. Shutdown first
+        // stops the backend via prepare_standby(), leaving a RAM snapshot.
+        uint32_t position = 0;
+        if (supports_position && _last_played >= 0 && _current == _last_played) {
+            const auto state = audio_radio_get_state();
+            if (_resume_pending) {
+                position = _resume_ms;
+            } else if (state == AUDIO_PLAYBACK_PLAYING || state == AUDIO_PLAYBACK_PAUSED) {
+                uint32_t elapsed = 0, duration = 0;
+                position = audio_radio_get_file_timing(&elapsed, &duration) == ESP_OK
+                               ? elapsed : _elapsed_ms;
+                if (duration && position >= duration) position = 0;
             }
         }
         audio_radio_deinit();
         if (_last_played >= 0)
-            last_played::save(last_played::Source::Music, _tracks[_last_played].path);
+            last_played::save(last_played::Source::Music, _tracks[_last_played].path,
+                              position >= MIN_RESUME_MS ? position : 0);
     }
 
 #if CONFIG_IDF_TARGET_ESP32S31
@@ -259,8 +261,6 @@ public:
             _resume_ms = elapsed;
             _resume_pending = true;
             _status.clear();
-            // Persist the position to SD card so it survives a reboot.
-            save_position(elapsed);
         }
         return quiescent;
     }
@@ -289,9 +289,14 @@ public:
                      _initial_path.c_str());
             _initial_path.clear();
         }
-        const int saved = find_track(last_played::load(last_played::Source::Music));
+        uint32_t position = 0;
+        const int saved = find_track(last_played::load(last_played::Source::Music, &position));
         if (saved >= 0) {
             _current = _focus = saved;
+            if (supports_position && position >= MIN_RESUME_MS) {
+                _elapsed_ms = _resume_ms = position;
+                _resume_pending = true;
+            }
             _view = ContentView::Cover;
             prepare_track_metadata(saved);
         } else if (_tracks.empty()) {
@@ -307,8 +312,6 @@ public:
         audio_playback_state_t state = audio_radio_get_state();
         if (state == AUDIO_PLAYBACK_FINISHED && !_terminal_handled && _current >= 0) {
             _terminal_handled = true;
-            // Track finished: clear the saved position so we don't resume at the end.
-            clear_position();
             play_next(true);
             return;
         } else if (state == AUDIO_PLAYBACK_ERROR && !_terminal_handled) {
@@ -412,7 +415,7 @@ public:
         int index = hit_track(event.x, event.y);
         if (index >= 0) {
             _focus = index;
-            if (_current == index) toggle_pause();
+            if (_current == index && _last_played >= 0) toggle_pause();
             else play_index(index);
             return true;
         }
@@ -445,7 +448,7 @@ public:
             return true;
         }
         if (key == APP_KEY_OK) {
-            if (_view == ContentView::List && _current != _focus) play_index(_focus);
+            if (_view == ContentView::List && (_current != _focus || _last_played < 0)) play_index(_focus);
             else toggle_pause();
             return true;
         }
@@ -649,28 +652,17 @@ private:
         prepare_cover(_tracks[index].path);
     }
 
-    void play_index(int index, bool keep_shuffle_order = false, std::optional<uint32_t> start_ms = std::nullopt)
+    void play_index(int index, bool keep_shuffle_order = false, uint32_t start_ms = 0)
     {
         if (index < 0 || index >= (int)_tracks.size()) return;
-        // Persist the position of the currently playing track before switching.
-        // Save whether playing or paused; a paused track still has a valid
-        // resume position that must not be lost.
-        if (supports_position && _current >= 0 && _current != index &&
-            (audio_radio_get_state() == AUDIO_PLAYBACK_PLAYING ||
-             audio_radio_get_state() == AUDIO_PLAYBACK_PAUSED)) {
-            uint32_t elapsed = _elapsed_ms;
-            uint32_t duration = _duration_ms;
-            if (audio_radio_get_file_timing(&elapsed, &duration) == ESP_OK) {
-                save_position(elapsed);
-            }
-        }
+        // Explicit selection, previous/next and automatic advance all
+        // start at zero. Only Play on re-entry and seek pass an offset.
         _focus = index;
         ensure_focus_visible();
         _resume_pending = false;
         _resume_ms = 0;
         const uint32_t saved_duration = index == _current ? _duration_ms : 0;
-        _elapsed_ms = start_ms.value_or(0);
-        if (supports_position && !start_ms) _elapsed_ms = load_saved_position(_tracks[index].path);
+        _elapsed_ms = start_ms;
         _progress_permille = 0;
         _duration_ms = saved_duration;
         if (saved_duration > 0) {
@@ -830,7 +822,7 @@ private:
         if (_tracks.empty() || _current < 0) return;
         uint32_t elapsed = _elapsed_ms;
         uint32_t duration = _duration_ms;
-        if (audio_radio_get_file_timing(&elapsed, &duration) == ESP_OK) {
+        if (!_resume_pending && audio_radio_get_file_timing(&elapsed, &duration) == ESP_OK) {
             if (duration > 0) _duration_ms = duration;
         }
         int64_t target = int64_t(elapsed) + offset_ms;
@@ -839,63 +831,14 @@ private:
         play_index(_current, false, uint32_t(target));
     }
 
-    // Persistent per-track resume position stored on the SD card.
-    // Key is a hash of the full path so that files with the same name in
-    // different folders do not collide.
-    std::string progress_file_for(const std::string &path) const
-    {
-        size_t h = 0;
-        for (const char *p = path.c_str(); p && *p; ++p) h = h * 31 + (unsigned char)*p;
-        char buf[16];
-        snprintf(buf, sizeof(buf), "%08zx", h);
-        return std::string(app_paths::music_progress_dir()) + "/" + buf + ".pos";
-    }
-
-    uint32_t load_saved_position(const std::string &path) const
-    {
-        const auto progress_path = progress_file_for(path);
-        FILE *fp = fopen(progress_path.c_str(), "rb");
-        if (!fp) return 0;
-        uint32_t magic = 0, version = 0, position_ms = 0;
-        const bool valid = fread(&magic, 1, sizeof(magic), fp) == sizeof(magic) &&
-            fread(&version, 1, sizeof(version), fp) == sizeof(version) &&
-            fread(&position_ms, 1, sizeof(position_ms), fp) == sizeof(position_ms) &&
-            magic == 0x4D505331 && version == 1;  // "MPS1"
-        fclose(fp);
-        return valid ? position_ms : 0;
-    }
-
-    void save_position(uint32_t position_ms)
-    {
-        if (!supports_position || _current < 0 || _current >= int(_tracks.size())) return;
-        // Do not persist positions within the first 15 s: the user is likely
-        // previewing or skipping, not setting a meaningful resume point.
-        if (position_ms < SKIP_MIN_POSITION_MS) {
-            clear_position();
-            return;
-        }
-        app_paths::ensure_dir(app_paths::music_progress_dir());
-        const auto progress_path = progress_file_for(_tracks[_current].path);
-        FILE *fp = fopen(progress_path.c_str(), "wb");
-        if (!fp) return;
-        uint32_t magic = 0x4D505331, version = 1;
-        fwrite(&magic, 1, sizeof(magic), fp);
-        fwrite(&version, 1, sizeof(version), fp);
-        fwrite(&position_ms, 1, sizeof(position_ms), fp);
-        fflush(fp);
-        fsync(fileno(fp));
-        fclose(fp);
-    }
-
-    void clear_position()
-    {
-        if (!supports_position || _current < 0 || _current >= int(_tracks.size())) return;
-        remove(progress_file_for(_tracks[_current].path).c_str());
-    }
-
     void toggle_pause()
     {
         if (_tracks.empty()) return;
+        if (_resume_pending && _current >= 0) {
+            // Resume only via Play after re-entry or standby.
+            play_index(_current, false, _resume_ms);
+            return;
+        }
         if (_current < 0 || _last_played < 0) {
             play_index(_current < 0 ? _focus : _current);
             return;
@@ -907,11 +850,6 @@ private:
             ret = audio_radio_pause();
         } else if (state == AUDIO_PLAYBACK_PAUSED) {
             ret = audio_radio_resume();
-        } else if (_resume_pending && _current >= 0) {
-            // Audio was stopped for normal standby; continue from the saved
-            // position instead of restarting the track.
-            play_index(_current, false, _resume_ms);
-            return;
         } else {
             play_index(_current);
             return;

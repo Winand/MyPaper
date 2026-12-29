@@ -54,7 +54,6 @@
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_heap_caps.h>
-#include <esp_rom_sys.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
 #include <esp_netif.h>
@@ -119,6 +118,9 @@ constexpr int LIVE_HTTP_READ_TIMEOUT_MS = 3000;
 // too short (AT+RX=2 went unanswered); the reference board leaves the rail on
 // for seconds before the same sequence.
 constexpr uint32_t BT_BOOT_SETTLE_MS = 1200;
+// Includes two RX/MODE attempts, a version cache miss and clock verification.
+constexpr uint32_t BT_INIT_TIMEOUT_MS = 7000;
+constexpr int64_t BT_INIT_TIMEOUT_US = BT_INIT_TIMEOUT_MS * 1000LL;
 
 
 // PCA9535 register map.  P0.4 is PA_EN (NS4150B CTRL, active high) and
@@ -401,6 +403,7 @@ esp_err_t select_sink_locked(bool manual_speaker_fallback = false)
         const auto error = s_i2s_error.load();
         return error == ESP_OK ? ESP_ERR_INVALID_STATE : error;
     }
+    if (s_bt_mode.load() == BLUETOOTH_AUDIO_LOCAL && !s_local_slave) return ESP_ERR_INVALID_STATE;
     // Keep USB live until the replacement sink is usable.
     if (s_usb_streaming) usb_audio_output_stop();
     s_usb_streaming=false;
@@ -409,7 +412,7 @@ esp_err_t select_sink_locked(bool manual_speaker_fallback = false)
     // The first decoded buffer supplies the rate. Leave the PA muted until
     // that buffer has selected and verified the local clock.
     s_pending_unmute = s_local_slave;
-    if (!s_pending_unmute) pa_set(s_state.load()==AUDIO_PLAYBACK_PLAYING && !s_pause.load());
+    if (!s_pending_unmute) pa_set(false);
     return ESP_OK;
 }
 
@@ -731,11 +734,11 @@ bool write_pcm(const uint8_t *data, uint32_t frames, uint8_t pcm_bits=16)
 
 void destroy_i2s();
 
-esp_err_t create_i2s(bool esp_master, unsigned descriptors, unsigned frames, bool use_apll)
+esp_err_t create_i2s(unsigned descriptors, unsigned frames, bool use_apll)
 {
     i2s_chan_config_t channel_config = {
         .id = I2S_NUM_0,
-        .role = esp_master ? I2S_ROLE_MASTER : I2S_ROLE_SLAVE,
+        .role = I2S_ROLE_SLAVE,
         .dma_desc_num = descriptors,
         .dma_frame_num = frames,
         .auto_clear_after_cb = true,
@@ -754,7 +757,7 @@ esp_err_t create_i2s(bool esp_master, unsigned descriptors, unsigned frames, boo
     // BH1098G supplies BCLK/WS; 32-bit stereo slots carry left-justified PCM.
     i2s_std_config_t std_config = {};
     std_config.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(DEFAULT_OUTPUT_RATE);
-    if (!esp_master && use_apll) {
+    if (use_apll) {
         // BH1098G can change WS without restarting DMA. Size the internal
         // slave clock for the fastest BCLK (48 kHz x 2 x 32 bits), keeping
         // MCLK/BCLK above IDF's minimum of 8 even after AT+SAMPLE switches.
@@ -794,15 +797,14 @@ esp_err_t create_i2s(bool esp_master, unsigned descriptors, unsigned frames, boo
         s_rx = s_tx = nullptr;
         return err;
     }
-    s_slave_high_rate = !esp_master && use_apll;
+    s_slave_high_rate = use_apll;
     i2s_chan_info_t info = {};
-    if (!esp_master && i2s_channel_get_info(s_tx, &info) == ESP_OK) {
+    if (i2s_channel_get_info(s_tx, &info) == ESP_OK) {
         ESP_LOGI(TAG, "I2S slave timing: %s MCLK=%u Hz, configured max BCLK=%u Hz",
                  s_slave_high_rate ? "APLL" : "XTAL", unsigned(info.mclk_hz), unsigned(info.bclk_hz));
     }
     s_codec_dma_frames.store(descriptors * frames);
-    ESP_LOGI(TAG, "I2S %s ready bclk=%d ws=%d dout=%d din=%d DMA=%u x %u",
-             esp_master ? "master 16000 Hz" : "slave",
+    ESP_LOGI(TAG, "I2S slave ready bclk=%d ws=%d dout=%d din=%d DMA=%u x %u",
              pins::i2s_bclk, pins::i2s_ws, pins::i2s_dout, pins::i2s_din, descriptors, frames);
     return ESP_OK;
 }
@@ -820,39 +822,6 @@ void destroy_i2s()
         s_rx = nullptr;
     }
 }
-
-// Sample a clock line against both internal pulls.  A line the module drives
-// wins over the weak pull; a high-Z line follows it.  Only a line that reads
-// low with pull-down AND high with pull-up is treated as idle, so a toggling
-// or noisy signal is never mistaken for high-Z.
-bool probe_pin_driven(gpio_num_t pin, const char *name)
-{
-    auto sample = [pin](bool pull_up) {
-        gpio_config_t config = {};
-        config.pin_bit_mask = 1ULL << pin;
-        config.mode = GPIO_MODE_INPUT;
-        config.pull_up_en = pull_up ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
-        config.pull_down_en = pull_up ? GPIO_PULLDOWN_DISABLE : GPIO_PULLDOWN_ENABLE;
-        config.intr_type = GPIO_INTR_DISABLE;
-        gpio_config(&config);
-        esp_rom_delay_us(200);
-        unsigned high = 0;
-        for (int i = 0; i < 64; ++i) {
-            high += gpio_get_level(pin) ? 1 : 0;
-            esp_rom_delay_us(10);
-        }
-        return high;
-    };
-    const unsigned high_pull_down = sample(false);
-    const unsigned high_pull_up = sample(true);
-    gpio_set_pull_mode(pin, GPIO_FLOATING);
-    const bool driven = high_pull_down > 0 || high_pull_up < 64;
-    ESP_LOGI(TAG, "I2S %s GPIO%d %s (pull-down high=%u/64, pull-up high=%u/64)",
-             name, (int)pin, driven ? "driven by BH1098G" : "high-Z",
-             high_pull_down, high_pull_up);
-    return driven;
-}
-
 
 bool start_uart()
 {
@@ -1065,45 +1034,59 @@ bool local_sample_supported()
     return supported;
 }
 
-// Only supply BCLK/WS if both lines are high-Z. Otherwise let BH1098G
-// drive them to avoid two masters fighting over the bus.
+esp_err_t request_bt_mode(bluetooth_audio_mode_t mode, bool interrupt_for_call, uint32_t timeout_ms);
+
+bool probe_matches(uint32_t hz, uint32_t target)
+{
+    // Stricter than the normal playback snap tolerance, so 44.1 and 48 kHz
+    // never overlap and a marginal measurement is not reported as a pass.
+    return target && hz >= target - target / 50 && hz <= target + target / 50;
+}
+
+bool start_local_mode()
+{
+    uart_flush_input(UART_NUM_1);
+    s_bt_line_size = 0;
+    s_bt_line_overflow = false;
+    const auto result = request_bt_mode(BLUETOOTH_AUDIO_LOCAL, false, 1000);
+    ESP_LOGI(TAG, "BH1098G local mode ack: %s", esp_err_to_name(result));
+    return result == ESP_OK;
+}
+
+// BH1098G owns BCLK/WS even when its outputs temporarily float during
+// startup. Driving those pins from the ESP would compete with a late clock.
 bool configure_sink_clock()
 {
     const bool local = s_bt_mode.load() == BLUETOOTH_AUDIO_LOCAL;
-    const bool returning = local && s_local_return_pending.load();
-    // MODE=1 normally selects 16 kHz itself. Reprogramming an already
-    // running clock here can disturb the local DAC after a TX session.
+    const bool returning = local && s_local_return_pending.exchange(false);
     if (returning) vTaskDelay(pdMS_TO_TICKS(500));
     s_local_slave = false;
     s_transmit_slave = false;
     s_clock_uncertain = false;
     s_rejected_rates = 0;
     s_output_rate.store(DEFAULT_OUTPUT_RATE);
-    const bool bclk_driven = probe_pin_driven((gpio_num_t)pins::i2s_bclk, "BCLK");
-    const bool ws_driven = probe_pin_driven((gpio_num_t)pins::i2s_ws, "WS");
-    const bool esp_master = !bclk_driven && !ws_driven;
-    if (returning && (!bclk_driven || !ws_driven)) {
-        ESP_LOGE(TAG, "BT -> speaker: missing external clock, keeping PA muted");
-        s_i2s_error.store(ESP_ERR_INVALID_STATE);
-        s_local_return_pending.store(false);
-        return false;
-    }
-    if (!esp_master && (!bclk_driven || !ws_driven)) {
-        ESP_LOGW(TAG, "BH1098G drives only one of BCLK/WS; staying I2S slave");
+    bool retried = false;
+    if (local && !returning && !start_local_mode()) {
+        retried = true;
+        ESP_LOGW(TAG, "Retrying BH1098G local mode");
+        if (!start_local_mode()) {
+            s_i2s_error.store(ESP_ERR_INVALID_STATE);
+            return false;
+        }
     }
     constexpr uint32_t dma = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
     ESP_LOGI(TAG, "I2S DMA before init: free=%u largest=%u",
              unsigned(heap_caps_get_free_size(dma)),
              unsigned(heap_caps_get_largest_free_block(dma)));
-    s_local_sample_supported = local && !esp_master && local_sample_supported();
-    const bool use_apll = !esp_master && (!local || s_local_sample_supported);
-    auto init = [esp_master, use_apll](unsigned descriptors, unsigned frames) {
-        auto err = create_i2s(esp_master, descriptors, frames, use_apll);
+    s_local_sample_supported = local && local_sample_supported();
+    const bool use_apll = !local || s_local_sample_supported;
+    auto init = [use_apll](unsigned descriptors, unsigned frames) {
+        auto err = create_i2s(descriptors, frames, use_apll);
         if (use_apll && err == ESP_ERR_INVALID_ARG) {
             // An APLL already in use at a lower frequency may be unable to
             // supply the requested MCLK. Keep standard-rate audio available.
             ESP_LOGW(TAG, "I2S APLL configuration rejected, retrying with 16 kHz XTAL timing");
-            err = create_i2s(false, descriptors, frames, false);
+            err = create_i2s(descriptors, frames, false);
         }
         return err;
     };
@@ -1116,29 +1099,38 @@ bool configure_sink_clock()
     }
     s_i2s_error.store(error);
     if (error != ESP_OK) return false;
-    if (esp_master) {
-        // No measurement is possible (and none is needed) when the ESP owns
-        // the clock: the reference path runs the local I2S link at 16 kHz.
-        s_output_rate.store(DEFAULT_OUTPUT_RATE);
-        ESP_LOGI(TAG, "BH1098G leaves BCLK/WS high-Z; ESP is I2S master at %u Hz",
-                 (unsigned)DEFAULT_OUTPUT_RATE);
-        return true;
+    uint32_t raw = 0;
+    uint32_t detected = measure_master_rate(&raw);
+    if (detected == 0 || !probe_matches(raw, detected)) {
+        // A mode acknowledgment can precede the first valid clock. Allow
+        // one extra mode request on cold start, never on the BT TX route.
+        if (local && !returning && !retried && !s_stop.load()) {
+            ESP_LOGW(TAG, "Missing speaker clock, retrying BH1098G local mode");
+            if (!start_local_mode()) {
+                destroy_i2s();
+                s_i2s_error.store(ESP_ERR_INVALID_STATE);
+                return false;
+            }
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(300));
+        }
+        detected = measure_master_rate(&raw, local);
+        if (!probe_matches(raw, detected)) detected = 0;
     }
-    uint32_t detected = measure_master_rate();
-    if (detected == 0) {
-        // The chip may answer AT+MODE=1 before its I2S clock is running.
-        vTaskDelay(pdMS_TO_TICKS(300));
-        detected = measure_master_rate();
+    if (local && !detected) {
+        ESP_LOGE(TAG, "No verified BH1098G speaker clock, keeping PA muted");
+        destroy_i2s();
+        s_i2s_error.store(ESP_ERR_INVALID_STATE);
+        return false;
     }
     if (returning) {
-        s_local_return_pending.store(false);
         if (s_local_sample_supported && (detected == 44100 || detected == 48000)) {
             ESP_LOGW(TAG, "BT -> speaker: inherited %u Hz, restoring 16000 Hz", unsigned(detected));
             if (uart_send("AT+SAMPLE=16000\r")) {
                 vTaskDelay(pdMS_TO_TICKS(300));
                 (void)uart_log_reply(100);
-                uint32_t raw = 0;
                 detected = measure_master_rate(&raw, true);
+                if (!probe_matches(raw, detected)) detected = 0;
             }
         }
         if (detected != DEFAULT_OUTPUT_RATE) {
@@ -1173,18 +1165,6 @@ void bt_init_task(void *)
         // sink_init() just switched the rail on: wait for the module to boot
         // before the first AT, otherwise the command is silently dropped.
         vTaskDelay(pdMS_TO_TICKS(BT_BOOT_SETTLE_MS));
-        uart_send("AT+RX=2\r\n");
-        vTaskDelay(pdMS_TO_TICKS(700));
-        if (!uart_log_reply(150)) {
-            // This command selects the local I2S audio path.  If it was lost the
-            // module still answers AT+MODE=1 but stays silent, so resend it once.
-            uart_send("AT+RX=2\r\n");
-            vTaskDelay(pdMS_TO_TICKS(700));
-            (void)uart_log_reply(150);
-        }
-        uart_send("AT+MODE=1\r\n");
-        vTaskDelay(pdMS_TO_TICKS(500));
-        (void)uart_log_reply(150);
     }
 
     if (s_bt_mode.load() != BLUETOOTH_AUDIO_RECEIVE && s_bt_mode.load() != BLUETOOTH_KEYBOARD_MIC &&
@@ -1208,8 +1188,7 @@ bool sink_init(bool keep_call_pa = false)
         return false;
     }
     ESP_LOGI(TAG, "BT/PA rail on (PCA P1.4)");
-    // I2S is created by bt_init_task once the module has entered mode 1 and
-    // its clock direction is known.
+    // bt_init_task configures the slave after the module enters audio mode.
     return s_uart_installed || start_uart();
 }
 
@@ -2074,7 +2053,7 @@ void worker_task(void *arg)
         // writing without a master clock only spins on timeouts.
         const int64_t wait_started = esp_timer_get_time();
         while (!s_active_usb.load() && !s_bt_ready.load() && !s_stop.load() &&
-               esp_timer_get_time() - wait_started < 6000000) {
+               esp_timer_get_time() - wait_started < BT_INIT_TIMEOUT_US) {
             vTaskDelay(pdMS_TO_TICKS(50));
         }
         ESP_LOGI(TAG, "PCM path %s after %lld ms (rate=%u Hz, volume=%d)",
@@ -2328,7 +2307,7 @@ esp_err_t audio_radio_play(const char *url)
         std::lock_guard<std::mutex> pcm(s_pcm_mutex);
         (void)select_sink_locked();
     }
-    const int64_t deadline = esp_timer_get_time() + 6000000;
+    const int64_t deadline = esp_timer_get_time() + BT_INIT_TIMEOUT_US;
     while (!s_active_usb.load() && !s_bt_ready.load() && esp_timer_get_time() < deadline) vTaskDelay(pdMS_TO_TICKS(20));
     esp_err_t route=ESP_FAIL;
     { std::lock_guard<std::mutex> pcm(s_pcm_mutex); route=select_sink_locked(); }
@@ -2347,7 +2326,6 @@ esp_err_t audio_radio_play(const char *url)
     s_state.store(AUDIO_PLAYBACK_PLAYING);
     s_network_active.store(true);
     s_network_write_enabled.store(true);
-    if (!s_active_usb.load() && !s_local_slave) pa_set(true);
     const auto result = esp_audio_simple_player_run(s_network_player, url, nullptr);
     if (result != ESP_GMF_ERR_OK) {
         ESP_LOGE(TAG, "radio start failed: %d", (int)result);
@@ -2729,7 +2707,7 @@ static void deinitialize_audio(bool use_usb)
     xSemaphoreGive(s_lock);
 
     if (s_bt_running.load()) {
-        if (xSemaphoreTake(s_bt_done, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        if (xSemaphoreTake(s_bt_done, pdMS_TO_TICKS(BT_INIT_TIMEOUT_MS)) != pdTRUE) {
             ESP_LOGW(TAG, "BT init task still running during deinit");
             s_initialized.store(true);
             return;
@@ -3021,7 +2999,7 @@ esp_err_t read_bt_events(const char *expected, uint32_t timeout_ms, bool interru
     return expected ? ESP_ERR_TIMEOUT : ESP_OK;
 }
 
-esp_err_t request_bt_mode(bluetooth_audio_mode_t mode, bool interrupt_for_call = false)
+esp_err_t request_bt_mode(bluetooth_audio_mode_t mode, bool interrupt_for_call = false, uint32_t timeout_ms = 1600)
 {
     if (mode == BLUETOOTH_KEYBOARD_MIC) {
         if (!uart_send("AT+MODE=5\r\n")) return ESP_FAIL;
@@ -3054,14 +3032,7 @@ esp_err_t request_bt_mode(bluetooth_audio_mode_t mode, bool interrupt_for_call =
         }
     }
     if (!uart_send(commands[index])) return ESP_FAIL;
-    return read_bt_events(replies[index], 1600, interrupt_for_call);
-}
-
-bool probe_matches(uint32_t hz, uint32_t target)
-{
-    // Stricter than the normal playback snap tolerance, so 44.1 and 48 kHz
-    // never overlap and a marginal measurement is not reported as a pass.
-    return hz >= target - target / 50 && hz <= target + target / 50;
+    return read_bt_events(replies[index], timeout_ms, interrupt_for_call);
 }
 
 enum class SampleReply { Unknown, Rejected, Ok, Echo, TxFailed };
@@ -3188,7 +3159,10 @@ bool adapt_playback_locked(uint32_t source)
     }
     if (s_transmit_slave && s_bt_mode.load()==BLUETOOTH_AUDIO_TRANSMIT)
         return adapt_transmit_locked(source);
-    if (!s_local_slave || s_bt_mode.load()!=BLUETOOTH_AUDIO_LOCAL) return true;
+    if (!s_local_slave || s_bt_mode.load()!=BLUETOOTH_AUDIO_LOCAL) {
+        ESP_LOGE(TAG, "PCM has no matching BH1098G slave route, stopping playback");
+        return false;
+    }
     uint32_t target = s_local_sample_supported && s_slave_high_rate && !s_ringtone_playback.load()
                           ? playback_clock(source) : DEFAULT_OUTPUT_RATE;
     const unsigned bit = target == 44100 ? 1u : 2u;
@@ -3251,7 +3225,7 @@ esp_err_t probe_local_audio(uint32_t rate, bluetooth_audio_probe_t &report)
     const auto mode = request_bt_mode(BLUETOOTH_AUDIO_LOCAL, true);
     if (mode != ESP_OK) return mode;
     // Never supply BCLK/WS while testing a module that can change its own clock.
-    auto err = create_i2s(false, CODEC_DMA_FALLBACK_DESC_NUM, CODEC_DMA_FALLBACK_FRAME_NUM, true);
+    auto err = create_i2s(CODEC_DMA_FALLBACK_DESC_NUM, CODEC_DMA_FALLBACK_FRAME_NUM, true);
     if (err != ESP_OK) return err;
     measure_master_rate(&report.baseline_hz);
     if (s_call_audio_requested.load()) return ESP_ERR_INVALID_STATE;
@@ -3970,7 +3944,7 @@ bool wav_header(FILE *file, uint32_t bytes, uint32_t rate)
 
 bool capture_wav(FILE *file, uint32_t &bytes, uint32_t &rate, bool for_call)
 {
-    const auto deadline = esp_timer_get_time() + 6000000;
+    const auto deadline = esp_timer_get_time() + BT_INIT_TIMEOUT_US;
     while (capture_running(for_call) && !s_bt_ready.load() &&
            esp_timer_get_time() < deadline) vTaskDelay(pdMS_TO_TICKS(20));
     if (!capture_running(for_call)) return true;
@@ -4198,7 +4172,6 @@ namespace s31_microphone {
 
 esp_err_t capture(CaptureControl &control, int16_t *pcm, size_t capacity, size_t *samples)
 {
-    constexpr int64_t startup_timeout_us = 6 * 1000 * 1000;
     constexpr int64_t ready_timeout_us = 30 * 1000 * 1000;
     constexpr int64_t no_clock_timeout_us = 350 * 1000;
     constexpr size_t min_samples = sample_rate / 4;
@@ -4218,7 +4191,7 @@ esp_err_t capture(CaptureControl &control, int16_t *pcm, size_t capacity, size_t
             s_state.load() == AUDIO_PLAYBACK_PLAYING ||
             s_state.load() == AUDIO_PLAYBACK_PAUSED) return ESP_ERR_INVALID_STATE;
 
-        const int64_t startup_deadline = esp_timer_get_time() + startup_timeout_us;
+        const int64_t startup_deadline = esp_timer_get_time() + BT_INIT_TIMEOUT_US;
         while (!s_bt_ready.load() && !control.cancel.load() &&
                esp_timer_get_time() < startup_deadline) vTaskDelay(pdMS_TO_TICKS(10));
         if (control.cancel.load()) return ESP_OK;

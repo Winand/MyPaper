@@ -18,7 +18,6 @@ const char *fb2_progress_dir();
 const char *fb2_cache_dir();
 const char *rss_image_cache_dir();
 const char *music_cover_cache_dir();
-const char *music_progress_dir();
 const char *deepseek_sessions_dir();
 const char *map_cache_dir();
 const char *map_viewport_cache_dir();

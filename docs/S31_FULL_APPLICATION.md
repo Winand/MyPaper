@@ -128,22 +128,17 @@ USB 虚拟 U 盘沿用现有 Transfer 页面与文案；与现已接入的 USB �
 - 硬件路径：BH1098G 兼 DAC，I2S 采用 32bit 槽宽、立体声、左对齐，16bit PCM 放在
   高 16 位。PA_EN 为 PCA9535 P0.4，BT/PA 电源为 P1.4；PA 关闭状态下先上电，
   进入模式 1 后再配置 I2S，停止时先关 PA 并延时 120ms 排空。
-- 控制：UART1 115200（GPIO39 TX / GPIO38 RX），上电等待 1200ms 让模组启动后发
-  `AT+RX=2`（无回应则重发一次），700ms 后发 `AT+MODE=1`（模式 1 = 播放/对讲），
-  响应打印为 `BT RX`。
-- 外放时，后端用内部弱上拉和下拉检测 BCLK(42) 和 WS(43)。
-  两条线都呈高阻时由 ESP 作主机输出 16 kHz 时钟。任一条线被模组驱动时，
-  ESP 保持从机，避免双主机争用。
+- 上电等待 1200 ms 后通过 UART1（115200，GPIO39 TX / GPIO38 RX）发送
+  `AT+RX=2`，700 ms 后发送 `AT+MODE=1` 并等待 `SET MODE 1`。
+  冷启动时应答或时钟异常可重试一次。BH1098G 始终提供 BCLK(42) 和 WS(43)，
+  S31 只作从机。无法确认外放时钟时保持功放关闭。
 - 外放模式下，BH1098G 作主机且固件为 V1.09 或更高版本时，S31 使用 APLL，
   根据音源请求 44.1 或 48 kHz，并实测时钟。切换失败时尝试回退到 16 kHz，
   下一首歌可以重新尝试。旧版、版本未知和来电铃声使用 16 kHz。
 - 蓝牙发送模式下，V1.14 实测切频后时钟与目标不符。播放时跟随模组的实际时钟
   （通常为 16 kHz），不主动发送 `AT+SAMPLE`。
-- 从机模式下的采样率：用 I2S RX 统计输入字节数并吸附到 8k/11.025k/12k/16k/
-  22.05k/24k/32k/44.1k/48k 之一（误差超过 5% 或测不到时钟时回退 16kHz），再用
-  `esp_ae_rate_cvt` 把音源重采样到该值。启动日志：
-  `BH1098G master rate measured=... snapped=...`。主机模式下采样率固定 16kHz，
-  不再测量。
+- 通过 I2S RX 统计输入字节数，查找最接近的标准采样率并核对误差（允许 ±2%）。
+  播放时使用 `esp_ae_rate_cvt` 将音源转换到确认过的输出速率。
 - 解码：本地文件用 `esp_audio_simple_dec`（MP3/AAC/WAV/FLAC/OGG/Opus/M4A），
   经 `esp_ae_bit_cvt` / `esp_ae_ch_cvt` / `esp_ae_rate_cvt` 统一成 16bit 立体声，
   再扩成 32bit 槽写入 I2S；音量按 `(vol/100)^2` 衰减，NVS 键与 P4 相同
@@ -153,10 +148,16 @@ USB 虚拟 U 盘沿用现有 Transfer 页面与文案；与现已接入的 USB �
   `espressif__gmf_fft`。gmf_fft 是 audio-effects 预编译库的链接依赖，在
   `set(COMPONENTS application)` 下必须显式写进 application 的 `REQUIRES`。
 
-实机验证时先看 `AUDIO_S31` 的 BCLK/WS 方向日志：显示 high-Z 即 ESP 作主机；
-显示 driven 则仍作从机，再看 `BT RX` 是否有模组回应、实测速率是否与目标一致。
+实机验证冷启动外放时，检查 `BH1098G local mode ack: ESP_OK`、`I2S slave ready`
+和 `PCM route` 中的 `local_slave=1`，再核对 `adaptive PCM` 输出采样率。
 若完全无声，检查 P0.4/P1.4 是否被其他 PCA9535 使用者（前光、按键）以非读-改-写
 方式覆盖，并用示波器确认 BCLK(42)/WS(43)/DOUT(44) 是否有波形。
+
+### 音乐续播
+正常退出或关机时，NVS 的 `media_resume/track` 只保存最后一首歌曲的路径和进度。
+播放或暂停不足 15 秒时只保存路径。重新打开音乐后点播放可续听，切换歌曲、自动
+切歌或从文件管理器选歌均从头开始。普通待机只在内存中暂存进度。旧版 SD 卡
+`.reader/musicprogress` 里的逐曲记录不再读写。
 
 ### BH1098G 固件与版本缓存
 
