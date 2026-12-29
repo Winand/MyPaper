@@ -1949,7 +1949,7 @@ bool find_amr_offset(FILE *f, bool wb, uint32_t target_ms,
         base += n;
     }
     offset = base + at;
-    return !ferror(f);
+    return frames == 0 && !ferror(f);
 }
 
 void worker_task(void *arg)

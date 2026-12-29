@@ -11,7 +11,10 @@ bool is_supported(const char *path)
     if (extension == nullptr) return false;
 
     static constexpr const char *EXTENSIONS[] = {
-        ".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".amr", ".awb",
+        ".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus",
+#if CONFIG_IDF_TARGET_ESP32S31
+        ".amr", ".awb",
+#endif
     };
     for (const char *supported : EXTENSIONS) {
         if (strcasecmp(extension, supported) == 0) return true;
