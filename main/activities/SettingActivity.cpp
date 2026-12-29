@@ -32,6 +32,7 @@
 #include "ui/ControlCenter.h"
 #include "ui/DisplayPreferences.h"
 #include "ui/UiIconData.h"
+#include "boards/MyPaperS31/BluetoothFirmware.h"
 #include "boards/MyPaperS31/BluetoothRadio.h"
 #include "boards/MyPaperS31/ChargerState.h"
 #include "boards/MyPaperS31/UsbAudioPort.h"
@@ -47,9 +48,11 @@
 #include "activities/OfflineMapPickerActivity.h"
 #if CONFIG_IDF_TARGET_ESP32S31
 #include "activities/PhoneRingtonePickerActivity.h"
+#include "activities/SdFilePickerActivity.h"
 #include "audio/phone_ringtone.h"
 #endif
 #include "storage/app_paths.h"
+#include "storage/storage_sdcard.h"
 #include "storage/settings_reset.h"
 #include <esp_system.h>
 #include "time/time_basis.h"
@@ -79,9 +82,11 @@
 #include <freertos/idf_additions.h>
 #include <freertos/task.h>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <ctime>
 #include <string>
+#include <strings.h>
 #include <vector>
 
 namespace {
@@ -2874,10 +2879,17 @@ public:
             if (_page == TextId::BtKeys)
                 _notice = text(result == ESP_OK ? TextId::BtKeySent : TextId::BtKeyFailed);
 #if CONFIG_IDF_TARGET_ESP32S31
+            if (_network_job->firmware) {
+                if (result == ESP_OK) _notice = text(TextId::BtFirmwareUpdated);
+                else if (result == ESP_ERR_NOT_FINISHED) _notice = text(TextId::BtFirmwareUnverified);
+                else if (result == ESP_ERR_NOT_SUPPORTED) _notice = text(TextId::BtFirmwareOtaRejected);
+                else if (result == ESP_ERR_INVALID_STATE) _notice = text(TextId::BtProbeBusy);
+                else if (result == ESP_ERR_NOT_FOUND) _notice = text(TextId::BtFirmwareFileUnavailable);
+                else _notice = std::string(text(TextId::BtFirmwareFailed)) + " · " + esp_err_to_name(result);
+            }
             if (_network_job->probe) {
                 const auto &report = *_network_job->probe;
                 const auto rate = _network_job->probe_rate;
-                _bt_version = report.version;
                 if (rate) {
                     auto hz = [](uint32_t value) {
                         return value ? std::to_string(value) + " Hz" : std::string("--");
@@ -2887,6 +2899,7 @@ public:
                     detail = hz(report.measured_hz);
                     if (result == ESP_OK) _notice = text(TextId::BtProbePass);
                     else if (report.restore_required) _notice = text(TextId::BtProbeRestore);
+                    else if (result == ESP_ERR_INVALID_VERSION) _notice = text(TextId::BtProbeVersionRequired);
                     else if (result == ESP_ERR_NOT_SUPPORTED) _notice = "AT ERROR";
                     else if (result == ESP_ERR_INVALID_RESPONSE)
                         _notice = text(TextId::BtProbeMismatch);
@@ -2904,6 +2917,24 @@ public:
             draw(false);
             return;
         }
+#if CONFIG_IDF_TARGET_ESP32S31
+        if (_network_job && _network_job->firmware) {
+            const int progress = _network_job->firmware->progress.load();
+            if (progress >= 0 && progress / 5 != _shown_firmware_progress) {
+                _shown_firmware_progress = progress / 5;
+                _notice = text(TextId::BtFirmwareUpdating);
+                _notice += " · " + std::to_string(progress) + "%";
+                auto &display = M5.Display;
+                display.startWrite();
+                display.setEpdMode(epd_mode_t::epd_text);
+                display.fillRect(0, display.height() - 42, display.width(), 42, TFT_WHITE);
+                draw_notice();
+                display.display(0, display.height() - 42, display.width(), 42);
+                display.endWrite();
+            }
+            return;
+        }
+#endif
         if (_page == TextId::SettingsBattery && uint32_t(lgfx::millis() - _battery_check) >= 5000) {
             _battery_check = lgfx::millis();
             if (_level != M5.Power.getBatteryLevel() || _voltage != M5.Power.getBatteryVoltage() ||
@@ -2984,6 +3015,11 @@ private:
         std::string label;
         const char *section = nullptr;
     };
+#if CONFIG_IDF_TARGET_ESP32S31
+    struct FirmwareJob {
+        std::atomic<int> progress{-1};
+    };
+#endif
     struct NetworkJob {
         std::function<esp_err_t()> run;
         esp_err_t result = ESP_OK;
@@ -2991,6 +3027,7 @@ private:
         bool bluetooth_scan = false;
         bool rename = false;
 #if CONFIG_IDF_TARGET_ESP32S31
+        std::shared_ptr<FirmwareJob> firmware;
         std::shared_ptr<bluetooth_audio_probe_t> probe;
         uint32_t probe_rate = 0;
 #endif
@@ -3005,7 +3042,59 @@ private:
     uint32_t _locale_generation = 0, _font_generation = 0;
     bool _shown = false;
 #if CONFIG_IDF_TARGET_ESP32S31
-    std::string _bt_version, _probe_441, _probe_48, _probe_clocks;
+    std::string _probe_441, _probe_48, _probe_clocks;
+    std::string _firmware_path;
+    bool _confirm_firmware = false;
+    int _shown_firmware_progress = -1;
+
+    void install_bt_firmware() {
+        _confirm_firmware = false;
+        auto firmware = std::make_shared<FirmwareJob>();
+        _shown_firmware_progress = -1;
+        change_network([firmware, path = _firmware_path] {
+            return bluetooth_firmware::install(path.c_str(), firmware->progress);
+        }, TextId::BtFirmwareUpdating);
+        if (_network_job) _network_job->firmware = firmware;
+    }
+
+    void bt_firmware_rows() {
+        const bool airplane = wifi_setting_airplane_mode();
+        char cached[64]{};
+        bluetooth_audio_cached_version(cached, sizeof(cached));
+        add(TextId::BtVersionQuery, cached,
+            airplane ? Action{} : Action([this] { run_audio_probe(0); }), false);
+        if (!_firmware_path.empty())
+            add(TextId::BtFirmwareFile, _firmware_path.substr(sizeof(STORAGE_SDCARD_MOUNT_POINT)), {}, false);
+        if (_network_job) return;
+        if (!storage_sdcard_get_card()) add(TextId::SdCardNotMounted, {}, {}, false);
+        else if (_confirm_firmware) {
+            if (bluetooth_radio_is_enabled() || airplane) {
+                add(airplane ? TextId::AirplaneMode : TextId::BtProbeBusy, {}, {}, false);
+            } else {
+                add(TextId::BtFirmwarePower, {}, {}, false);
+                add(TextId::BtFirmwareConfirm, {}, [this] { install_bt_firmware(); }, false);
+            }
+            add(TextId::Cancel, {}, [this] {
+                _confirm_firmware = false;
+                _firmware_path.clear();
+                draw(false);
+            }, false);
+        } else {
+            add(TextId::BtFirmwareFromSd, {}, [this] {
+                launch_sd_file_picker(TextId::BtFirmwareFromSd, TextId::BtFirmwareMissing,
+                    [](const char *name) {
+                        const auto *extension = strrchr(name, '.');
+                        return extension && strcasecmp(extension, ".bin") == 0;
+                    }, [this](const std::string &path) {
+                        _firmware_path = path;
+                        _confirm_firmware = true;
+                        _notice.clear();
+                        _focus = _first = 0;
+                    });
+            });
+        }
+    }
+
     void run_audio_probe(uint32_t rate) {
         auto report = std::make_shared<bluetooth_audio_probe_t>();
         change_network([report, rate] { return bluetooth_audio_probe(rate, report.get()); }, TextId::PleaseWait);
@@ -3345,6 +3434,7 @@ private:
                     change_network([mode] { return bluetooth_radio_set_enabled(mode == BLUETOOTH_AUDIO_LOCAL); },
                                    TextId::PleaseWait);
                 }), false, mode != BLUETOOTH_AUDIO_LOCAL);
+            group(TextId::BtFirmware);
             if (mode == BLUETOOTH_AUDIO_LOCAL || airplane) break;
             const auto select_mode = [this](bluetooth_audio_mode_t selected) {
                 change_network([selected] { return bluetooth_audio_set_mode(selected); }, TextId::PleaseWait);
@@ -3498,10 +3588,12 @@ private:
             group(TextId::BtDiagnostic);
             break;
         case TextId::BtDiagnostic:
-            add(TextId::BtVersionQuery, _bt_version, [this] { run_audio_probe(0); }, false);
             add(TextId::BtTest441, _probe_441, [this] { run_audio_probe(44100); }, false);
             add(TextId::BtTest48, _probe_48, [this] { run_audio_probe(48000); }, false);
             if (!_probe_clocks.empty()) add(TextId::BtProbeBaseline, _probe_clocks, {}, false);
+            break;
+        case TextId::BtFirmware:
+            bt_firmware_rows();
 #endif
             break;
         case TextId::ShutdownStyle:
@@ -3628,7 +3720,6 @@ private:
             info(TextId::Processor, "ESP32-S31");
             info(TextId::FlashSize, esp_flash_get_size(nullptr, &flash) == ESP_OK ? capacity(flash) : "--");
             info(TextId::PsramSize, capacity(esp_psram_get_size()));
-            add(TextId::BtVersionQuery, _bt_version, [this] { run_audio_probe(0); }, false);
             add(TextId::HardwareRescan, {}, push<RestartConfirmationActivity<true>>);
             break;
         }
@@ -3726,13 +3817,17 @@ private:
                 system_font::draw_right(display, ">", width - PAD, top + (row_h - line_h) / 2);
             }
         }
-        if (!_notice.empty()) {
-            constexpr int px = 24;
-            system_font::draw_left_sized(display, app_status_bar::fit(_notice, width - 2 * PAD, px),
-                                         PAD, display.height() - 37, px);
-        }
+        draw_notice();
         display.display();
         display.endWrite();
+    }
+
+    void draw_notice() {
+        if (_notice.empty()) return;
+        auto &display = M5.Display;
+        constexpr int px = 24;
+        system_font::draw_left_sized(display, app_status_bar::fit(_notice, display.width() - 2 * PAD, px),
+                                     PAD, display.height() - 37, px);
     }
 };
 #endif

@@ -1,9 +1,11 @@
 #include "activities/PhoneRingtonePickerActivity.h"
+#include "activities/SdFilePickerActivity.h"
 #include "ui/ListFocus.h"
 
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
 #include "audio/audio_file_formats.h"
+#include "storage/storage_sdcard.h"
 #include "ui/SystemFont.h"
 #include "ui/HeaderLayout.h"
 #include "ui/UiLocale.h"
@@ -18,17 +20,20 @@
 
 namespace {
 
-constexpr char ROOT[] = "/sdcard";
+constexpr char ROOT[] = STORAGE_SDCARD_MOUNT_POINT;
 constexpr int HEADER_H = header_layout::height;
 constexpr int ROW_H = 82;
 constexpr int PAD = 20;
 
 struct Entry { std::string name; bool directory; };
 
-class PhoneRingtonePickerActivity final : public Activity {
+class SdFilePickerActivity final : public Activity {
 public:
-    PhoneRingtonePickerActivity(PhoneRingtonePickCallback callback, RingtoneKind kind)
-        : _callback(std::move(callback)), _kind(kind) {}
+    SdFilePickerActivity(ui_locale::TextId title, ui_locale::TextId empty_message,
+                         bool (*accept_file)(const char *), PhoneRingtonePickCallback callback,
+                         bool show_default = false)
+        : _callback(std::move(callback)), _title(title), _empty_message(empty_message),
+          _accept_file(accept_file), _show_default(show_default) {}
 
     void on_create() override { load(ROOT); }
     void on_show() override { draw(); }
@@ -58,7 +63,9 @@ public:
 
 private:
     PhoneRingtonePickCallback _callback;
-    RingtoneKind _kind;
+    ui_locale::TextId _title, _empty_message;
+    bool (*_accept_file)(const char *);
+    bool _show_default;
     std::string _path = ROOT;
     std::vector<Entry> _entries;
     int _focus = 0;
@@ -74,7 +81,7 @@ private:
         _path = path;
         _entries.clear();
         _focus = _scroll = 0;
-        if (_kind == RingtoneKind::Alarm && path == ROOT) _entries.push_back({"", false});
+        if (_show_default && path == ROOT) _entries.push_back({"", false});
         const auto first_file = _entries.size();
         DIR *dir = opendir(path.c_str());
         if (!dir) return;
@@ -84,8 +91,7 @@ private:
             struct stat st{};
             if (stat(full.c_str(), &st) != 0) continue;
             const bool directory = S_ISDIR(st.st_mode);
-            if (directory || (S_ISREG(st.st_mode) &&
-                              audio_file_formats::is_supported(entry->d_name))) {
+            if (directory || (S_ISREG(st.st_mode) && _accept_file(entry->d_name))) {
                 _entries.push_back({entry->d_name, directory});
             }
         }
@@ -131,9 +137,7 @@ private:
         M5.Display.setEpdMode(epd_mode_t::epd_text);
         M5.Display.fillScreen(TFT_WHITE);
         system_font::draw_left(M5.Display, "<", PAD, header_layout::text_y(), TFT_BLACK);
-        const auto title = _kind == RingtoneKind::Alarm ? ui_locale::TextId::AlarmRingtone :
-                           _kind == RingtoneKind::Sms ? ui_locale::TextId::ChooseSmsTone : ui_locale::TextId::ChooseRingtone;
-        system_font::draw_center(M5.Display, ui_locale::text(title), width / 2, header_layout::text_y(), TFT_BLACK);
+        system_font::draw_center(M5.Display, ui_locale::text(_title), width / 2, header_layout::text_y(), TFT_BLACK);
         header_layout::draw_separator(M5.Display);
         for (int row = 0; row < rows(); ++row) {
             const int index = _scroll + row;
@@ -149,7 +153,7 @@ private:
             M5.Display.drawFastHLine(PAD, y + ROW_H - 3, width - PAD * 2, TFT_DARKGRAY);
         }
         if (_entries.empty()) system_font::draw_center(M5.Display,
-            ui_locale::text(ui_locale::TextId::NoAudioFiles), width / 2, 180, TFT_BLACK);
+            ui_locale::text(_empty_message), width / 2, 180, TFT_BLACK);
         M5.Display.display();
         M5.Display.endWrite();
     }
@@ -159,5 +163,18 @@ private:
 
 void launch_phone_ringtone_picker(PhoneRingtonePickCallback callback, RingtoneKind kind)
 {
-    ActivityManager::instance().push(new PhoneRingtonePickerActivity(std::move(callback), kind));
+    using ui_locale::TextId;
+    const auto title = kind == RingtoneKind::Alarm ? TextId::AlarmRingtone :
+                       kind == RingtoneKind::Sms ? TextId::ChooseSmsTone : TextId::ChooseRingtone;
+    ActivityManager::instance().push(new SdFilePickerActivity(title, TextId::NoAudioFiles,
+        [](const char *name) { return audio_file_formats::is_supported(name); },
+        std::move(callback), kind == RingtoneKind::Alarm));
+}
+
+void launch_sd_file_picker(ui_locale::TextId title, ui_locale::TextId empty_message,
+                           bool (*accept_file)(const char *),
+                           std::function<void(const std::string &path)> callback)
+{
+    ActivityManager::instance().push(new SdFilePickerActivity(title, empty_message, accept_file,
+                                                               std::move(callback)));
 }

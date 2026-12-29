@@ -21,6 +21,7 @@
 #include "wifi/wifi_setting.h"
 #include "ui/ControlCenter.h"
 #include "boards/MyPaperS31/BluetoothRadio.h"
+#include "boards/MyPaperS31/BluetoothFirmware.h"
 #include "modem/cellular_network.h"
 #include "ui/SystemFont.h"
 #include "ui/UiIconData.h"
@@ -947,6 +948,7 @@ bool service_media() {
 }
 
 void request() {
+    if (bluetooth_firmware::busy()) return;
     if (shutdown_requested) return;
     if (pending) { pending = false; ESP_LOGI(TAG, "pending standby cancelled"); return; }
     pending = true;
@@ -955,12 +957,17 @@ void request() {
     ESP_LOGI(TAG, "standby requested; waiting for display/background I/O");
 }
 void request_shutdown() {
+    if (bluetooth_firmware::busy()) return;
     pending = shutdown_requested = true;
     generation = ActivityManager::instance().generation();
     requested_at = lgfx::millis();
     ESP_LOGW(TAG, "shutdown requested; waiting for safe I/O boundary");
 }
 bool service() {
+    if (bluetooth_firmware::busy()) {
+        note_user_activity();
+        return false;
+    }
     const bool already_ringing = clock_alarm::ringing();
     if (clock_alarm::service()) {
         note_user_activity();

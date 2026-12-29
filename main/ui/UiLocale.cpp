@@ -1290,6 +1290,19 @@ constexpr Translation kText[] = {
     {"Start test", "开始测试", "開始測試"},
     {"End test", "结束测试", "結束測試"},
     {"Resume reading on boot", "开机恢复阅读", "開機恢復閱讀"},
+    {"Bluetooth firmware", "蓝牙固件", "藍牙韌體"},
+    {"Firmware file", "固件文件", "韌體檔案"},
+    {"Select firmware from SD card", "从 SD 卡选择固件", "從 SD 卡選擇韌體"},
+    {"Confirm update", "确认升级", "確認升級"},
+    {"Keep the device powered on", "升级期间请勿断电", "升級期間請勿斷電"},
+    {"No .bin files in this folder", "此目录中没有 .bin 文件", "此目錄中沒有 .bin 檔案"},
+    {"Updating Bluetooth firmware", "正在升级蓝牙固件", "正在升級藍牙韌體"},
+    {"Bluetooth firmware updated", "蓝牙固件升级成功", "藍牙韌體升級成功"},
+    {"Could not read the version after update", "未能读取升级后的版本", "未能讀取升級後的版本"},
+    {"Bluetooth firmware update failed", "蓝牙固件升级失败", "藍牙韌體升級失敗"},
+    {"Selected firmware file unavailable", "无法打开所选固件文件", "無法開啟所選韌體檔案"},
+    {"Bluetooth module rejected UART OTA", "蓝牙模块拒绝进入串口升级模式", "藍牙模組拒絕進入串口升級模式"},
+    {"Requires Bluetooth firmware V1.09 or later", "需要蓝牙固件 V1.09 或更高版本", "需要藍牙韌體 V1.09 或更高版本"},
 };
 static_assert(sizeof(kText) / sizeof(kText[0]) == static_cast<size_t>(TextId::Count));
 

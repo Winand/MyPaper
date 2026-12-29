@@ -1269,5 +1269,18 @@
   "BatteryTestLower": "Порог должен быть ниже заряда",
   "BatteryTestStart": "Начать тест",
   "BatteryTestEnd": "Завершить тест",
-  "ShelfResumeOnBoot": "Продолжать чтение при включении"
+  "ShelfResumeOnBoot": "Продолжать чтение при включении",
+  "BtFirmware": "Прошивка Bluetooth",
+  "BtFirmwareFile": "Файл прошивки",
+  "BtFirmwareFromSd": "Выбрать прошивку с SD-карты",
+  "BtFirmwareConfirm": "Подтвердить обновление",
+  "BtFirmwarePower": "Не отключайте питание",
+  "BtFirmwareMissing": "Нет файлов .bin в этой папке",
+  "BtFirmwareUpdating": "Обновление прошивки Bluetooth",
+  "BtFirmwareUpdated": "Прошивка Bluetooth обновлена",
+  "BtFirmwareUnverified": "Не удалось прочитать версию после обновления",
+  "BtFirmwareFailed": "Ошибка обновления прошивки Bluetooth",
+  "BtFirmwareFileUnavailable": "Не удалось открыть выбранный файл",
+  "BtFirmwareOtaRejected": "Модуль отклонил обновление через UART",
+  "BtProbeVersionRequired": "Нужна прошивка Bluetooth V1.09 или новее"
 }

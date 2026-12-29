@@ -12,6 +12,9 @@
 #include <string>
 #include <cstring>
 #include "boards/MyPaperS31/BluetoothRadio.h"
+#if CONFIG_IDF_TARGET_ESP32S31
+#include "boards/MyPaperS31/BluetoothFirmware.h"
+#endif
 #include "modem/cellular_network.h"
 #include "wifi/wifi_setting.h"
 #include <M5Unified.h>
@@ -632,6 +635,9 @@ esp_err_t control_center_set_swipe_enabled(bool enabled) { return save_preferenc
 esp_err_t control_center_set_memory_visible(bool visible) { return save_preference(memory_flag, visible); }
 
 bool control_center_handle_touch(const TouchEvent& event) {
+#if CONFIG_IDF_TARGET_ESP32S31
+    if (bluetooth_firmware::busy()) return false;
+#endif
     if (!control_center_swipe_enabled()) return false;
     auto& manager = ActivityManager::instance();
     if (manager.has_overlay()) return false;
@@ -647,6 +653,9 @@ bool control_center_handle_touch(const TouchEvent& event) {
 
 void control_center_service() {
     if (!pending) return;
+#if CONFIG_IDF_TARGET_ESP32S31
+    if (bluetooth_firmware::busy()) { pending = false; return; }
+#endif
     auto& manager = ActivityManager::instance();
     if (manager.generation() != pending_generation || manager.has_overlay()) { pending = false; return; }
     if (manager.is_blocked() || M5.Display.displayBusy()) return;

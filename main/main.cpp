@@ -166,6 +166,9 @@ extern "C" void app_main(void)
     }
 #endif
 
+#if CONFIG_IDF_TARGET_ESP32S31
+    bluetooth_audio_init_version();
+#endif
     reader_font_init();
     reader_style_init();
 

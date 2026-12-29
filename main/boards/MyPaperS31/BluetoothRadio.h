@@ -49,7 +49,10 @@ typedef struct {
     bool restore_required;
 } bluetooth_audio_probe_t;
 
-// Zero requests the firmware version only. Other requests test local I2S with PA muted.
+// Preload the version at boot. A manual version query (rate == 0) refreshes it.
+void bluetooth_audio_init_version(void);
+bool bluetooth_audio_cached_version(char *version, size_t capacity);
+// Nonzero rates test local I2S with PA muted.
 esp_err_t bluetooth_audio_probe(uint32_t rate, bluetooth_audio_probe_t *report);
 #else
 static inline bool bluetooth_radio_available(void) { return false; }

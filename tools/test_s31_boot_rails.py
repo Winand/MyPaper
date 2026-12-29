@@ -22,7 +22,7 @@ void delay(unsigned ms) { elapsed += ms; }
 void gpio_set_direction(int, int) { ++gpios; }
 void gpio_set_level(int, int) { ++gpios; }
 namespace i2c {
-struct Result { bool has_value() const { return true; } };
+struct Result { bool ok = true; bool has_value() const { return ok; } };
 Result init(int, int, int) { return {}; }
 }
 struct Config { int pin_oe = 18, pin_pwr = 19, pin_spv = 35; };
@@ -31,6 +31,8 @@ bool epd2d_continuous_scan_init(Config&, int w, int h) {
 }
 class Bus_EPD_S31 {
 public:
+    static inline Bus_EPD_S31 *active;
+    Bus_EPD_S31() { active = this; }
     bool init();
     bool updateIo(uint8_t, uint8_t, uint8_t);
     bool readReg(uint8_t addr, uint8_t reg, uint8_t& value) {
@@ -49,6 +51,14 @@ public:
     bool _initialized = false, _init_attempted = false;
     Config _config;
 };
+namespace i2c {
+Result writeRegister8(int port, int addr, uint8_t reg, uint8_t data, uint8_t mask, uint32_t freq) {
+    assert(port == 1 && addr == IO_ADDR && freq == 100000);
+    auto &bus = *Bus_EPD_S31::active;
+    uint8_t old;
+    return {bus.readReg(addr, reg, old) && bus.writeReg(addr, reg, (old & mask) | data)};
+}
+}
 ''' + methods + r'''
 int main() {
     // Exhaust all inherited port-1 output/config values, including emulator's
@@ -60,9 +70,9 @@ int main() {
             bus.regs[6] = 0xff; bus.regs[7] = cfg;
             elapsed = scans = gpios = 0;
             assert(bus.init() && bus._initialized && scans == 1 && gpios != 0);
-            assert(bus.regs[2] == uint8_t((0xdb & ~0x27) | 0x20));
+            assert(bus.regs[2] == uint8_t((0xdb & ~0x2f) | 0x20));
             assert(bus.regs[3] == uint8_t(value | 0x14));
-            assert(bus.regs[6] == uint8_t((0xff & ~0x27) | 0x80));
+            assert(bus.regs[6] == uint8_t((0xff & ~0x2f) | 0x80));
             assert(bus.regs[7] == uint8_t(cfg & ~0x14));
             assert(elapsed >= 80);
             // Already initialized: no second reset or scan reconfiguration.
