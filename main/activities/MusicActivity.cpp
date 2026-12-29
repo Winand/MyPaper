@@ -74,6 +74,16 @@ constexpr bool supports_position =
 constexpr int32_t SKIP_SHORT_MS = 10 * 1000;   // +/-10 s on long press
 constexpr int32_t SKIP_LONG_MS = 60 * 1000;    // +/-1 min on short press
 constexpr uint32_t SKIP_MIN_POSITION_MS = 15 * 1000;  // don't save positions under 15 s
+// Use the outer bottom-row centers as the anchors for the five controls.
+constexpr int main_control_x(int column)
+{
+    return bottom_x(0) + ((bottom_x(3) - bottom_x(0)) * column + 2) / 4;
+}
+constexpr int rewind_x = main_control_x(0);
+constexpr int previous_x = supports_position ? main_control_x(1) : 207;
+constexpr int play_pause_x = supports_position ? main_control_x(2) : 342;
+constexpr int next_x = supports_position ? main_control_x(3) : 479;
+constexpr int fast_forward_x = main_control_x(4);
 constexpr int LYRICS_TOP = COVER_Y + 18;
 constexpr int LYRICS_BOTTOM = COVER_Y + COVER_H - 52;
 constexpr int ALBUM_ART_SIZE = 430;
@@ -351,11 +361,11 @@ public:
 
         if (supports_position) {
             const int32_t offset = event.type == TouchEventType::LongPress ? SKIP_SHORT_MS : SKIP_LONG_MS;
-            if (hit_center(event.x, event.y, 71, MAIN_CONTROL_Y, 62, 55)) {
+            if (hit_center(event.x, event.y, rewind_x, MAIN_CONTROL_Y, 62, 55)) {
                 skip_playback(-offset);
                 return true;
             }
-            if (hit_center(event.x, event.y, 615, MAIN_CONTROL_Y, 62, 55)) {
+            if (hit_center(event.x, event.y, fast_forward_x, MAIN_CONTROL_Y, 62, 55)) {
                 skip_playback(offset);
                 return true;
             }
@@ -367,15 +377,15 @@ public:
             return true;
         }
 
-        if (hit_center(event.x, event.y, 207, MAIN_CONTROL_Y, 62, 55)) {
+        if (hit_center(event.x, event.y, previous_x, MAIN_CONTROL_Y, 62, 55)) {
             play_previous();
             return true;
         }
-        if (hit_center(event.x, event.y, 342, MAIN_CONTROL_Y, 62, 55)) {
+        if (hit_center(event.x, event.y, play_pause_x, MAIN_CONTROL_Y, 62, 55)) {
             toggle_pause();
             return true;
         }
-        if (hit_center(event.x, event.y, 479, MAIN_CONTROL_Y, 62, 55)) {
+        if (hit_center(event.x, event.y, next_x, MAIN_CONTROL_Y, 62, 55)) {
             play_next();
             return true;
         }
@@ -1393,23 +1403,23 @@ private:
         if (play != nullptr && pause != nullptr) {
             const int width = design_x(std::max(play->width, pause->width));
             const int height = design_y(std::max(play->height, pause->height));
-            M5.Display.fillRect(design_x(342) - width / 2, design_y(MAIN_CONTROL_Y) - height / 2,
+            M5.Display.fillRect(design_x(play_pause_x) - width / 2, design_y(MAIN_CONTROL_Y) - height / 2,
                                 width, height, TFT_WHITE);
         }
         draw_icon(audio_radio_get_state() == AUDIO_PLAYBACK_PLAYING ? MusicIconId::Pause
                                                                    : MusicIconId::Play,
-                  342, MAIN_CONTROL_Y);
+                  play_pause_x, MAIN_CONTROL_Y);
     }
 
     void draw_controls()
     {
         audio_playback_state_t state = audio_radio_get_state();
         _controls_state = state;
-        if (supports_position) draw_icon(MusicIconId::Rewind, 71, MAIN_CONTROL_Y);
-        draw_icon(MusicIconId::Previous, 207, MAIN_CONTROL_Y);
+        if (supports_position) draw_icon(MusicIconId::Rewind, rewind_x, MAIN_CONTROL_Y);
+        draw_icon(MusicIconId::Previous, previous_x, MAIN_CONTROL_Y);
         draw_play_pause_icon();
-        draw_icon(MusicIconId::Next, 479, MAIN_CONTROL_Y);
-        if (supports_position) draw_icon(MusicIconId::FastForward, 615, MAIN_CONTROL_Y);
+        draw_icon(MusicIconId::Next, next_x, MAIN_CONTROL_Y);
+        if (supports_position) draw_icon(MusicIconId::FastForward, fast_forward_x, MAIN_CONTROL_Y);
 
         MusicIconId mode_icon = MusicIconId::Sequence;
         if (_play_mode == PlayMode::Shuffle) mode_icon = MusicIconId::Shuffle;
