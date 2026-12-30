@@ -163,6 +163,47 @@ void test(){
 }
 }
 '''+function('bool bt_version_at_least(')+'\n'+function('bool bt_can_set_sample(')+r'''
+namespace diagnostics {
+struct bluetooth_audio_probe_t {
+    char version[64];
+    unsigned baseline_hz=0,measured_hz=0,restored_hz=0;
+    bool restore_required=false;
+};
+constexpr unsigned DEFAULT_OUTPUT_RATE=16000, MAX_SLAVE_RATE=48000;
+constexpr int BLUETOOTH_AUDIO_LOCAL=1, CODEC_DMA_FALLBACK_DESC_NUM=4, CODEC_DMA_FALLBACK_FRAME_NUM=160;
+constexpr int ESP_ERR_INVALID_VERSION=-10,ESP_ERR_INVALID_RESPONSE=-11;
+std::atomic<bool> s_call_audio_requested{false};
+bool fast=false,wrong=false,stuck=false;
+unsigned clock_hz=16000;
+int query_bt_version(bluetooth_audio_probe_t &r,unsigned,bool){strcpy(r.version,"V1.14");return ESP_OK;}
+int request_bt_mode(int mode,bool){assert(mode==1);return ESP_OK;}
+int create_i2s(unsigned,unsigned,bool apll,bool high){assert(apll);fast=high;return ESP_OK;}
+void measure_master_rate(unsigned *hz){*hz=clock_hz;}
+enum class SampleReply { Unknown,Rejected,TxFailed };
+SampleReply probe_sample_command(unsigned rate,unsigned &hz,bool){
+    if(rate!=16000)clock_hz=wrong ? 48000 : rate;
+    else if(!stuck)clock_hz=16000;
+    hz=clock_hz;
+    return SampleReply::Unknown;
+}
+'''+function('uint32_t snap_rate(')+'\n'+function('bool probe_matches(')+'\n'+function('esp_err_t probe_local_audio(')+r'''
+void test(){
+    for(unsigned target:{44100u,48000u,88200u,96000u}){
+        bluetooth_audio_probe_t report{};
+        assert(snap_rate(target-200)==target);
+        assert(probe_local_audio(target,report)==ESP_OK && fast==(target>48000));
+        assert(report.measured_hz==target && report.restored_hz==16000 && !report.restore_required);
+    }
+    bluetooth_audio_probe_t report{};
+    wrong=true;
+    assert(probe_local_audio(96000,report)==ESP_ERR_INVALID_RESPONSE && !report.restore_required);
+    wrong=false;stuck=true;
+    assert(probe_local_audio(88200,report)==ESP_ERR_INVALID_RESPONSE && report.restore_required);
+    stuck=false;
+    assert(probe_local_audio(96000,report)==ESP_OK && report.baseline_hz==88200 && clock_hz==16000);
+    puts("Muted BH1098G diagnostics: 44.1/48/88.2/96 kHz, mismatch, failed restore and recovery PASS");
+}
+}
 namespace speaker_return {
 bool s_local_sample_supported=false;
 struct bluetooth_audio_probe_t {char version[64];};
@@ -171,8 +212,8 @@ int query_bt_version(bluetooth_audio_probe_t &report,unsigned){
     strcpy(report.version,version.c_str());
     return version.empty()?ESP_FAIL:ESP_OK;
 }
-'''+function('bool local_sample_supported()')+r'''
-constexpr unsigned DEFAULT_OUTPUT_RATE=16000, CODEC_DMA_DESC_NUM=6, CODEC_DMA_FRAME_NUM=240,
+'''+function('bool local_sample_supported(')+r'''
+constexpr unsigned DEFAULT_OUTPUT_RATE=16000, MAX_SLAVE_RATE=48000, SPEAKER_DMA_DESC_NUM=10, CODEC_DMA_DESC_NUM=6, CODEC_DMA_FRAME_NUM=240,
     CODEC_DMA_FALLBACK_DESC_NUM=4, CODEC_DMA_FALLBACK_FRAME_NUM=160;
 constexpr int BLUETOOTH_AUDIO_LOCAL=1,BLUETOOTH_AUDIO_TRANSMIT=2,ESP_ERR_NO_MEM=-7;
 std::atomic<bool> s_stop{false};
@@ -194,8 +235,12 @@ bool uart_send(const char *cmd){
     assert(created && !strcmp(cmd,"AT+SAMPLE=16000\r"));++sends;return true;
 }
 bool uart_log_reply(unsigned){return false;}
-bool s_slave_high_rate=false,apll_available=true;
-int create_i2s(unsigned,unsigned,bool use_apll){
+bool s_slave_high_rate=false,apll_available=true,s_native_96=false,extended_ok=true;
+unsigned dma_limit=10,dma_used=0;
+int create_i2s(unsigned descriptors,unsigned,bool use_apll,bool extended=false){
+    if(extended && !extended_ok)return ESP_ERR_INVALID_ARG;
+    if(descriptors>dma_limit)return ESP_ERR_NO_MEM;
+    dma_used=descriptors;
     if(use_apll && !apll_available)return ESP_ERR_INVALID_ARG;
     s_slave_high_rate=use_apll;created=true;return ESP_OK;
 }
@@ -215,6 +260,15 @@ void test(){
     assert(configure_sink_clock() && sends==0); // Normal local startup.
     destroy_i2s();
     version="V1.14";
+    assert(dma_used==10);
+    for(unsigned limit : {6u,4u}) {
+        dma_limit=limit;
+        assert(configure_sink_clock() && dma_used==limit && s_slave_high_rate && !s_native_96);
+        destroy_i2s();
+    }
+    dma_limit=10;extended_ok=false;
+    assert(configure_sink_clock() && !s_native_96 && s_slave_high_rate);
+    destroy_i2s();extended_ok=true;
     mode_attempts=0;late_clocks=1;
     assert(configure_sink_clock() && mode_attempts==2 && s_local_slave && s_slave_high_rate);
     destroy_i2s();
@@ -247,6 +301,7 @@ void test(){
     for(auto v : {"V1.09","V1.10","V1.14","V2.00"}) {
         version=v;
         assert(configure_sink_clock() && s_local_sample_supported && s_slave_high_rate);
+        assert(s_native_96==(version=="V1.14" || version=="V2.00"));
         destroy_i2s();
     }
     puts("BH1098G local SAMPLE version gate and unknown firmware fallback PASS");
@@ -270,6 +325,8 @@ constexpr unsigned DEFAULT_OUTPUT_RATE=16000;
 std::atomic<bool> s_bt_connected{true},s_stop{false},s_call_audio_requested{false},s_bt_switching{false};
 std::atomic<unsigned> s_bt_link_revision{1},s_output_rate{16000},s_active_rate{16000};
 unsigned s_tx_clock_revision=1,s_rejected_rates=0,clock_rate=44100,commands=0;
+bool s_native_96=false;
+unsigned reject_above=96000,local_attempts=0;
 bool s_clock_uncertain=false,disconnect=false,s_slave_high_rate=true,s_local_sample_supported=true;
 bool late_a2dp=false;
 int64_t esp_timer_get_time(){return 0;}
@@ -304,7 +361,8 @@ enum class SampleReply { Rejected, Echo, TxFailed };
 SampleReply probe_sample_command(unsigned rate,unsigned &measured,bool,bool){
     assert(s_bt_mode==BLUETOOTH_AUDIO_LOCAL && s_local_slave && s_local_sample_supported);
     assert(s_slave_high_rate || rate==DEFAULT_OUTPUT_RATE);
-    measured=rate;return SampleReply::Echo;
+    ++local_attempts;
+    measured=rate>reject_above ? 16000 : rate;return SampleReply::Echo;
 }
 '''+function('bool set_local_clock(uint32_t target)')+r'''
 bool pa=false;
@@ -361,6 +419,21 @@ void test(){
         assert(adapt_playback_locked(44100) && pa && !s_pending_unmute);
         assert(s_active_rate==44100 && s_rejected_rates==0);
         assert(adapt_playback_locked(48000) && s_active_rate==48000);
+        assert(adapt_playback_locked(96000) && s_active_rate==48000);
+        s_native_96=true;
+        for(unsigned hz:{88200u,96000u}){
+            s_source_rate=0;reject_above=48000;
+            assert(adapt_playback_locked(hz) && s_active_rate==hz/2);
+            auto tries=local_attempts;
+            assert(adapt_playback_locked(hz) && s_active_rate==hz/2 && local_attempts==tries);
+            s_source_rate=0;reject_above=96000;
+            assert(adapt_playback_locked(hz) && s_active_rate==hz);
+            s_source_rate=0;reject_above=16000;
+            assert(adapt_playback_locked(44100) && s_active_rate==16000);
+            assert(adapt_playback_locked(hz) && s_active_rate==16000);
+            reject_above=96000;
+        }
+        s_native_96=false;s_source_rate=0;
         s_ringtone_playback=true;
         assert(adapt_playback_locked(44100) && s_active_rate==16000);
         s_ringtone_playback=false;s_slave_high_rate=false;
@@ -594,6 +667,7 @@ int main(){
     bt_rename::test();
     inquiry::test();
     bt_device::test();
+    diagnostics::test();
     speaker_return::test();
     tx::test();
     // Real boot entry must recover retained OTG before any Host owner starts.

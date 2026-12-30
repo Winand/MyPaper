@@ -1228,6 +1228,8 @@ enum class TextId : uint16_t {
     BtVersionQuery,
     BtTest441,
     BtTest48,
+    BtTest882,
+    BtTest96,
     BtProbeBusy,
     BtProbeRestore,
     BtProbeMismatch,

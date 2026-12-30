@@ -133,6 +133,7 @@ constexpr uint8_t PCA_PA_MASK = 1u << (pins::pa_enable_io & 7);
 constexpr uint8_t PCA_CALL_ROUTE_MASK = 1u << pins::cellular_audio_select_io;
 constexpr uint8_t PCA_BT_POWER_MASK = 1u << (pins::bt_power_io & 7);
 
+constexpr unsigned SPEAKER_DMA_DESC_NUM = 10; // 50 ms at 48 kHz
 constexpr unsigned CODEC_DMA_DESC_NUM = 6;
 constexpr unsigned CODEC_DMA_FRAME_NUM = 240;
 constexpr unsigned CODEC_DMA_FALLBACK_DESC_NUM = 4;
@@ -178,6 +179,7 @@ std::atomic<bool> s_local_return_pending{false};
 bool s_local_slave = false;
 bool s_transmit_slave = false;
 bool s_slave_high_rate = false;
+bool s_native_96 = false;
 bool s_local_sample_supported = false;
 uint32_t s_tx_clock_revision = 0;
 bool s_clock_uncertain = false;
@@ -454,6 +456,10 @@ struct Converters {
     uint8_t bits = 0;
     uint8_t dst_bits = 16;
     bool configured = false;
+    bool high_rate_speaker = false;
+    bool narrow_last = false;
+    int64_t last_write_us = 0;
+    int64_t last_gap_log_us = 0;
     uint8_t *stage1 = nullptr;
     uint8_t *stage2 = nullptr;
     uint8_t *stage3 = nullptr;
@@ -479,6 +485,7 @@ struct Converters {
         bits = 0;
         dst_bits = 16;
         configured = false;
+        last_write_us = last_gap_log_us = 0;
     }
 
     static bool ensure(uint8_t **buffer, size_t *capacity, size_t need)
@@ -492,9 +499,12 @@ struct Converters {
     }
 
     bool configure(uint32_t source_rate, uint8_t source_channels, uint8_t source_bits,
-                   uint32_t target_rate, uint8_t target_bits=16)
+                   uint32_t target_rate, uint8_t target_bits=16, bool speaker=false)
     {
-        if (configured && source_rate == src_rate && target_rate == dst_rate &&
+        const bool high_rate = speaker && target_bits == 16 &&
+            ((source_rate == 96000 && target_rate == 48000) ||
+             (source_rate == 88200 && target_rate == 44100));
+        if (configured && high_rate == high_rate_speaker && source_rate == src_rate && target_rate == dst_rate &&
             source_channels == channels && source_bits == bits && target_bits == dst_bits) {
             return true;
         }
@@ -504,12 +514,15 @@ struct Converters {
         channels = source_channels;
         bits = source_bits;
         dst_bits = target_bits;
+        high_rate_speaker = high_rate;
+        narrow_last = high_rate && (source_bits == 24 || source_bits == 32);
+        const uint8_t work_bits = narrow_last ? source_bits : target_bits;
 
         if (!s31_usb_pcm::valid_bits(target_bits)) return false;
         if (source_bits != target_bits) {
             esp_ae_bit_cvt_cfg_t cfg = {
-                .sample_rate = source_rate,
-                .channel = source_channels,
+                .sample_rate = narrow_last ? target_rate : source_rate,
+                .channel = narrow_last ? uint8_t(2) : source_channels,
                 .src_bits = source_bits,
                 .dest_bits = target_bits,
             };
@@ -521,7 +534,7 @@ struct Converters {
         if (source_channels != 2) {
             esp_ae_ch_cvt_cfg_t cfg = {
                 .sample_rate = source_rate,
-                .bits_per_sample = target_bits,
+                .bits_per_sample = work_bits,
                 .src_ch = source_channels,
                 .dest_ch = 2,
                 .weight = nullptr,
@@ -537,15 +550,29 @@ struct Converters {
                 .src_rate = source_rate,
                 .dest_rate = target_rate,
                 .channel = 2,
-                .bits_per_sample = target_bits,
-                .complexity = 2,
-                .perf_type = ESP_AE_RATE_CVT_PERF_TYPE_MEMORY,
+                .bits_per_sample = work_bits,
+                .complexity = uint8_t(high_rate ? 3 : 2),
+                .perf_type = high_rate ? ESP_AE_RATE_CVT_PERF_TYPE_SPEED : ESP_AE_RATE_CVT_PERF_TYPE_MEMORY,
             };
-            if (esp_ae_rate_cvt_open(&cfg, &rate) != ESP_AE_ERR_OK) {
+            auto err = esp_ae_rate_cvt_open(&cfg, &rate);
+            if (high_rate && err == ESP_AE_ERR_MEM_LACK) {
+                cfg.perf_type = ESP_AE_RATE_CVT_PERF_TYPE_MEMORY;
+                err = esp_ae_rate_cvt_open(&cfg, &rate);
+            }
+            if (err != ESP_AE_ERR_OK && high_rate) {
+                // Keep playback available on a constrained heap or an unsupported format.
+                ESP_LOGW(TAG, "High-rate converter unavailable (%d), retrying standard path", int(err));
+                if (!configure(source_rate, source_channels, source_bits, target_rate, target_bits)) return false;
+                high_rate_speaker = true; // Cache the fallback for this stream.
+                return true;
+            }
+            if (err != ESP_AE_ERR_OK) {
                 ESP_LOGE(TAG, "rate converter open failed %u -> %u",
                          source_rate, target_rate);
                 return false;
             }
+            if (high_rate) ESP_LOGI(TAG, "Speaker resampler: %u bit, quality=3, mode=%s",
+                                    unsigned(work_bits), cfg.perf_type == ESP_AE_RATE_CVT_PERF_TYPE_SPEED ? "speed" : "memory");
         }
         configured = true;
         ESP_LOGI(TAG, "PCM %u Hz %u ch %u bit -> %u Hz 2 ch %u bit",
@@ -564,8 +591,8 @@ struct Converters {
         if (count == 0) return false;
 
         const uint8_t *data = input;
-        const size_t sample_bytes=dst_bits/8;
-        if (bit != nullptr) {
+        const size_t sample_bytes = (narrow_last ? bits : dst_bits) / 8;
+        if (bit && !narrow_last) {
             if (!ensure(&stage1, &cap1, (size_t)count * channels * sample_bytes)) return false;
             if (esp_ae_bit_cvt_process(bit, count, (esp_ae_sample_t)data, stage1) !=
                 ESP_AE_ERR_OK) {
@@ -596,6 +623,13 @@ struct Converters {
             }
             data = stage3;
             count = out_count;
+        }
+        if (narrow_last && count) {
+            // Only quantize after filtering. The output is now stereo at dst_rate.
+            if (!ensure(&stage1, &cap1, size_t(count) * 2 * (dst_bits / 8)) ||
+                esp_ae_bit_cvt_process(bit, count, (esp_ae_sample_t)data, stage1) != ESP_AE_ERR_OK)
+                return false;
+            data = stage1;
         }
         *output = data;
         *frames = count;
@@ -734,7 +768,7 @@ bool write_pcm(const uint8_t *data, uint32_t frames, uint8_t pcm_bits=16)
 
 void destroy_i2s();
 
-esp_err_t create_i2s(unsigned descriptors, unsigned frames, bool use_apll)
+esp_err_t create_i2s(unsigned descriptors, unsigned frames, bool use_apll, bool extended_clock = false)
 {
     i2s_chan_config_t channel_config = {
         .id = I2S_NUM_0,
@@ -758,13 +792,11 @@ esp_err_t create_i2s(unsigned descriptors, unsigned frames, bool use_apll)
     i2s_std_config_t std_config = {};
     std_config.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(DEFAULT_OUTPUT_RATE);
     if (use_apll) {
-        // BH1098G can change WS without restarting DMA. Size the internal
-        // slave clock for the fastest BCLK (48 kHz x 2 x 32 bits), keeping
-        // MCLK/BCLK above IDF's minimum of 8 even after AT+SAMPLE switches.
-        // External WS still sets the actual PCM rate, including at 16 kHz.
-        std_config.clk_cfg.sample_rate_hz = MAX_SLAVE_RATE;
+        // Extended timing uses 96k x 64 x 8 = 49.152 MHz (APLL 98.304 MHz).
+        // The normal divider of 12 would exceed the S31 APLL limit.
+        std_config.clk_cfg.sample_rate_hz = extended_clock ? 96000 : MAX_SLAVE_RATE;
         std_config.clk_cfg.clk_src = I2S_CLK_SRC_APLL;
-        std_config.clk_cfg.bclk_div = 12;
+        std_config.clk_cfg.bclk_div = extended_clock ? 8 : 12;
     }
     std_config.slot_cfg.data_bit_width = I2S_DATA_BIT_WIDTH_32BIT;
     std_config.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_AUTO;
@@ -891,7 +923,7 @@ bool uart_log_reply(uint32_t timeout_ms)
 uint32_t snap_rate(uint32_t measured)
 {
     static constexpr uint32_t candidates[] = {
-        8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
+        8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000,
     };
     uint32_t best = 0;
     uint32_t best_delta = UINT32_MAX;
@@ -926,7 +958,8 @@ uint32_t measure_master_rate(uint32_t *raw_hz = nullptr, bool switching = false)
         // A diagnostic rate switch leaves old DMA blocks queued. Discard them
         // before timing fresh completions, including a partially consumed block.
         *raw_hz = 0;
-        for (unsigned i = 0; i < 16; ++i) {
+        const unsigned drain_reads = s_codec_dma_frames.load() * 8 / sizeof(sample) + 2;
+        for (unsigned i = 0; i < drain_reads; ++i) {
             size_t stale = 0;
             i2s_channel_read(s_rx, sample, sizeof(sample), &stale, 0);
             if (stale < sizeof(sample)) break;
@@ -1025,10 +1058,11 @@ void cache_bt_version(const char *version)
 
 esp_err_t query_bt_version(bluetooth_audio_probe_t &report, uint32_t timeout_ms, bool refresh = false);
 
-bool local_sample_supported()
+bool local_sample_supported(bool &extended)
 {
     bluetooth_audio_probe_t report{};
     const bool supported = query_bt_version(report, 500) == ESP_OK && bt_can_set_sample(report.version);
+    extended = supported && bt_version_at_least(report.version, 1, 14);
     ESP_LOGI(TAG, "BH1098G firmware=%s local SAMPLE=%s", report.version[0] ? report.version : "unknown",
              supported ? "enabled" : "disabled");
     return supported;
@@ -1078,10 +1112,18 @@ bool configure_sink_clock()
     ESP_LOGI(TAG, "I2S DMA before init: free=%u largest=%u",
              unsigned(heap_caps_get_free_size(dma)),
              unsigned(heap_caps_get_largest_free_block(dma)));
-    s_local_sample_supported = local && local_sample_supported();
+    bool extended = false;
+    s_local_sample_supported = local && local_sample_supported(extended);
     const bool use_apll = !local || s_local_sample_supported;
-    auto init = [use_apll](unsigned descriptors, unsigned frames) {
-        auto err = create_i2s(descriptors, frames, use_apll);
+    auto init = [use_apll, extended](unsigned descriptors, unsigned frames) {
+        // Small DMA fallback buffers leave too little time to feed 96 kHz.
+        s_native_96 = extended && descriptors >= SPEAKER_DMA_DESC_NUM;
+        auto err = create_i2s(descriptors, frames, use_apll, s_native_96);
+        if (s_native_96 && err != ESP_OK) {
+            s_native_96 = false;
+            if (err == ESP_ERR_INVALID_ARG)
+                err = create_i2s(descriptors, frames, use_apll);
+        }
         if (use_apll && err == ESP_ERR_INVALID_ARG) {
             // An APLL already in use at a lower frequency may be unable to
             // supply the requested MCLK. Keep standard-rate audio available.
@@ -1090,7 +1132,10 @@ bool configure_sink_clock()
         }
         return err;
     };
-    auto error = init(CODEC_DMA_DESC_NUM, CODEC_DMA_FRAME_NUM);
+    auto error = local && use_apll ? init(SPEAKER_DMA_DESC_NUM, CODEC_DMA_FRAME_NUM)
+                                   : init(CODEC_DMA_DESC_NUM, CODEC_DMA_FRAME_NUM);
+    if (error == ESP_ERR_NO_MEM && local && use_apll)
+        error = init(CODEC_DMA_DESC_NUM, CODEC_DMA_FRAME_NUM);
     if (error == ESP_ERR_NO_MEM) {
         ESP_LOGW(TAG, "Retrying I2S with smaller DMA buffers: free=%u largest=%u",
                  unsigned(heap_caps_get_free_size(dma)),
@@ -1123,9 +1168,9 @@ bool configure_sink_clock()
         s_i2s_error.store(ESP_ERR_INVALID_STATE);
         return false;
     }
-    if (returning) {
-        if (s_local_sample_supported && (detected == 44100 || detected == 48000)) {
-            ESP_LOGW(TAG, "BT -> speaker: inherited %u Hz, restoring 16000 Hz", unsigned(detected));
+    if (returning || detected > MAX_SLAVE_RATE) {
+        if (s_local_sample_supported && (detected == 44100 || detected == 48000 || detected > MAX_SLAVE_RATE)) {
+            ESP_LOGW(TAG, "Speaker: inherited %u Hz, restoring 16000 Hz", unsigned(detected));
             if (uart_send("AT+SAMPLE=16000\r")) {
                 vTaskDelay(pdMS_TO_TICKS(300));
                 (void)uart_log_reply(100);
@@ -1134,12 +1179,12 @@ bool configure_sink_clock()
             }
         }
         if (detected != DEFAULT_OUTPUT_RATE) {
-            ESP_LOGE(TAG, "BT -> speaker: unexpected clock %u, keeping PA muted", unsigned(detected));
+            ESP_LOGE(TAG, "Speaker: unexpected clock %u, keeping PA muted", unsigned(detected));
             destroy_i2s();
             s_i2s_error.store(ESP_ERR_INVALID_STATE);
             return false;
         }
-        ESP_LOGI(TAG, "BT -> speaker: verified 16000 Hz, fresh I2S ready");
+        ESP_LOGI(TAG, "Speaker: verified 16000 Hz, fresh I2S ready");
     }
     if (!s_slave_high_rate && !s_local_sample_supported && detected > DEFAULT_OUTPUT_RATE) {
         ESP_LOGE(TAG, "External I2S clock %u Hz exceeds XTAL fallback timing", unsigned(detected));
@@ -1325,13 +1370,31 @@ bool play_pcm(Converters &converters, esp_audio_simple_dec_handle_t decoder,
     const uint32_t target = s_active_rate.load();
     const uint8_t target_bits=s_active_usb.load() ? s_usb_bits : 16;
     if (!converters.configure(info.sample_rate, info.channel, info.bits_per_sample,
-                              target,target_bits)) {
+                              target, target_bits, !s_active_usb.load() && s_local_slave)) {
         return false;
     }
     const uint8_t *output = nullptr;
     uint32_t frames = 0;
+    const bool monitor = converters.high_rate_speaker ||
+                         (!s_active_usb.load() && s_local_slave && target > MAX_SLAVE_RATE);
+    const int64_t start = monitor ? esp_timer_get_time() : 0;
     if (!converters.process(data, length, &output, &frames)) return false;
-    return write_pcm(output, frames, target_bits);
+    if (!monitor) return write_pcm(output, frames, target_bits);
+    if (!frames) return true;
+    // Exclude time blocked inside I2S. A long supply gap indicates risk,
+    // not a hardware underrun counter. Log after replenishing the queue.
+    const int64_t ready = esp_timer_get_time();
+    const int64_t gap = ready - converters.last_write_us;
+    const unsigned dma_us = s_codec_dma_frames.load() * 1000000ULL / target;
+    if (!write_pcm(output, frames, target_bits)) return false;
+    if (converters.last_write_us && gap >= dma_us * 2 / 3 && gap < 1000000 &&
+        (!converters.last_gap_log_us || ready - converters.last_gap_log_us >= 5000000)) {
+        ESP_LOGW(TAG, "Speaker PCM supply gap=%lld us convert=%lld us DMA=%u us",
+                 (long long)gap, (long long)(ready - start), dma_us);
+        converters.last_gap_log_us = ready;
+    }
+    converters.last_write_us = esp_timer_get_time();
+    return true;
 }
 
 void network_log_link(const char *stage)
@@ -1578,6 +1641,8 @@ esp_gmf_job_err_t network_rate_open(void *self, void *context)
     cfg->complexity = 1;
     cfg->perf_type = ESP_AE_RATE_CVT_PERF_TYPE_SPEED;
     const auto result = s_network_rate_open(self, context);
+    if (result == ESP_GMF_JOB_ERR_OK && cfg->dest_rate)
+        s_network_pcm_rate.store(cfg->dest_rate);
     s_network_rate_timing.source = cfg->src_rate;
     s_network_rate_timing.destination = cfg->dest_rate;
     ESP_LOGI(TAG, "radio resampler: source=%u target=%u channels=%u bits=%u complexity=%u perf=speed result=%d",
@@ -1598,6 +1663,8 @@ esp_gmf_job_err_t network_rate_process(void *self, void *context)
     auto &timing = s_network_rate_timing;
     // The SDK can reopen internally when a station changes its source format.
     auto *cfg = static_cast<esp_ae_rate_cvt_cfg_t *>(OBJ_GET_CFG(self));
+    if (result == ESP_GMF_JOB_ERR_OK && cfg->dest_rate)
+        s_network_pcm_rate.store(cfg->dest_rate);
     timing.source = cfg->src_rate;
     timing.destination = cfg->dest_rate;
     ++timing.blocks;
@@ -1661,8 +1728,15 @@ int network_write(uint8_t *data, int length, void *)
         const uint32_t source = s_network_pcm_rate.load();
         s_source_pcm_bits=16;
         if (!adapt_playback_locked(source)) return s_stop.load() ? length : -1;
-        const uint8_t target_bits=s_active_usb.load() ? s_usb_bits : 16;
-        ok=s_network_sink_converter.configure(source,2,16,s_active_rate.load(),target_bits) &&
+        const bool usb = s_active_usb.load();
+        const bool speaker = !usb && s_local_slave;
+        const uint32_t target = s_active_rate.load();
+        const uint8_t target_bits = usb ? s_usb_bits : 16;
+        if (s_network_sink_converter.src_rate != source || s_network_sink_converter.dst_rate != target) {
+            ESP_LOGI(TAG, "radio PCM: source=%u output=%u Hz route=%s",
+                     unsigned(source), unsigned(target), usb ? "USB" : speaker ? "speaker" : "BT TX");
+        }
+        ok=s_network_sink_converter.configure(source,2,16,target,target_bits,speaker) &&
             s_network_sink_converter.process(data,size_t(length),&output,&frames) && write_pcm(output,frames,target_bits);
     }
     // Queue the recovered PCM before printing; diagnostics must not extend an
@@ -2193,7 +2267,10 @@ void worker_task(void *arg)
         }
         // Let the DMA ring drain before cutting the amplifier, otherwise the
         // last fraction of a second is lost.
-        if (!s_stop.load()) vTaskDelay(pdMS_TO_TICKS(s_active_usb.load() ? 250 : 120));
+        if (!s_stop.load()) {
+            const unsigned drain_ms = s_codec_dma_frames.load() * 1000 / s_active_rate.load() + 20;
+            vTaskDelay(pdMS_TO_TICKS(s_active_usb.load() ? 250 : std::max(120u, drain_ms)));
+        }
         pa_set(false);
     }
 
@@ -3163,23 +3240,30 @@ bool adapt_playback_locked(uint32_t source)
         ESP_LOGE(TAG, "PCM has no matching BH1098G slave route, stopping playback");
         return false;
     }
-    uint32_t target = s_local_sample_supported && s_slave_high_rate && !s_ringtone_playback.load()
-                          ? playback_clock(source) : DEFAULT_OUTPUT_RATE;
-    const unsigned bit = target == 44100 ? 1u : 2u;
-    if (s_rejected_rates & bit) target = DEFAULT_OUTPUT_RATE;
-    if (s_clock_uncertain || target != s_output_rate.load()) {
-        pa_set(false);
-        s_pending_unmute = true;
-        if (!set_local_clock(target)) {
-            if (target != DEFAULT_OUTPUT_RATE) s_rejected_rates |= bit;
-            ESP_LOGW(TAG, "BH1098G %u Hz unconfirmed, checking 16 kHz fallback", unsigned(target));
-            if (target == DEFAULT_OUTPUT_RATE || !set_local_clock(DEFAULT_OUTPUT_RATE)) {
+    const bool adaptive = s_local_sample_supported && s_slave_high_rate && !s_ringtone_playback.load();
+    const uint32_t standard = adaptive ? playback_clock(source) : DEFAULT_OUTPUT_RATE;
+    const bool native = adaptive && s_native_96 && (source == 88200 || source == 96000);
+    uint32_t target = native ? source : standard;
+    // Reject a failed rate for this track only. Try the verified half-rate
+    // converter before falling back to 16 kHz. Keep PA muted across retries.
+    while (s_clock_uncertain || target != s_output_rate.load()) {
+        const unsigned bit = target == 96000 ? 8u : target == 88200 ? 4u :
+                             target == 48000 ? 2u : target == 44100 ? 1u : 0u;
+        if (!(s_rejected_rates & bit)) {
+            pa_set(false);
+            s_pending_unmute = true;
+            if (set_local_clock(target)) break;
+            if (!bit) {
                 ESP_LOGE(TAG, "BH1098G unknown clock, stopping PCM");
                 return false;
             }
+            s_rejected_rates |= bit;
+            ESP_LOGW(TAG, "BH1098G %u Hz unconfirmed, trying %u Hz", unsigned(target),
+                     unsigned(target > 48000 ? standard : DEFAULT_OUTPUT_RATE));
         }
-        s_active_rate.store(s_output_rate.load());
+        target = target > 48000 ? standard : DEFAULT_OUTPUT_RATE;
     }
+    s_active_rate.store(s_output_rate.load());
     if (s_stop.load() || s_call_audio_requested.load()) return false;
     if (s_pending_unmute && s_state.load() == AUDIO_PLAYBACK_PLAYING && !s_pause.load()) {
         ESP_LOGI(TAG, "adaptive PCM: source=%u output=%u DMA=%u ms", unsigned(source),
@@ -3225,14 +3309,16 @@ esp_err_t probe_local_audio(uint32_t rate, bluetooth_audio_probe_t &report)
     const auto mode = request_bt_mode(BLUETOOTH_AUDIO_LOCAL, true);
     if (mode != ESP_OK) return mode;
     // Never supply BCLK/WS while testing a module that can change its own clock.
-    auto err = create_i2s(CODEC_DMA_FALLBACK_DESC_NUM, CODEC_DMA_FALLBACK_FRAME_NUM, true);
+    auto err = create_i2s(CODEC_DMA_FALLBACK_DESC_NUM, CODEC_DMA_FALLBACK_FRAME_NUM,
+                          true, rate > MAX_SLAVE_RATE);
     if (err != ESP_OK) return err;
     measure_master_rate(&report.baseline_hz);
     if (s_call_audio_requested.load()) return ESP_ERR_INVALID_STATE;
     if (!probe_matches(report.baseline_hz, DEFAULT_OUTPUT_RATE)) {
         // A previous interrupted test may have left the module at a high rate.
         // Recover the standard clock before allowing another test.
-        if (!probe_matches(report.baseline_hz, 44100) && !probe_matches(report.baseline_hz, 48000))
+        if (!probe_matches(report.baseline_hz, 44100) && !probe_matches(report.baseline_hz, 48000) &&
+            !probe_matches(report.baseline_hz, 88200) && !probe_matches(report.baseline_hz, 96000))
             return ESP_ERR_INVALID_RESPONSE;
         probe_sample_command(DEFAULT_OUTPUT_RATE, report.restored_hz, true);
         if (!probe_matches(report.restored_hz, DEFAULT_OUTPUT_RATE)) {
@@ -3576,7 +3662,8 @@ esp_err_t bluetooth_firmware::install(const char *path, std::atomic<int> &progre
 
 extern "C" esp_err_t bluetooth_audio_probe(uint32_t rate, bluetooth_audio_probe_t *report)
 {
-    if (!report || (rate && rate != 44100 && rate != 48000)) return ESP_ERR_INVALID_ARG;
+    if (!report || (rate && rate != 44100 && rate != 48000 && rate != 88200 && rate != 96000))
+        return ESP_ERR_INVALID_ARG;
     *report = {};
     std::unique_lock<std::mutex> backend(s_backend_mutex, std::try_to_lock);
     if (!backend.owns_lock() || s_initialized.load() || s_bt_running.load() ||

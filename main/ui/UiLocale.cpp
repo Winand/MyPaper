@@ -1244,6 +1244,8 @@ constexpr Translation kText[] = {
     {"Check Bluetooth firmware version", "查询蓝牙固件版本", "查詢藍牙韌體版本"},
     {"Test 44.1 kHz", "测试 44.1 kHz", "測試 44.1 kHz"},
     {"Test 48 kHz", "测试 48 kHz", "測試 48 kHz"},
+    {"Test 88.2 kHz", "测试 88.2 kHz", "測試 88.2 kHz"},
+    {"Test 96 kHz", "测试 96 kHz", "測試 96 kHz"},
     {"Stop audio and turn off Bluetooth", "请停止音频并关闭蓝牙", "請停止音訊並關閉藍牙"},
     {"16 kHz restore unconfirmed", "未确认恢复到 16 kHz", "未確認恢復到 16 kHz"},
     {"Clock mismatch", "时钟不匹配", "時鐘不相符"},

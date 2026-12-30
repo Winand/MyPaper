@@ -20,17 +20,17 @@ struct Ip {unsigned type=0;struct {struct {uint32_t addr=0;} ip4;struct {unsigne
 bool any(const Ip& ip){return ip.type==0 ? ip.u_addr.ip4.addr==0 : ip.u_addr.ip6.addr==0;}
 #define ESP_IP_IS_ANY(ip) any(ip)
 struct esp_netif_dns_info_t {Ip ip;};
-struct esp_netif_t {} wifi,other;
-esp_netif_t *route=&wifi,*sta=&wifi;
-esp_netif_dns_info_t servers[3];
+struct esp_netif_t {} wifi,cellular;
+esp_netif_t *route=&wifi;
+esp_netif_dns_info_t servers[3],mobile[3];
 int writes=0,read_result=ESP_OK,write_result=ESP_OK;
-esp_netif_t* esp_netif_get_handle_from_ifkey(const char*){return sta;}
+
 esp_netif_t* esp_netif_get_default_netif(){return route;}
 int esp_netif_get_dns_info(esp_netif_t* netif,int type,esp_netif_dns_info_t* dns){
-    assert(netif==&wifi && type==2);*dns=servers[type];return read_result;
+    assert(netif && netif==route && type==2);*dns=(netif==&wifi ? servers : mobile)[type];return read_result;
 }
 int esp_netif_set_dns_info(esp_netif_t* netif,int type,esp_netif_dns_info_t* dns){
-    assert(netif==&wifi && type==2);++writes;if(write_result==ESP_OK)servers[type]=*dns;return write_result;
+    assert(netif && netif==route && type==2);++writes;if(write_result==ESP_OK)(netif==&wifi ? servers : mobile)[type]=*dns;return write_result;
 }
 '''
 program += source[start:end]
@@ -43,11 +43,13 @@ int main(){
     servers[2].ip.u_addr.ip4.addr=33;network_prepare_dns();assert(writes==1);
     servers[2].ip.type=6;servers[2].ip.u_addr.ip6.addr=44;
     network_prepare_dns();assert(writes==1 && servers[2].ip.u_addr.ip6.addr==44);
-    servers[2]={};route=&other;network_prepare_dns();assert(writes==1);
-    route=&wifi;sta=nullptr;network_prepare_dns();assert(writes==1);
-    sta=&wifi;read_result=ESP_FAIL;network_prepare_dns();assert(writes==1);
+    servers[2]={};route=nullptr;network_prepare_dns();assert(writes==1);
+    route=&cellular;network_prepare_dns();
+    assert(writes==2 && mobile[2].ip.u_addr.ip4.addr==ESP_IP4TOADDR(223,5,5,5));
+    assert(servers[2].ip.u_addr.ip4.addr==0);
+    route=&wifi;read_result=ESP_FAIL;network_prepare_dns();assert(writes==2);
     read_result=ESP_OK;write_result=ESP_FAIL;network_prepare_dns();
-    assert(writes==2 && servers[2].ip.u_addr.ip4.addr==0);
+    assert(writes==3 && servers[2].ip.u_addr.ip4.addr==0);
     assert(servers[0].ip.u_addr.ip4.addr==11 && servers[1].ip.u_addr.ip4.addr==22);
     puts("S31 radio DNS: preserve DHCP/configured fallback, empty-slot setup, route guard, failures PASS");
 }

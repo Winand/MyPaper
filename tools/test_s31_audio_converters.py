@@ -16,6 +16,10 @@ program=r'''
 #include <cstring>
 #include <unordered_map>
 constexpr int ESP_AE_ERR_OK=0,ESP_AE_RATE_CVT_PERF_TYPE_MEMORY=0;
+constexpr int ESP_AE_RATE_CVT_PERF_TYPE_SPEED=1,ESP_AE_ERR_MEM_LACK=-2;
+int quality=0,mode=0,fail_rate=0,opens=0;
+bool halve=false;
+#define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGI(...) ((void)0)
 using esp_ae_sample_t=void*;
@@ -33,7 +37,10 @@ void test_free(void *p){sizes.erase(p);free(p);}
 void enough(void *p,size_t bytes){assert(sizes.count(p) && sizes.at(p)>=bytes);}
 int esp_ae_bit_cvt_open(esp_ae_bit_cvt_cfg_t *c,Stage **h){if(fail_open){fail_open=false;return -1;}*h=new Stage{c->src_bits,c->dest_bits,c->channel};return 0;}
 int esp_ae_ch_cvt_open(esp_ae_ch_cvt_cfg_t *c,Stage **h){assert(c->dest_ch==2);*h=new Stage{c->bits_per_sample,c->bits_per_sample,c->src_ch};return 0;}
-int esp_ae_rate_cvt_open(esp_ae_rate_cvt_cfg_t *c,Stage **h){assert(c->channel==2);*h=new Stage{c->bits_per_sample,c->bits_per_sample,2};return 0;}
+int esp_ae_rate_cvt_open(esp_ae_rate_cvt_cfg_t *c,Stage **h){assert(c->channel==2);
+    quality=c->complexity;mode=c->perf_type;halve=c->src_rate==2*c->dest_rate;++opens;
+    if(fail_rate){--fail_rate;return ESP_AE_ERR_MEM_LACK;}
+    *h=new Stage{c->bits_per_sample,c->bits_per_sample,2};return 0;}
 void esp_ae_bit_cvt_close(Stage *h){delete h;} void esp_ae_ch_cvt_close(Stage *h){delete h;} void esp_ae_rate_cvt_close(Stage *h){delete h;}
 int esp_ae_bit_cvt_process(Stage *h,unsigned frames,void *input,void *output){
     enough(output,size_t(frames)*h->channels*(h->dest_bits/8));
@@ -51,9 +58,14 @@ int esp_ae_ch_cvt_process(Stage *h,unsigned frames,void *input,void *output){
     for(unsigned i=0;i<frames;++i)for(unsigned c=0;c<2;++c)memcpy(out+(i*2+c)*bytes,in+i*bytes,bytes);
     return 0;
 }
-int esp_ae_rate_cvt_get_max_out_sample_num(Stage*,unsigned count,unsigned *out){*out=count*2;return 0;}
+int esp_ae_rate_cvt_get_max_out_sample_num(Stage*,unsigned count,unsigned *out){*out=halve ? count/2 : count*2;return 0;}
 int esp_ae_rate_cvt_process(Stage *h,void *input,unsigned count,void *output,unsigned *out_count){
-    const unsigned bytes=2*(h->dest_bits/8);enough(output,size_t(count)*2*bytes);
+    const unsigned bytes=2*(h->dest_bits/8);if(halve){
+        enough(output,size_t(count/2)*bytes);
+        for(unsigned i=0;i<count/2;++i)memcpy(static_cast<uint8_t*>(output)+i*bytes,static_cast<uint8_t*>(input)+i*2*bytes,bytes);
+        *out_count=count/2;return 0;
+    }
+    enough(output,size_t(count)*2*bytes);
     for(unsigned i=0;i<count;++i)for(unsigned n=0;n<2;++n)memcpy(static_cast<uint8_t*>(output)+(i*2+n)*bytes,static_cast<uint8_t*>(input)+i*bytes,bytes);
     *out_count=count*2;return 0;
 }
@@ -79,6 +91,23 @@ int main(){
     fail_open=true;
     assert(!c.configure(48000,2,16,48000,24) && !c.configured);
     assert(c.configure(48000,2,16,48000,24) && c.configured);
+    for(unsigned hz : {96000u,88200u})for(unsigned bits : {16u,24u,32u})for(unsigned ch : {1u,2u}){
+        uint8_t input[32]{};
+        for(unsigned i=0;i<4*ch;++i)input[(i+1)*(bits/8)-1]=1+i;
+        assert(c.configure(hz,ch,bits,hz/2,16,true));
+        assert(quality==3 && mode==1 && c.rate->source_bits==bits);
+        assert(c.narrow_last==(bits>16) && (!c.bit || c.bit->channels==2));
+        assert(c.process(input,4*ch*(bits/8),&out,&frames) && frames==2);
+        assert(out[1]==1 && out[3]==ch && out[5]==1+2*ch && out[7]==3*ch);
+    }
+    assert(c.configure(96000,2,24,48000,16,false) && quality==2 && !c.narrow_last);
+    fail_rate=1;
+    assert(c.configure(96000,2,24,48000,16,true) && quality==3 && mode==0 && c.narrow_last);
+    fail_rate=2;
+    assert(c.configure(96000,2,32,48000,16,true) && quality==2 && !c.narrow_last);
+    int before=opens;
+    assert(c.configure(96000,2,32,48000,16,true) && opens==before);
+    puts("High-rate speaker: 96/88.2 kHz, 16/24/32 bits, channel order, fallback and USB isolation PASS");
     c.close();assert(sizes.empty());
     puts("S31 converters: native 24/32-bit, mono/rate stages, byte budgets, 16->24, speaker default, failed-open retry PASS");
 }

@@ -10,11 +10,15 @@ start = source.index('esp_gmf_job_func s_network_rate_open')
 end = source.index('\nint network_write(', start)
 program = r'''
 #include <cassert>
+#include <atomic>
+#include <initializer_list>
 #include <cstdint>
 #include <cstdio>
 using esp_gmf_job_err_t = int;
 using esp_gmf_job_func = int(*)(void*,void*);
-constexpr int ESP_AE_RATE_CVT_PERF_TYPE_SPEED=1;
+constexpr int ESP_AE_RATE_CVT_PERF_TYPE_SPEED=1,ESP_GMF_JOB_ERR_OK=0;
+std::atomic<uint32_t> s_network_pcm_rate{0};
+unsigned reopened_rate=0;
 struct esp_ae_rate_cvt_cfg_t {
     uint32_t src_rate=44100,dest_rate=16000;
     unsigned channel=2,bits_per_sample=16,complexity=2,perf_type=0;
@@ -30,12 +34,14 @@ int sdk_open(void* self,void* context){
     assert(context==reinterpret_cast<void*>(1));++opens;
     auto* cfg=static_cast<esp_ae_rate_cvt_cfg_t*>(self);
     assert(cfg->complexity==1 && cfg->perf_type==ESP_AE_RATE_CVT_PERF_TYPE_SPEED);
-    assert(cfg->dest_rate==16000 && cfg->bits_per_sample==16);
+    assert(cfg->bits_per_sample==16);
     return open_result;
 }
 int sdk_process(void* self,void* context){
     assert(context==reinterpret_cast<void*>(1));++processes;
     auto* cfg=static_cast<esp_ae_rate_cvt_cfg_t*>(self);
+    assert(s_network_pcm_rate==cfg->dest_rate);
+    if(reopened_rate)cfg->dest_rate=reopened_rate;
     cfg->src_rate=48000; // SDK format reopen must update the timing rate.
     now_us+=140000;
     return process_result;
@@ -64,6 +70,14 @@ int main(){
     s_network_rate_timing.last_yield_ms=UINT32_MAX-100;
     now_us=(uint64_t(UINT32_MAX)+201)*1000;
     network_pcm_checkpoint();assert(yields==3);
+    open_result=process_result=0;
+    for(unsigned rate : {44100u,48000u,88200u,96000u}) {
+        cfg.src_rate=cfg.dest_rate=rate;
+        assert(network_rate_open(&cfg,context)==0 && s_network_pcm_rate==rate);
+        reopened_rate=rate/2;
+        assert(network_rate_process(&cfg,context)==0 && s_network_pcm_rate==reopened_rate);
+    }
+    puts("Radio PCM rate publication on open and format changes through 96 kHz PASS");
     puts("S31 radio schedule: lower-cost filtered SRC, SDK result/format propagation, bounded idle yield, timing reset/wrap PASS");
 }
 '''

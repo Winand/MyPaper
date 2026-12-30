@@ -2895,7 +2895,8 @@ public:
                         return value ? std::to_string(value) + " Hz" : std::string("--");
                     };
                     _probe_clocks = hz(report.baseline_hz) + " / " + hz(report.restored_hz);
-                    auto &detail = rate == 44100 ? _probe_441 : _probe_48;
+                    auto &detail = rate == 44100 ? _probe_441 : rate == 48000 ? _probe_48 :
+                                   rate == 88200 ? _probe_882 : _probe_96;
                     detail = hz(report.measured_hz);
                     if (result == ESP_OK) _notice = text(TextId::BtProbePass);
                     else if (report.restore_required) _notice = text(TextId::BtProbeRestore);
@@ -3042,7 +3043,7 @@ private:
     uint32_t _locale_generation = 0, _font_generation = 0;
     bool _shown = false;
 #if CONFIG_IDF_TARGET_ESP32S31
-    std::string _probe_441, _probe_48, _probe_clocks;
+    std::string _probe_441, _probe_48, _probe_882, _probe_96, _probe_clocks;
     std::string _firmware_path;
     bool _confirm_firmware = false;
     int _shown_firmware_progress = -1;
@@ -3590,6 +3591,8 @@ private:
         case TextId::BtDiagnostic:
             add(TextId::BtTest441, _probe_441, [this] { run_audio_probe(44100); }, false);
             add(TextId::BtTest48, _probe_48, [this] { run_audio_probe(48000); }, false);
+            add(TextId::BtTest882, _probe_882, [this] { run_audio_probe(88200); }, false);
+            add(TextId::BtTest96, _probe_96, [this] { run_audio_probe(96000); }, false);
             if (!_probe_clocks.empty()) add(TextId::BtProbeBaseline, _probe_clocks, {}, false);
             break;
         case TextId::BtFirmware:

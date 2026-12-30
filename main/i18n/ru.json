@@ -1224,6 +1224,8 @@
   "BtVersionQuery": "Версия прошивки Bluetooth",
   "BtTest441": "Тест 44,1 кГц",
   "BtTest48": "Тест 48 кГц",
+  "BtTest882": "Тест 88,2 кГц",
+  "BtTest96": "Тест 96 кГц",
   "BtProbeBusy": "Остановите звук и выключите Bluetooth",
   "BtProbeRestore": "Возврат к 16 кГц не подтверждён",
   "BtProbeMismatch": "Частота не совпала",
