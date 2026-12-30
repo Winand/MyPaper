@@ -33,6 +33,7 @@
 #include "ui/DisplayPreferences.h"
 #include "ui/UiIconData.h"
 #include "boards/MyPaperS31/BluetoothFirmware.h"
+#include "boards/MyPaperS31/BluetoothOtaProbe.h"
 #include "boards/MyPaperS31/BluetoothRadio.h"
 #include "boards/MyPaperS31/ChargerState.h"
 #include "boards/MyPaperS31/UsbAudioPort.h"
@@ -2879,6 +2880,34 @@ public:
             if (_page == TextId::BtKeys)
                 _notice = text(result == ESP_OK ? TextId::BtKeySent : TextId::BtKeyFailed);
 #if CONFIG_IDF_TARGET_ESP32S31
+            if (_network_job->uart_probe) {
+                const auto &r = *_network_job->uart_probe;
+                if (result == ESP_OK) _notice = text(r.in_ota ? TextId::BtUartPowerCycle : TextId::BtUartOK);
+                else if (result == ESP_ERR_INVALID_STATE) _notice = text(TextId::BtProbeBusy);
+                else _notice = text(TextId::BtUartFailed);
+                _uart_result = result == ESP_OK ? (r.in_ota ? "OTA" : "AT") : "?";
+            }
+            if (_network_job->wireless) {
+                const auto &r = *_network_job->wireless;
+                char detail[88]{};
+                if (r.channel)
+                    snprintf(detail, sizeof(detail), "FF01 · RFCOMM %u", r.channel);
+                else if (r.received && !r.mtu)
+                    snprintf(detail, sizeof(detail), "SPP · MCU %02X%02X · %u", r.mcu[0], r.mcu[1], r.ready);
+                else if (r.received)
+                    snprintf(detail, sizeof(detail), "MCU %02X%02X · MTU %u · %u", r.mcu[0], r.mcu[1], r.mtu, r.ready);
+                else
+                    snprintf(detail, sizeof(detail), "%s · %d", r.stage, r.status);
+                _wireless_result = detail;
+                if (result == ESP_ERR_NOT_FINISHED) _notice = text(TextId::BtRestoreFailed);
+                else if (result == ESP_ERR_INVALID_STATE && !strcmp(r.stage, "busy")) _notice = text(TextId::BleOtaBusy);
+                else if (result == ESP_ERR_INVALID_STATE && !strcmp(r.stage, "phone")) _notice = text(TextId::BleOtaPhone);
+                else if (result == ESP_ERR_NOT_FOUND && !r.status) _notice = text(TextId::BluetoothNoDevices);
+                else if (result == ESP_ERR_NOT_FOUND) _notice = text(TextId::BleOtaMultiple);
+                else if (result == ESP_OK && (r.channel || (r.received && !r.mtu))) _notice = detail;
+                else if (result == ESP_OK) _notice = text(TextId::BleOtaReady);
+                else _notice = std::string(text(TextId::BleOtaFailed)) + " · " + r.stage;
+            }
             if (_network_job->firmware) {
                 if (result == ESP_OK) _notice = text(TextId::BtFirmwareUpdated);
                 else if (result == ESP_ERR_NOT_FINISHED) _notice = text(TextId::BtFirmwareUnverified);
@@ -3029,6 +3058,8 @@ private:
         bool rename = false;
 #if CONFIG_IDF_TARGET_ESP32S31
         std::shared_ptr<FirmwareJob> firmware;
+        std::shared_ptr<bt_ota_probe_t> wireless;
+        std::shared_ptr<bluetooth_firmware::UartProbe> uart_probe;
         std::shared_ptr<bluetooth_audio_probe_t> probe;
         uint32_t probe_rate = 0;
 #endif
@@ -3044,10 +3075,19 @@ private:
     bool _shown = false;
 #if CONFIG_IDF_TARGET_ESP32S31
     std::string _probe_441, _probe_48, _probe_882, _probe_96, _probe_clocks;
-    std::string _firmware_path;
+    std::string _firmware_path, _wireless_result;
     bool _confirm_firmware = false;
+    std::string _uart_result;
     int _shown_firmware_progress = -1;
 
+    void bt_version_row(bool airplane) {
+        char cached[64]{};
+        bluetooth_audio_cached_version(cached, sizeof(cached));
+        add(TextId::BtVersionQuery, cached,
+            airplane ? Action{} : Action([this] { run_audio_probe(0); }), false);
+    }
+
+#if CONFIG_MYPAPER_S31_BT_FIRMWARE_TOOLS
     void install_bt_firmware() {
         _confirm_firmware = false;
         auto firmware = std::make_shared<FirmwareJob>();
@@ -3060,10 +3100,30 @@ private:
 
     void bt_firmware_rows() {
         const bool airplane = wifi_setting_airplane_mode();
-        char cached[64]{};
-        bluetooth_audio_cached_version(cached, sizeof(cached));
-        add(TextId::BtVersionQuery, cached,
-            airplane ? Action{} : Action([this] { run_audio_probe(0); }), false);
+        bt_version_row(airplane);
+        if (!_confirm_firmware) {
+            add(TextId::BtUartCheck, _uart_result, airplane ? Action{} : Action([this] {
+                _uart_result.clear();
+                auto report = std::make_shared<bluetooth_firmware::UartProbe>();
+                change_network([report] { return bluetooth_firmware::probe_uart(*report); }, TextId::BtUartChecking);
+                if (_network_job) _network_job->uart_probe = report;
+            }), false);
+#if CONFIG_BT_NIMBLE_ENABLED || (CONFIG_BT_CLASSIC_ENABLED && CONFIG_BT_SDP_COMMON_ENABLED)
+            auto check = [this](bt_probe_mode_t operation) {
+                auto report = std::make_shared<bt_ota_probe_t>();
+                _wireless_result.clear();
+                change_network([report, operation] { return bluetooth_probe_wireless(report.get(), operation); }, TextId::BleOtaChecking);
+                if (_network_job) _network_job->wireless = report;
+            };
+            add(TextId::BleOtaCheck, _wireless_result, airplane ? Action{} : Action([check] { check(BT_PROBE_DISCOVER); }), false);
+#if CONFIG_BT_CLASSIC_ENABLED && CONFIG_BT_SMP_ENABLE
+            add(TextId::BtOtaPair, {}, airplane ? Action{} : Action([check] { check(BT_PROBE_PAIR); }), false);
+#if CONFIG_BT_SPP_ENABLED
+            add(TextId::BtSppProbe, {}, airplane ? Action{} : Action([check] { check(BT_PROBE_SPP); }), false);
+#endif
+#endif
+#endif
+        }
         if (!_firmware_path.empty())
             add(TextId::BtFirmwareFile, _firmware_path.substr(sizeof(STORAGE_SDCARD_MOUNT_POINT)), {}, false);
         if (_network_job) return;
@@ -3095,6 +3155,8 @@ private:
             });
         }
     }
+
+#endif // CONFIG_MYPAPER_S31_BT_FIRMWARE_TOOLS
 
     void run_audio_probe(uint32_t rate) {
         auto report = std::make_shared<bluetooth_audio_probe_t>();
@@ -3213,7 +3275,7 @@ private:
                 pending->done.store(true, std::memory_order_release);
                 pending.reset();
                 vTaskDelete(nullptr);
-            }, "network_settings", 6144, context, 4, nullptr) == pdPASS) {
+            }, "network_settings", progress == TextId::BleOtaChecking ? 8192 : 6144, context, 4, nullptr) == pdPASS) {
             _network_job = std::move(job);
             _notice = text(progress);
         } else {
@@ -3435,7 +3497,11 @@ private:
                     change_network([mode] { return bluetooth_radio_set_enabled(mode == BLUETOOTH_AUDIO_LOCAL); },
                                    TextId::PleaseWait);
                 }), false, mode != BLUETOOTH_AUDIO_LOCAL);
+#if CONFIG_MYPAPER_S31_BT_FIRMWARE_TOOLS
             group(TextId::BtFirmware);
+#else
+            bt_version_row(airplane);
+#endif
             if (mode == BLUETOOTH_AUDIO_LOCAL || airplane) break;
             const auto select_mode = [this](bluetooth_audio_mode_t selected) {
                 change_network([selected] { return bluetooth_audio_set_mode(selected); }, TextId::PleaseWait);
@@ -3595,8 +3661,10 @@ private:
             add(TextId::BtTest96, _probe_96, [this] { run_audio_probe(96000); }, false);
             if (!_probe_clocks.empty()) add(TextId::BtProbeBaseline, _probe_clocks, {}, false);
             break;
+#if CONFIG_MYPAPER_S31_BT_FIRMWARE_TOOLS
         case TextId::BtFirmware:
             bt_firmware_rows();
+#endif
 #endif
             break;
         case TextId::ShutdownStyle:

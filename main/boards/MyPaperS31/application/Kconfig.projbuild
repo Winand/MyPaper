@@ -3,6 +3,14 @@
 rsource "../../../Kconfig.projbuild"
 
 menu "MyPaperS31 optional hardware"
+    config MYPAPER_S31_BT_FIRMWARE_TOOLS
+        bool "Show experimental BH1098G firmware tools"
+        default n
+        help
+            Expose SD firmware installation and UART diagnostics. Wireless
+            diagnostics also require the corresponding on-chip Bluetooth stack.
+            Leave disabled for normal use. Version lookup remains available.
+
     config MYPAPER_S31_CAMERA
         bool "Enable optional GC2145 camera"
         default y

@@ -1284,5 +1284,19 @@
   "BtFirmwareFailed": "Ошибка обновления прошивки Bluetooth",
   "BtFirmwareFileUnavailable": "Не удалось открыть выбранный файл",
   "BtFirmwareOtaRejected": "Модуль отклонил обновление через UART",
-  "BtProbeVersionRequired": "Нужна прошивка Bluetooth V1.09 или новее"
+  "BtProbeVersionRequired": "Нужна прошивка Bluetooth V1.09 или новее",
+  "BleOtaCheck": "Проверка OTA (BT)",
+  "BleOtaChecking": "Проверка BT OTA…",
+  "BleOtaReady": "BT OTA готово",
+  "BleOtaFailed": "BT OTA не готово",
+  "BleOtaMultiple": "Найдено несколько устройств",
+  "BleOtaBusy": "Остановите звук и выключите Bluetooth или включите приём",
+  "BleOtaPhone": "Сначала отключите телефон",
+  "BtOtaPair": "Сопряжение и проверка OTA",
+  "BtSppProbe": "Проверка версии через SPP",
+  "BtUartCheck": "Проверить режим UART",
+  "BtUartChecking": "Проверка режима UART…",
+  "BtUartOK": "Обычный режим AT",
+  "BtUartFailed": "Режим UART неизвестен",
+  "BtUartPowerCycle": "OTA. Отключите USB и выключите на 3 с"
 }

@@ -24,6 +24,7 @@
 #include "boards/MyPaperS31/Pins.h"
 #include "boards/MyPaperS31/BluetoothRadio.h"
 #include "boards/MyPaperS31/BluetoothFirmware.h"
+#include "boards/MyPaperS31/BluetoothOtaProbe.h"
 #include <array>
 #include <string_view>
 #if CONFIG_MYPAPER_S31_CELLULAR
@@ -2995,8 +2996,10 @@ struct BtScanReply {
 // The audio backend lock gives the UART a single reader during mode changes,
 // discovery, pairing and asynchronous connection notifications.
 esp_err_t read_bt_events(const char *expected, uint32_t timeout_ms, bool interrupt_for_call = false,
-                         BtScanReply *scan = nullptr, bluetooth_audio_probe_t *probe = nullptr)
+                         BtScanReply *scan = nullptr, bluetooth_audio_probe_t *probe = nullptr,
+                         unsigned *spp_echoes = nullptr)
 {
+    unsigned match = 0;
     const auto started_at = esp_timer_get_time();
     const auto deadline = started_at + int64_t(timeout_ms) * 1000;
     do {
@@ -3006,6 +3009,15 @@ esp_err_t read_bt_events(const char *expected, uint32_t timeout_ms, bool interru
                                          timeout_ms ? pdMS_TO_TICKS(20) : 0);
         if (size < 0) return ESP_FAIL;
         if (scan) scan->bytes += size;
+        if (spp_echoes) {
+            // Count the exact binary query only. Preserve ordinary UART link events.
+            for (int i = 0; i < size; ++i) {
+                if (bytes[i] == 1) match = 1;
+                else if (match && !bytes[i]) {
+                    if (++match == 4) { ++*spp_echoes; match = 0; }
+                } else match = 0;
+            }
+        }
         esp_err_t result = ESP_ERR_NOT_FINISHED;
         for (int i = 0; i < size; ++i) {
             const char c = char(bytes[i]);
@@ -3626,7 +3638,8 @@ void bluetooth_firmware::invalidate_version() { cache_bt_version(""); }
 
 bool bluetooth_firmware::busy() { return s_bt_firmware_busy.load(); }
 
-esp_err_t bluetooth_firmware::install(const char *path, std::atomic<int> &progress)
+template<typename Operation>
+static esp_err_t with_firmware_uart(Operation operation)
 {
     std::unique_lock<std::mutex> backend(s_backend_mutex, std::try_to_lock);
     if (!backend.owns_lock() || s_initialized.load() || s_bt_running.load() || s_uart_installed ||
@@ -3648,16 +3661,116 @@ esp_err_t bluetooth_firmware::install(const char *path, std::atomic<int> &progre
     vTaskDelay(pdMS_TO_TICKS(BT_BOOT_SETTLE_MS));
     if (s_call_audio_requested.load()) return ESP_ERR_INVALID_STATE;
 
-    const auto result = transfer_image(path, progress);
-    if (result != ESP_OK) return result;
+    return operation();
+}
 
-    bluetooth_audio_probe_t report{};
-    vTaskDelay(pdMS_TO_TICKS(BT_BOOT_SETTLE_MS));
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (query_bt_version(report, 1000, true) == ESP_OK) return ESP_OK;
-        vTaskDelay(pdMS_TO_TICKS(500));
+esp_err_t bluetooth_firmware::probe_uart(UartProbe &report)
+{
+    report = {};
+    return with_firmware_uart([&report]() -> esp_err_t {
+        bluetooth_audio_probe_t version{};
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const auto result = query_bt_version(version, 1000, true);
+            if (result == ESP_OK) {
+                ESP_LOGI(TAG, "UART state=AT version=%s", version.version);
+                return ESP_OK;
+            }
+            if (result != ESP_ERR_TIMEOUT) return result;
+            if (attempt == 0) vTaskDelay(pdMS_TO_TICKS(500));
+        }
+        if (s_call_audio_requested.load()) return ESP_ERR_INVALID_STATE;
+        const auto result = query_ota_state(report);
+        if (result != ESP_OK) ESP_LOGW(TAG, "UART state unknown: %s", esp_err_to_name(result));
+        return result;
+    });
+}
+
+esp_err_t bluetooth_firmware::install(const char *path, std::atomic<int> &progress)
+{
+    return with_firmware_uart([&]() -> esp_err_t {
+        const auto result = transfer_image(path, progress);
+        if (result != ESP_OK) return result;
+
+        bluetooth_audio_probe_t report{};
+        vTaskDelay(pdMS_TO_TICKS(BT_BOOT_SETTLE_MS));
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (query_bt_version(report, 1000, true) == ESP_OK) return ESP_OK;
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+        return ESP_ERR_NOT_FINISHED;
+    });
+}
+
+extern "C" esp_err_t bluetooth_probe_wireless(bt_ota_probe_t *report, bt_probe_mode_t operation)
+{
+    if (!report) return ESP_ERR_INVALID_ARG;
+    *report = {};
+    report->stage = "busy";
+    std::unique_lock<std::mutex> backend(s_backend_mutex, std::try_to_lock);
+    if (!backend.owns_lock()) return ESP_ERR_INVALID_STATE;
+    const auto mode = s_bt_mode.load();
+    const bool receiving = mode == BLUETOOTH_AUDIO_RECEIVE;
+    if (s_initialized.load() || s_bt_running.load() ||
+        (receiving ? !s_uart_installed : (mode != BLUETOOTH_AUDIO_LOCAL || s_uart_installed)) ||
+        s_call_audio.load() || s_call_audio_requested.load() ||
+        s_bt_alert_restore.load() != BLUETOOTH_AUDIO_LOCAL || wifi_setting_airplane_mode())
+        return ESP_ERR_INVALID_STATE;
+
+    auto probe = [report, operation]() -> esp_err_t {
+        char name[64]{};
+        if (uart_send("AT+GLBN=1\r\n") && read_bt_events("AT+LOCAL_NAME=", 600, true) == ESP_OK)
+            bluetooth_audio_get_name(name, sizeof(name));
+        if (s_bt_connected.load()) {
+            report->stage = "phone";
+            return ESP_ERR_INVALID_STATE;
+        }
+        const auto result = bluetooth_probe_transport(name, report, operation);
+        if (operation == BT_PROBE_SPP) {
+            unsigned echoes = 0;
+            (void)read_bt_events(nullptr, 120, false, nullptr, nullptr, &echoes);
+            ESP_LOGI(TAG, "SPP query pattern on UART=%u", echoes);
+        }
+        return result;
+    };
+
+    s_bt_firmware_busy.store(true);
+    s_bt_switching.store(true);
+    report->stage = "UART";
+    esp_err_t result = ESP_FAIL;
+    if (receiving) {
+        // Borrow the existing UART without changing the user's route or PA.
+        (void)read_bt_events(nullptr, 0);
+        if (s_bt_connected.load()) {
+            report->stage = "phone";
+            result = ESP_ERR_INVALID_STATE;
+        } else {
+            result = probe();
+            (void)read_bt_events(nullptr, 0);
+        }
+    } else if (sink_init() && s_uart_installed) {
+        vTaskDelay(pdMS_TO_TICKS(BT_BOOT_SETTLE_MS));
+        uart_flush_input(UART_NUM_1);
+        s_bt_line_size = 0;
+        s_bt_line_overflow = false;
+        report->stage = "MODE 3";
+        result = request_bt_mode(BLUETOOTH_AUDIO_RECEIVE, true);
+        if (result == ESP_OK) result = probe();
+        // A lost MODE 3 reply does not prove the command was ignored.
+        uart_flush_input(UART_NUM_1);
+        s_bt_line_size = 0;
+        s_bt_line_overflow = false;
+        if (request_bt_mode(BLUETOOTH_AUDIO_LOCAL) != ESP_OK) {
+            report->stage = "restore MODE 1";
+            result = ESP_ERR_NOT_FINISHED;
+        }
+        publish_bt_link(false);
     }
-    return ESP_ERR_NOT_FINISHED;
+    if (!receiving) sink_deinit();
+    s_bt_switching.store(false);
+    s_bt_firmware_busy.store(false);
+    ESP_LOGI(TAG, "Wireless OTA probe: stage=%s status=%d MTU=%u result=%s",
+             report->stage, report->status, report->mtu, esp_err_to_name(result));
+    return result;
 }
 
 extern "C" esp_err_t bluetooth_audio_probe(uint32_t rate, bluetooth_audio_probe_t *report)

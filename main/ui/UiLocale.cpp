@@ -1305,6 +1305,20 @@ constexpr Translation kText[] = {
     {"Selected firmware file unavailable", "无法打开所选固件文件", "無法開啟所選韌體檔案"},
     {"Bluetooth module rejected UART OTA", "蓝牙模块拒绝进入串口升级模式", "藍牙模組拒絕進入串口升級模式"},
     {"Requires Bluetooth firmware V1.09 or later", "需要蓝牙固件 V1.09 或更高版本", "需要藍牙韌體 V1.09 或更高版本"},
+    {"Check wireless OTA (BT)", "无线升级检测 (BT)", "無線升級檢測 (BT)"},
+    {"Checking BT OTA…", "正在检测无线升级…", "正在檢測無線升級…"},
+    {"BT OTA ready", "无线升级已就绪", "無線升級已就緒"},
+    {"BT OTA not ready", "无线升级未就绪", "無線升級未就緒"},
+    {"Multiple devices found", "发现多个设备", "發現多個裝置"},
+    {"Stop playback and turn Bluetooth off or switch to receive mode", "停止播放，关闭蓝牙或切到接收模式", "停止播放，關閉藍牙或切到接收模式"},
+    {"Disconnect the phone first", "请先断开手机蓝牙连接", "請先斷開手機藍牙連線"},
+    {"Pair and check OTA (BT)", "配对并检测无线升级", "配對並檢測無線升級"},
+    {"Test SPP version query", "测试串口版本查询 (SPP)", "測試串口版本查詢 (SPP)"},
+    {"Check UART mode", "检测串口模式", "檢測串口模式"},
+    {"Checking UART mode…", "正在检测串口模式…", "正在檢測串口模式…"},
+    {"Normal AT mode", "蓝牙处于正常 AT 模式", "藍牙處於正常 AT 模式"},
+    {"UART mode unknown", "无法确认串口模式", "無法確認串口模式"},
+    {"OTA mode. Unplug USB and power off for 3 s", "OTA 模式，请断开 USB 并关机 3 秒", "OTA 模式，請斷開 USB 並關機 3 秒"},
 };
 static_assert(sizeof(kText) / sizeof(kText[0]) == static_cast<size_t>(TextId::Count));
 

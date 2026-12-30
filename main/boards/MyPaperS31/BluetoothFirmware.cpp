@@ -294,6 +294,21 @@ void abort_update(uint8_t &sequence)
 }
 }
 
+esp_err_t query_ota_state(UartProbe &report)
+{
+    // V1.14 kept answering INFO after abort reboot. A diagnostic must never
+    // put a working module into OTA, send abort, or touch the shared 4G rail.
+    uart_flush_input(port);
+    Reply reply{};
+    if (!write_frame(Query, 0)) return ESP_FAIL;
+    if (!wait_reply(Info, reply, 1000)) return ESP_ERR_TIMEOUT;
+    if (reply.sequence != 0 || reply.size != 15) return ESP_ERR_INVALID_RESPONSE;
+    report.in_ota = true;
+    report.ready = reply.payload[14];
+    ESP_LOGW(tag, "UART state=OTA ready=%u; power cycle required", report.ready);
+    return ESP_OK;
+}
+
 esp_err_t transfer_image(const char *path, std::atomic<int> &progress)
 {
     const std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path, "rb"), fclose);

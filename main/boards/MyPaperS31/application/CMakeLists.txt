@@ -7,7 +7,7 @@ list(REMOVE_ITEM srcs
     "audio/audio_radio.c" "audio/m5_i2c_codec_ctrl.cpp")
 list(TRANSFORM srcs PREPEND "${CMAKE_CURRENT_LIST_DIR}/../../../")
 list(APPEND srcs "../BoardS31.cpp" "../FrontlightS31.cpp" "../UnavailableHardware.cpp" "../KeysS31.cpp" "../AccelerometerS31.cpp" "../StandbyS31.cpp" "../UsbAudioPort.cpp" "../VibrationS31.cpp"
-                "../BluetoothFirmware.cpp"
+                "../BluetoothFirmware.cpp" "../BluetoothOtaProbe.c"
                 "../../../audio/audio_radio_s31.cpp" "../../../audio/file_duration.cpp"
                 "../../../input/S31TouchSampler.cpp" "../../../activities/RecorderActivity.cpp")
 # Dependency discovery runs before Kconfig; REQUIRES must remain unconditional.
@@ -26,7 +26,7 @@ idf_component_register(
     INCLUDE_DIRS "../../.." "../../../ui" "../../../parser" "../../../renderer"
                  "../../../storage" "../../../activities" "../../../input"
                  "../../../wifi" "../../../usb" "../../../modem"
-    REQUIRES app_update M5GFX M5Unified freetype fatfs sdmmc esp_driver_sdmmc esp_driver_gpio esp_driver_ledc
+    REQUIRES bt app_update M5GFX M5Unified freetype fatfs sdmmc esp_driver_sdmmc esp_driver_gpio esp_driver_ledc
              esp_driver_i2s esp_driver_uart uart-uhci iot_eth esp_driver_cam
              nvs_flash esp_common esp_system esp_psram spi_flash esp_hw_support log freertos
              esp_wifi esp_event esp_netif esp_http_client esp_http_server esp-tls

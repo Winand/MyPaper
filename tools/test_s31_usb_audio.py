@@ -528,6 +528,11 @@ void vTaskDelete(void*){}
 int query_bt_version(bluetooth_audio_probe_t &report,unsigned ms){return query_bt_version(report,ms,false);}
 '''+function('void bluetooth_audio_init_version()')+r'''
 void test(){
+    unsigned echoes=0;
+    incoming=std::string(127,'a')+std::string("\1\0\0\0\1\0\0\0\r",9);
+    read_bt_events(nullptr,120,false,nullptr,nullptr,&echoes);
+    assert(echoes==2);
+
     s_bt_mode=BLUETOOTH_AUDIO_LOCAL;
     bluetooth_audio_probe_t report{};
     airplane=true;bluetooth_audio_init_version();assert(!starts && !queries);
