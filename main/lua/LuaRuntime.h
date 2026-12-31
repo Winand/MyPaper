@@ -22,6 +22,8 @@ public:
 
 private:
     lua_State* L_ = nullptr;
+    size_t used_ = 0;  // total memory allocated by this Lua VM instance
 
+    static void* alloc(void* ud, void* ptr, size_t osize, size_t nsize);
     bool report_error(const char* operation);
 };

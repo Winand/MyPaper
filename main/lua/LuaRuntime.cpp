@@ -7,10 +7,12 @@ extern "C" {
 }
 
 #include "esp_log.h"
+#include "esp_random.h"
 #include <esp_app_desc.h>
 #include "esp_heap_caps.h"
 
 static const char* TAG = "LuaRuntime";
+static constexpr size_t MEMORY_LIMIT = 512 * 1024;
 
 static int lua_log_info(lua_State* L) {
     const char* message = luaL_checkstring(L, 1);
@@ -45,22 +47,76 @@ static int lua_system_free_heap(lua_State* L) {
 
 LuaRuntime::LuaRuntime() = default;
 
-LuaRuntime::~LuaRuntime()
-{
+LuaRuntime::~LuaRuntime() {
     shutdown();
 }
 
-bool LuaRuntime::initialize()
-{
+/**
+ * Custom memory allocator with MEMORY_LIMIT cap.
+ * 
+ * ud - user data: LuaRuntime instance passed to lua_newstate(alloc, this, ...)
+ * ptr - memory address
+ * osize - currently allocated memory size
+ * nsize - requested size for (re-)allocation, 0 means release memory at ptr
+ */
+void* LuaRuntime::alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
+    // user data arg contains LuaRuntime instance, because we specified luaL_newstate(.., this, ..)
+    // we can access private fields of `self` inside `alloc`, because it belongs to the same class
+    auto* self = static_cast<LuaRuntime*>(ud);  // see luaL_newstate(.., this, ..)
+    const size_t old = ptr ? osize : 0;  // without ptr, osize is a type tag
+
+    if (nsize == 0) {  // new size = 0 means release memory
+        heap_caps_free(ptr);
+        self->used_ -= old;  // update total memory size allocated by LuaRuntime
+        return nullptr;
+    }
+    // total allocated memory per each LuaRuntime cannot exceed MEMORY_LIMIT
+    // (check using subtraction because size_t can overflow if nsize is enormous)
+    if (nsize > old && (nsize - old) > (MEMORY_LIMIT - self->used_))
+        return nullptr;  // Lua will run gc, and try again
+
+    // (re-)allocate in PSRAM only (not SRAM), access memory with 1 byte granularity
+    void* p = heap_caps_realloc(ptr, nsize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p)  // on success update total memory size allocated by LuaRuntime
+        self->used_ = self->used_ - old + nsize;
+    return p;
+}
+
+// Panic handler reports the error, but does not recover from it, so Lua will abort after panic.
+// This is the same as the default panic handler used by luaL_newstate wrapper.
+static int panic(lua_State* L) {
+    const char* msg = lua_type(L, -1) == LUA_TSTRING
+        ? lua_tostring(L, -1) : "error object is not a string";
+    ESP_LOGE(TAG, "PANIC: unprotected error in call to Lua API (%s)", msg);
+    return 0; /* return to Lua to abort */
+}
+
+// Warnings handler
+static void warning(void* ud, const char* msg, int tocont) {
+    static std::string buffer;
+    if (buffer.empty() && !tocont && msg[0] == '@')
+        return;  // ignore @on/off control messages, warnings are forcefully on
+    buffer += msg;
+    if (!tocont) {
+        ESP_LOGW(TAG, "%s", buffer.c_str());
+        buffer.clear();
+    }
+}
+
+bool LuaRuntime::initialize() {
     if (L_)
         return true;
-
-    L_ = luaL_newstate();
-
+    /* Create new Lua VM instance. Arguments compared to the luaL_newstate() call:
+    - custom memory allocator `alloc` instead of `luaL_alloc`,
+    - reference to LuaRuntime instance will be passed as user data argument to `alloc`
+    - seed from true random number generator (TRNG) instead of pseudo-random luaL_makeseed(NULL) */
+    L_ = lua_newstate(alloc, this, esp_random());
     if (!L_) {
         ESP_LOGE(TAG, "Failed to create Lua state");
         return false;
     }
+    lua_atpanic(L_, panic);
+    lua_setwarnf(L_, warning, nullptr);
 
     // Start with a restricted set of libraries.
     luaL_requiref(L_, "_G", luaopen_base, 1);
@@ -95,16 +151,14 @@ bool LuaRuntime::initialize()
     return true;
 }
 
-void LuaRuntime::shutdown()
-{
+void LuaRuntime::shutdown() {
     if (L_) {
         lua_close(L_);
         L_ = nullptr;
     }
 }
 
-bool LuaRuntime::execute_file(const std::string& path)
-{
+bool LuaRuntime::execute_file(const std::string& path) {
     if (!L_)
         return false;
 
@@ -117,8 +171,7 @@ bool LuaRuntime::execute_file(const std::string& path)
     return true;
 }
 
-bool LuaRuntime::execute_string(const std::string& code)
-{
+bool LuaRuntime::execute_string(const std::string& code) {
     if (!L_)
         return false;
 
@@ -131,8 +184,7 @@ bool LuaRuntime::execute_string(const std::string& code)
     return true;
 }
 
-bool LuaRuntime::report_error(const char* operation)
-{
+bool LuaRuntime::report_error(const char* operation) {
     const char* error = lua_tostring(L_, -1);
 
     ESP_LOGE(TAG, "%s failed: %s",
@@ -143,7 +195,6 @@ bool LuaRuntime::report_error(const char* operation)
     return false;
 }
 
-bool LuaRuntime::is_initialized() const
-{
+bool LuaRuntime::is_initialized() const {
     return L_ != nullptr;
 }
